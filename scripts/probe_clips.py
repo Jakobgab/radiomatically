@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TTS-Probeclips: gleicher Text, alle Kandidaten-Engines, dann anhoeren.
+"""TTS-Probeclips: gleicher Text, alle Kandidaten-Engines/Stimmen, dann anhoeren.
 
 Stationsprache ist ENGLISCH (Entscheidung 15.12.2026). Der Text testet die
 Stolpersteine: Uhrzeiten, Bandnamen, Zahlen, Aufzaehlungen.
@@ -7,27 +7,29 @@ Stolpersteine: Uhrzeiten, Bandnamen, Zahlen, Aufzaehlungen.
 Auf einer Maschine mit Internet ausfuehren (z. B. vm-intelligence):
 
     cd scripts
-    python3 -m venv .venv && source .venv/bin/activate
-
-    # Piper (sicher, schnell; laedt en_US-ryan-high):
+    python3 -m venv .venv && source .venv/bin/activate   # Piper
     pip install -r requirements-piper.txt
     python3 probe_clips.py --engine piper
 
-    # Kokoro (Top-Kandidat fuer Englisch; Modell ~330 MB):
-    pip install -r requirements-kokoro.txt
-    apt install espeak-ng        # einmalig auf dem Host
-    python3 probe_clips.py --engine kokoro [--voice am_fenrir]
+    # Kokoro, mehrere Stimmen nebeneinander (Python 3.12-Env empfohlen,
+    # siehe requirements-kokoro.txt wegen des misaki/3.13-Problems):
+    source kokoro-env/bin/activate
+    python3 probe_clips.py --engine kokoro \
+        --voice am_fenrir,am_michael,am_puck,am_adam,am_onyx,af_heart \
+        --speed 0.95
 
-    # Chatterbox (schwer: laedt torch, ~2 GB Download):
-    pip install chatterbox-tts soundfile
-    python3 probe_clips.py --engine chatterbox
+    # Chatterbox (Expression-Regler; CPU-torch reicht, laedt beim ersten
+    # Render sein Modell ~1 GB):
+    pip install chatterbox-tts
+    python3 probe_clips.py --engine chatterbox --exaggeration 0.7
+    python3 probe_clips.py --engine chatterbox --exaggeration 1.0 --cfg 0.4
 
     # Qwen3-TTS (Installationsweg vorher auf der Hugging-Face-Modellkarte
-    # "Qwen/Qwen3-TTS-0.6B" gegenpruefen):
+    # gegenpruefen):
     pip install transformers accelerate soundfile
     python3 probe_clips.py --engine qwen3 [--voice Eder]
 
-Clips landen in probe_out/<engine>.wav.
+Clips landen in probe_out/ (kokoro-<stimme>.wav, chatterbox-x<exagg>.wav, ...).
 """
 
 import argparse
@@ -44,7 +46,7 @@ PROBE_TEXT = (
 )
 
 
-def probe_piper(out: str) -> str:
+def probe_piper(out: str) -> list[str]:
     from src.engines.piper_engine import make_engine
     import urllib.request
 
@@ -61,34 +63,41 @@ def probe_piper(out: str) -> str:
     engine = make_engine(os.path.join(voice_dir, "en_US-ryan-high"))
     path = os.path.join(out, "piper.wav")
     engine.synthesize(PROBE_TEXT, path)
-    return path
+    return [path]
 
 
-def probe_kokoro(out: str, voice: str) -> str:
-    os.environ.setdefault("KOKORO_VOICE", voice)
+def probe_kokoro(out: str, voices: list[str], speed: float) -> list[str]:
     from src.engines.kokoro_engine import make_engine
-    engine = make_engine("")
-    path = os.path.join(out, "kokoro.wav")
-    engine.synthesize(PROBE_TEXT, path)
-    return path
+    paths = []
+    for voice in voices:
+        os.environ["KOKORO_VOICE"] = voice
+        os.environ["KOKORO_SPEED"] = str(speed)
+        engine = make_engine("")   # Pipeline-Bau: Modell aus HF-Cache, ~5 s
+        path = os.path.join(out, f"kokoro-{voice}.wav")
+        engine.synthesize(PROBE_TEXT, path)
+        paths.append(path)
+    return paths
 
 
-def probe_chatterbox(out: str, ref: str | None) -> str:
+def probe_chatterbox(out: str, ref: str | None, exaggeration: float,
+                     cfg: float) -> list[str]:
     from src.engines.chatterbox_engine import make_engine
-    os.environ.setdefault("CHATTERBOX_REF", ref or "")
+    os.environ["CHATTERBOX_REF"] = ref or ""
+    os.environ["CHATTERBOX_EXAGGERATION"] = str(exaggeration)
+    os.environ["CHATTERBOX_CFG_WEIGHT"] = str(cfg)
     engine = make_engine("")
-    path = os.path.join(out, "chatterbox.wav")
+    path = os.path.join(out, f"chatterbox-x{exaggeration:.2f}-cfg{cfg:.2f}.wav")
     engine.synthesize(PROBE_TEXT, path)
-    return path
+    return [path]
 
 
-def probe_qwen3(out: str, voice: str) -> str:
-    os.environ.setdefault("QWEN3_TTS_VOICE", voice)
+def probe_qwen3(out: str, voice: str) -> list[str]:
+    os.environ["QWEN3_TTS_VOICE"] = voice
     from src.engines.qwen3_engine import make_engine
     engine = make_engine("")
     path = os.path.join(out, "qwen3.wav")
     engine.synthesize(PROBE_TEXT, path)
-    return path
+    return [path]
 
 
 def main():
@@ -96,8 +105,16 @@ def main():
     ap.add_argument("--engine", required=True,
                     choices=["piper", "kokoro", "chatterbox", "qwen3"])
     ap.add_argument("--voice", default="am_fenrir",
-                    help="Kokoro: Stimme (am_fenrir, am_michael, af_heart, bm_george ...)")
+                    help="Kokoro: eine oder mehrere Stimmen, Komma-getrennt "
+                         "(am_fenrir, am_michael, am_puck, am_adam, am_onyx, "
+                         "af_heart, bm_george)")
+    ap.add_argument("--speed", type=float, default=1.0,
+                    help="Kokoro: Sprechgeschwindigkeit (0.8-1.2, 0.95 oft natuerlicher)")
     ap.add_argument("--ref", default=None, help="Chatterbox: Referenz-Audio (5-20 s)")
+    ap.add_argument("--exaggeration", type=float, default=0.5,
+                    help="Chatterbox: Emotionalitaet (0.25-2.0)")
+    ap.add_argument("--cfg", type=float, default=0.5,
+                    help="Chatterbox: Pacing-Variabilitaet (0.2-0.7, niedriger = variabler)")
     args = ap.parse_args()
 
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "probe_out")
@@ -108,15 +125,18 @@ def main():
     sys.path.insert(0, os.path.join(here, "..", "director"))
 
     if args.engine == "piper":
-        path = probe_piper(out)
+        paths = probe_piper(out)
     elif args.engine == "kokoro":
-        path = probe_kokoro(out, args.voice)
+        paths = probe_kokoro(out, [v.strip() for v in args.voice.split(",")], args.speed)
     elif args.engine == "chatterbox":
-        path = probe_chatterbox(out, args.ref)
+        paths = probe_chatterbox(out, args.ref, args.exaggeration, args.cfg)
     else:
-        path = probe_qwen3(out, args.voice)
+        paths = probe_qwen3(out, args.voice)
 
-    print(f"\nFertig: {path}\nJetzt anhoeren und vergleichen.")
+    print("\nFertig:")
+    for p in paths:
+        print(f"  {p}")
+    print("Jetzt anhoeren und vergleichen.")
 
 
 if __name__ == "__main__":
