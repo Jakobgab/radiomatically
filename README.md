@@ -45,24 +45,31 @@ docker compose up -d
 
 Wichtig: `MUSIC_DIR` in `.env` muss auf den NFS-Mount von `tank/jellyfin-media/musik` zeigen (dort, wo ihn vm-services sieht).
 
+## TTS: llama-server auf der P100 (Empfehlung)
+
+Orpheus ist aus dem aktuellen llama.cpp entfernt worden; der Plan ist stattdessen ein **zweiter llama-server auf vm-intelligence** mit einem TTS-GGUF (Empfehlung: ZONOS3-Mini oder Chatterbox Turbo, Details und Compose-Snippet in [docs/DESIGN.md](docs/DESIGN.md)). Der Director spricht ihn per HTTP an (`llamacpp`-Engine, OpenAI-kompatibel).
+
 ## TTS-Probeclips (Engine-Entscheidung)
 
-Der Director hat ein pluggables TTS-Interface (`director/src/engines/`). **Stationsprache ist Englisch** (bessere Bandnamen-Aussprache, bessere Stimmenauswahl; deutsche ORF-Schlagzeilen übersetzt der LLM für die News). Vor der Entscheidung einmal auf einer Maschine mit Internet (z. B. vm-intelligence) rendern und anhören:
+Der Director hat ein pluggables TTS-Interface (`director/src/engines/`). **Stationsprache ist Englisch** (bessere Bandnamen-Aussprache, bessere Stimmenauswahl; deutsche ORF-Schlagzeilen übersetzt der LLM für die News). Vor der Entscheidung auf einer Maschine mit Internet (z. B. vm-intelligence) rendern und anhören:
 
 ```bash
 cd scripts
+# llama.cpp-TTS (Empfehlung; kein venv nötig, nur Standardbibliothek):
+python3 probe_clips.py --engine llamacpp --url http://10.0.0.50:8081 \
+    --voice Savannah_en-American_F_1,Imogen_en-British_F_1
+# Chatterbox Turbo als zweiter TTS-Server (Port 8082, optional):
+python3 probe_clips.py --engine llamacpp --url http://10.0.0.50:8082 --voice default
+# Server-Default-Stimme (per --tts-voice im Server gesetzt):
+python3 probe_clips.py --engine llamacpp --voice ""
+
+# Rückfall Piper (falls gerade keine GPU frei ist):
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-piper.txt       # Rückfall-Engine, rendert sicher
 python3 probe_clips.py --engine piper
-# Kokoro (Top-Kandidat für Englisch; Modell ~330 MB, einmalig: apt install espeak-ng):
-pip install -r requirements-kokoro.txt
-python3 probe_clips.py --engine kokoro [--voice am_fenrir]
-# Chatterbox / Qwen3-TTS je nach Lust (schwer, ~1,5-2 GB Download je Engine):
-python3 probe_clips.py --engine chatterbox
-python3 probe_clips.py --engine qwen3
 ```
 
-Alle Clips landen in `scripts/probe_out/` mit identischem Text (Uhrzeiten, Bandnamen, Zahlen als Stolpersteine). Nach dem Hören in `.env` `TTS_ENGINE=` setzen.
+Alle Clips landen in `scripts/probe_out/` mit identischem Text (Uhrzeiten, Bandnamen, Zahlen als Stolpersteine). Nach dem Hören in `.env` `TTS_ENGINE=llamacpp` plus `LLAMACPP_TTS_*` setzen.
 
 ## Konfiguration
 
@@ -73,7 +80,8 @@ Alle Einstellungen über `.env` (siehe `.env.example`). Design-Details, Programm
 - [x] Grundgerüst: Compose-Stack, Icecast, Liquidsoap-Playout, Director-Skelett
 - [x] TTS-Interface + Piper-Engine (Rückfall, englische Stimme ryan-high)
 - [x] Stationsprache Englisch (15.12.2026)
-- [ ] TTS-Engine-Entscheidung nach Probeclips (Kokoro / Chatterbox / Qwen3 vs. Piper)
+- [x] Orpheus geprüft und gestrichen (raus aus llama.cpp) -> llamacpp-Engine für llama-server-TTS (ZONOS3-Mini / Chatterbox Turbo)
+- [ ] TTS-Engine-Entscheidung nach Probeclips auf der P100 (vs. Piper-Rückfall)
 - [ ] Persona / Host-Charakter ausarbeiten (bewusst auf später verschoben)
 - [ ] Ducking (Stimme über Musik) statt Unterbrechung, sobald Liquidsoap-Version verifiziert
 - [ ] AudioMuse-Mood-Daten für tageszeitbasierte Song-Auswahl einbinden

@@ -6,8 +6,20 @@ Stolpersteine: Uhrzeiten, Bandnamen, Zahlen, Aufzaehlungen.
 
 Auf einer Maschine mit Internet ausfuehren (z. B. vm-intelligence):
 
+    # llamacpp: llama.cpp-TTS-Server auf der P100 (Empfehlung, kein venv
+    # noetig, nur Standardbibliothek; Server vorher starten, siehe
+    # docs/DESIGN.md):
+    python3 probe_clips.py --engine llamacpp --url http://10.0.0.50:8081 \
+        --voice Savannah_en-American_F_1,Imogen_en-British_F_1
+    # Chatterbox Turbo als zweiter TTS-Server (Port 8082):
+    python3 probe_clips.py --engine llamacpp --url http://10.0.0.50:8082 \
+        --voice default
+    # Server-Default-Stimme (per --tts-voice im Server gesetzt):
+    python3 probe_clips.py --engine llamacpp --voice ""
+
+    # Piper (Rueckfall-Engine, rendert sicher):
     cd scripts
-    python3 -m venv .venv && source .venv/bin/activate   # Piper
+    python3 -m venv .venv && source .venv/bin/activate
     pip install -r requirements-piper.txt
     python3 probe_clips.py --engine piper
 
@@ -29,7 +41,7 @@ Auf einer Maschine mit Internet ausfuehren (z. B. vm-intelligence):
     pip install transformers accelerate soundfile
     python3 probe_clips.py --engine qwen3 [--voice Eder]
 
-Clips landen in probe_out/ (kokoro-<stimme>.wav, chatterbox-x<exagg>.wav, ...).
+Clips landen in probe_out/ (kokoro-<stimme>.wav, llamacpp-<stimme>.wav, ...).
 """
 
 import argparse
@@ -100,14 +112,34 @@ def probe_qwen3(out: str, voice: str) -> list[str]:
     return [path]
 
 
+def probe_llamacpp(out: str, url: str, voices: list[str]) -> list[str]:
+    from src.engines.llamacpp_engine import make_engine
+    paths = []
+    for voice in voices:
+        os.environ["LLAMACPP_TTS_URL"] = url
+        os.environ["LLAMACPP_TTS_VOICE"] = voice
+        engine = make_engine("")
+        name = (voice or "default").replace("/", "_")
+        path = os.path.join(out, f"llamacpp-{name}.wav")
+        engine.synthesize(PROBE_TEXT, path)
+        paths.append(path)
+    return paths
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", required=True,
-                    choices=["piper", "kokoro", "chatterbox", "qwen3"])
+                    choices=["piper", "kokoro", "chatterbox", "qwen3", "llamacpp"])
     ap.add_argument("--voice", default="am_fenrir",
-                    help="Kokoro: eine oder mehrere Stimmen, Komma-getrennt "
-                         "(am_fenrir, am_michael, am_puck, am_adam, am_onyx, "
-                         "af_heart, bm_george)")
+                    help="Kokoro/llamacpp: eine oder mehrere Stimmen, Komma-"
+                         "getrennt. Kokoro: am_fenrir, am_michael, am_puck, "
+                         "am_adam, am_onyx, af_heart, bm_george. llamacpp "
+                         "(ZONOS3): Savannah_en-American_F_1, "
+                         "Imogen_en-British_F_1 (alle via GET /props); "
+                         'leer ("") = Server-Default')
+    ap.add_argument("--url", default="http://10.0.0.50:8081",
+                    help="llamacpp: Basis-URL des llama-server-TTS "
+                         "(z. B. http://10.0.0.50:8081)")
     ap.add_argument("--speed", type=float, default=1.0,
                     help="Kokoro: Sprechgeschwindigkeit (0.8-1.2, 0.95 oft natuerlicher)")
     ap.add_argument("--ref", default=None, help="Chatterbox: Referenz-Audio (5-20 s)")
@@ -130,8 +162,11 @@ def main():
         paths = probe_kokoro(out, [v.strip() for v in args.voice.split(",")], args.speed)
     elif args.engine == "chatterbox":
         paths = probe_chatterbox(out, args.ref, args.exaggeration, args.cfg)
-    else:
+    elif args.engine == "qwen3":
         paths = probe_qwen3(out, args.voice)
+    else:
+        paths = probe_llamacpp(out, args.url.rstrip("/"),
+                               [v.strip() for v in args.voice.split(",")])
 
     print("\nFertig:")
     for p in paths:
