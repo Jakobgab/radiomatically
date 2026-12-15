@@ -1,0 +1,7 @@
+apscheduler>=3.10,<4
+requests>=2.31
+feedparser>=6.0
+mutagen>=1.47
+fastapi>=0.110
+uvicorn>=0.29
+piper-tts>=1.2
