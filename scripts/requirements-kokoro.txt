@@ -1,2 +1,15 @@
+# HINWEIS (Dez. 2026): kokoro pinnt misaki; misaki auf PyPI deklariert
+# Requires-Python <3.13 (Debian trixie liefert aber 3.13) und die gepinnten
+# misaki-Versionen sind teils gar nicht auf PyPI -> pip bricht mit
+# ResolutionImpossible ab. Bekannte Upstream-Issues:
+#   https://github.com/hexgrad/kokoro/issues/321
+#   https://github.com/hexgrad/misaki/issues/112
+# Workaround A (schnell, funktioniert meist):
+#   pip install --ignore-requires-python -r requirements-kokoro.txt
+# Workaround B (robust): Python-3.12-Env via uv:
+#   curl -LsSf https://astral.sh/uv/install.sh | sh
+#   uv venv kokoro-env --python 3.12 && source kokoro-env/bin/activate
+#   uv pip install -r requirements-kokoro.txt
+# Das Director-Image (python:3.12-slim) ist vom Problem nicht betroffen.
 kokoro>=0.7.9
 soundfile
