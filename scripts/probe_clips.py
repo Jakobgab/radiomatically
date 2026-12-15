@@ -1,26 +1,33 @@
 #!/usr/bin/env python3
 """TTS-Probeclips: gleicher Text, alle Kandidaten-Engines, dann anhoeren.
 
+Stationsprache ist ENGLISCH (Entscheidung 15.12.2026). Der Text testet die
+Stolpersteine: Uhrzeiten, Bandnamen, Zahlen, Aufzaehlungen.
+
 Auf einer Maschine mit Internet ausfuehren (z. B. vm-intelligence):
 
     cd scripts
     python3 -m venv .venv && source .venv/bin/activate
 
-    # Piper (sicher, schnell):
+    # Piper (sicher, schnell; laedt en_US-ryan-high):
     pip install -r requirements-piper.txt
     python3 probe_clips.py --engine piper
 
-    # Chatterbox (schwer: laedt torch, braucht ~6 GB VRAM fuer GPU-Mode):
-    pip install chatterbox-tts soundfile
-    python3 probe_clips.py --engine chatterbox [--ref pfad/zur/referenz.wav]
+    # Kokoro (Top-Kandidat fuer Englisch; Modell ~330 MB):
+    pip install -r requirements-kokoro.txt
+    apt install espeak-ng        # einmalig auf dem Host
+    python3 probe_clips.py --engine kokoro [--voice am_fenrir]
 
-    # Qwen3-TTS (Testsieger Deutsch; Installationsweg vorher auf der
-    # Hugging-Face-Modellkarte "Qwen/Qwen3-TTS-0.6B" gegenpruefen):
+    # Chatterbox (schwer: laedt torch, ~2 GB Download):
+    pip install chatterbox-tts soundfile
+    python3 probe_clips.py --engine chatterbox
+
+    # Qwen3-TTS (Installationsweg vorher auf der Hugging-Face-Modellkarte
+    # "Qwen/Qwen3-TTS-0.6B" gegenpruefen):
     pip install transformers accelerate soundfile
     python3 probe_clips.py --engine qwen3 [--voice Eder]
 
-Clips landen in probe_out/<engine>.wav. Der Text testet die Stolpersteine:
-Uhrzeiten, Bandnamen, Zahlen, Aufzaehlungen.
+Clips landen in probe_out/<engine>.wav.
 """
 
 import argparse
@@ -28,12 +35,12 @@ import os
 import sys
 
 PROBE_TEXT = (
-    "Guten Abend und willkommen zur Radiomatically Album Hour. Es ist kurz "
-    "nach siebzehn Uhr fuenf, und heute Abend gehoert die Buehne den langen "
-    "Songs: King Crimson, Genesis und Pink Floyd. Es ist jetzt siebzehn Uhr "
-    "neun, draussen sind es vier Grad, und die Nachrichten gibt's wie immer "
-    "um achtzehn Uhr. Erstmal aber: Fleetwood Mac aus dem Jahr neunzehn "
-    "hundertfuenfundsiebzig. Dreams, auf Radiomatically."
+    "Good evening and welcome to the Radiomatically Album Hour. It's just "
+    "gone nine past seven, and tonight the stage belongs to the long ones: "
+    "King Crimson, Genesis, and Pink Floyd. It's seven degrees outside "
+    "Vienna, and the news comes your way, as always, at the top of the "
+    "hour. But first, from nineteen seventy-five: Fleetwood Mac. This is "
+    "Dreams, on Radiomatically."
 )
 
 
@@ -41,18 +48,27 @@ def probe_piper(out: str) -> str:
     from src.engines.piper_engine import make_engine
     import urllib.request
 
-    # Stimme ggf. nachladen (thorsten-high)
+    # Stimme ggf. nachladen (en_US-ryan-high)
     voice_dir = os.path.join(out, "voices")
     os.makedirs(voice_dir, exist_ok=True)
-    base = "https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/thorsten/high/de_DE-thorsten-high"
-    onnx = os.path.join(voice_dir, "de_DE-thorsten-high.onnx")
+    base = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/high/en_US-ryan-high"
+    onnx = os.path.join(voice_dir, "en_US-ryan-high.onnx")
     if not os.path.exists(onnx):
-        print("Lade Piper-Stimme thorsten-high ...")
+        print("Lade Piper-Stimme en_US-ryan-high (~110 MB, ohne Fortschrittsanzeige) ...")
         for url, target in ((base + ".onnx", onnx),
                             (base + ".onnx.json", onnx + ".json")):
             urllib.request.urlretrieve(url, target)
-    engine = make_engine(os.path.join(voice_dir, "de_DE-thorsten-high"))
+    engine = make_engine(os.path.join(voice_dir, "en_US-ryan-high"))
     path = os.path.join(out, "piper.wav")
+    engine.synthesize(PROBE_TEXT, path)
+    return path
+
+
+def probe_kokoro(out: str, voice: str) -> str:
+    os.environ.setdefault("KOKORO_VOICE", voice)
+    from src.engines.kokoro_engine import make_engine
+    engine = make_engine("")
+    path = os.path.join(out, "kokoro.wav")
     engine.synthesize(PROBE_TEXT, path)
     return path
 
@@ -77,9 +93,11 @@ def probe_qwen3(out: str, voice: str) -> str:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--engine", required=True, choices=["piper", "chatterbox", "qwen3"])
-    ap.add_argument("--ref", default=None, help="Chatterbox: Referenz-Audio (deutsch, 5-20 s)")
-    ap.add_argument("--voice", default="Eder", help="Qwen3: Stimme (z. B. Eder, Rene)")
+    ap.add_argument("--engine", required=True,
+                    choices=["piper", "kokoro", "chatterbox", "qwen3"])
+    ap.add_argument("--voice", default="am_fenrir",
+                    help="Kokoro: Stimme (am_fenrir, am_michael, af_heart, bm_george ...)")
+    ap.add_argument("--ref", default=None, help="Chatterbox: Referenz-Audio (5-20 s)")
     args = ap.parse_args()
 
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "probe_out")
@@ -91,6 +109,8 @@ def main():
 
     if args.engine == "piper":
         path = probe_piper(out)
+    elif args.engine == "kokoro":
+        path = probe_kokoro(out, args.voice)
     elif args.engine == "chatterbox":
         path = probe_chatterbox(out, args.ref)
     else:

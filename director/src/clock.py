@@ -6,6 +6,8 @@ nicht konkrete Songs. Kategorien:
   recurrent Vertrautes aus den 80ern/90ern
   gold      Klassiker / Deep Cuts der 70er
   specialty Themenstunde / Spezial
+
+On-air-Sprache ist Englisch (Design-Entscheidung 15.12.2026).
 """
 
 from dataclasses import dataclass
@@ -15,29 +17,29 @@ from dataclasses import dataclass
 class Daypart:
     start_hour: int          # Start-Stunde (0-23)
     key: str
-    show: str                # Sendungsname
+    show: str                # Sendungsname (on air)
     vibe: str                # fuer den Host-Prompt: Stimmung des Fensters
     categories: dict         # Kategorie -> Gewicht bei der Song-Auswahl
 
 
 DAYPARTS = [
-    Daypart(5,  "morning",  "Frueher Morgen",
-            "Energie fuer den Start, aber nicht ueberdreht",
+    Daypart(5,  "morning",  "The Early Shift",
+            "energy for the morning, not overcaffeinated",
             {"power": 5, "recurrent": 3, "gold": 2}),
-    Daypart(9,  "midday",   "Vormittag",
-            "smooth, entspannt, Kaffeehaus",
+    Daypart(9,  "midday",   "Midday Smooth",
+            "smooth, unhurried, coffee-house",
             {"gold": 4, "recurrent": 2, "specialty": 1}),
-    Daypart(13, "drive",    "Afternoon Drive",
-            "Rock-Schiene, treibt nach Hause",
+    Daypart(13, "drive",    "The Afternoon Drive",
+            "rock lane, driving you home",
             {"power": 4, "recurrent": 3, "gold": 2}),
-    Daypart(17, "prime",    "Album Hour",
-            "progressive, lange Tracks, Album-Seite",
+    Daypart(17, "prime",    "The Album Hour",
+            "progressive, long tracks, album sides",
             {"specialty": 4, "gold": 2, "power": 1}),
-    Daypart(20, "evening",  "Specialty",
-            "rotierende Themenstunde (Indie, Neo-Psychedelia, 80er, City Pop)",
+    Daypart(20, "evening",  "The Specialty Show",
+            "rotating themed hours: indie, neo-psychedelia, 80s, city pop",
             {"specialty": 5, "recurrent": 2}),
     Daypart(23, "latenight", "Late Night",
-            "ruhig, deep cuts, wenig Ansagen",
+            "quiet, deep cuts, sparse talking",
             {"specialty": 3, "gold": 3}),
 ]
 

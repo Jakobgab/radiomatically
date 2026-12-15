@@ -1,6 +1,6 @@
 # Radiomatically
 
-24/7-Radiosender fürs Homelab: ein KI-Host, der zwischen den Songs dazwischenquatscht, Musik aus der eigenen Bibliothek, News zur vollen Stunde. Läuft als Docker-Compose-Stack auf `vm-services`, Empfang über den Icecast-Stream im LAN/Tailnet. Nicht öffentlich (GEMA).
+24/7-Radiosender fürs Homelab: ein KI-Host, der zwischen den Songs dazwischenquatscht, Musik aus der eigenen Bibliothek, News zur vollen Stunde. Läuft als Docker-Compose-Stack auf `vm-services`, Empfang über den Icecast-Stream im LAN/Tailnet. Nicht öffentlich (GEMA). **Stationsprache: Englisch** (Entscheidung 15.12.2026).
 
 ## Architektur
 
@@ -33,7 +33,7 @@ Der Director schiebt fertige Voice-Clips per Telnet in die Liquidsoap-Queue (`vo
 ## Quickstart (vm-services)
 
 ```bash
-git clone git@github.com:Jakobgab/radiomatically.git && cd radiomatically
+git clone https://github.com/Jakobgab/radiomatically.git && cd radiomatically
 cp .env.example .env        # Passwörter + Musikpfad eintragen!
 docker compose build
 docker compose up -d
@@ -47,14 +47,17 @@ Wichtig: `MUSIC_DIR` in `.env` muss auf den NFS-Mount von `tank/jellyfin-media/m
 
 ## TTS-Probeclips (Engine-Entscheidung)
 
-Der Director hat ein pluggables TTS-Interface (`director/src/engines/`). Vor der Entscheidung einmal auf einer Maschine mit Internet (z. B. vm-intelligence) rendern und anhören:
+Der Director hat ein pluggables TTS-Interface (`director/src/engines/`). **Stationsprache ist Englisch** (bessere Bandnamen-Aussprache, bessere Stimmenauswahl; deutsche ORF-Schlagzeilen übersetzt der LLM für die News). Vor der Entscheidung einmal auf einer Maschine mit Internet (z. B. vm-intelligence) rendern und anhören:
 
 ```bash
 cd scripts
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-piper.txt       # Rückfall-Engine, rendert sicher
 python3 probe_clips.py --engine piper
-# Chatterbox / Qwen3-TTS je nach Lust (schwerer, Anleitung im Script):
+# Kokoro (Top-Kandidat für Englisch; Modell ~330 MB, einmalig: apt install espeak-ng):
+pip install -r requirements-kokoro.txt
+python3 probe_clips.py --engine kokoro [--voice am_fenrir]
+# Chatterbox / Qwen3-TTS je nach Lust (schwer, ~1,5-2 GB Download je Engine):
 python3 probe_clips.py --engine chatterbox
 python3 probe_clips.py --engine qwen3
 ```
@@ -68,8 +71,9 @@ Alle Einstellungen über `.env` (siehe `.env.example`). Design-Details, Programm
 ## Status / Roadmap
 
 - [x] Grundgerüst: Compose-Stack, Icecast, Liquidsoap-Playout, Director-Skelett
-- [x] TTS-Interface + Piper-Engine (Rückfall)
-- [ ] TTS-Engine-Entscheidung nach Probeclips (Chatterbox / Qwen3-TTS vs. Piper)
+- [x] TTS-Interface + Piper-Engine (Rückfall, englische Stimme ryan-high)
+- [x] Stationsprache Englisch (15.12.2026)
+- [ ] TTS-Engine-Entscheidung nach Probeclips (Kokoro / Chatterbox / Qwen3 vs. Piper)
 - [ ] Persona / Host-Charakter ausarbeiten (bewusst auf später verschoben)
 - [ ] Ducking (Stimme über Musik) statt Unterbrechung, sobald Liquidsoap-Version verifiziert
 - [ ] AudioMuse-Mood-Daten für tageszeitbasierte Song-Auswahl einbinden

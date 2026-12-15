@@ -1,6 +1,6 @@
 # Radiomatically: Design-Entscheidungen
 
-Stand: 15.12.2026 (Design-Phase abgeschlossen, Build läuft)
+Stand: 15.12.2026 (Design abgeschlossen; Sprachwechsel auf Englisch abends, Build läuft)
 
 ## Kernidee
 
@@ -13,6 +13,7 @@ Persönlicher Radiosender im Homelab, 24/7 voll moderiert (auch nachts um 3 Uhr)
 3. **Keine vorgerenderten Audio-Stunden** (~2 GB/Tag, News wären sofort alt). Stattdessen: Playlist + einzelne Voice-Clips, Playout on the fly.
 4. **LLM lokal**: Gemma-4-12B QAT auf der P100 (llama.cpp, http://10.0.0.50:8080/v1, statische LAN-IP, kein MagicDNS im produktiven Pfad). Director braucht keine GPU.
 5. **Repo privat**, GitHub, kein Veröffentlichungsfokus.
+6. **Stationsprache Englisch** (Jakobs Entscheidung, 15.12.2026): Bandnamen lassen sich auf englischen TTS-Stimmen natürlicher aussprechen, und die Stimmenauswahl (v. a. Kokoro) ist deutlich besser. News-Quellen bleiben ORF + international; der LLM übersetzt deutsche Meldungen ins Englische.
 
 ## Chunking (was wird wann generiert?)
 
@@ -32,11 +33,11 @@ Voice-Clips werden vom Director zum geplanten Zeitpunkt per Telnet in die Liquid
 
 | Zeitfenster | Sendung | Musik-Fokus |
 |---|---|---|
-| 05-09 | Morning Show | Fleetwood Mac, Doobie Brothers, Bob Seger, Eagles |
-| 09-13 | Vormittag (smooth) | Steely Dan, America, Gerry Rafferty, Masayoshi Takanaka |
-| 13-17 | Afternoon Drive | Billy Idol, Def Leppard, Pearl Jam, Led Zeppelin |
-| 17-20 | Prime / Album Hour | King Crimson, Genesis, Pink Floyd, lange Tracks |
-| 20-23 | Evening Specialty | rotierende Themenstunden: Indie/Lo-fi, Tame Impala, 80er, City Pop |
+| 05-09 | The Early Shift | Fleetwood Mac, Doobie Brothers, Bob Seger, Eagles |
+| 09-13 | Midday Smooth | Steely Dan, America, Gerry Rafferty, Masayoshi Takanaka |
+| 13-17 | The Afternoon Drive | Billy Idol, Def Leppard, Pearl Jam, Led Zeppelin |
+| 17-20 | The Album Hour | King Crimson, Genesis, Pink Floyd, lange Tracks |
+| 20-23 | The Specialty Show | rotierende Themenstunden: Indie/Lo-fi, Tame Impala, 80er, City Pop |
 | 23-05 | Late Night | Radiohead, Smashing Pumpkins, Deep Cuts, ruhig, seltene Ansagen |
 
 Kategorien-Zuweisung automatisiert per Library-Scan (Genre/Ära/Tempo), Korrektur von Ausreißern manuell. Später: AudioMuse-Mood-Daten (Stimmung/Tempo, bereits für Jellyfin analysiert) für tageszeitbasierte Feinsteuerung.
@@ -46,15 +47,16 @@ Kategorien-Zuweisung automatisiert per Library-Scan (Genre/Ära/Tempo), Korrektu
 - **Ledger**: redaktionelles Gedächtnis (`state/ledger.json`): zuletzt angesagte Zeilen, kürzlich gespielte Songs, verbrauchte Themen/Gags. Fließt in jeden LLM-Prompt ("sagte zuletzt: ...").
 - **Topic-Bank**: Themenpool für Themenstunden und Host-Breaks, Themen werden als "verbraucht" markiert.
 
-## TTS: Recherche-Stand (15.12.2026)
+## TTS: Recherche-Stand (15.12.2026, nach Sprachwechsel auf Englisch)
 
-Anspruch: möglichst natürlich, Aufwand zweitrangig. Engine ist plug-and-play (Interface in `director/src/tts.py`), Entscheidung erst nach Probeclips.
+Anspruch: möglichst natürlich, Aufwand zweitrangig. Engine ist plug-and-play (Interface in `director/src/tts.py`), Entscheidung erst nach Probeclips. Wichtig: Durch den Wechsel auf Englisch ist Kokoro wieder im Rennen (für Deutsch war es raus, da keine offiziellen deutschen Stimmen).
 
-| Engine | Lizenz | Deutsch | Geschwindigkeit (CPU) | Anmerkung |
+| Engine | Lizenz | Sprachqualität (Englisch) | Geschwindigkeit (CPU) | Anmerkung |
 |---|---|---|---|---|
-| Qwen3-TTS 0.6B | Apache 2.0 | sehr gut (Testsieger) | RTF ~4,3x | Praxistest Wulff IT, April 2026 |
-| Chatterbox | MIT | gut, Voice-Cloning | mittel, ~6 GB VRAM wenn GPU | produktiv bei writ-fm im Einsatz |
-| Piper (thorsten-high) | MIT | "klingt nach 2020" | RTF ~0,07x | Rückfall, blitzschnell, sicher |
+| Kokoro-82M | Apache 2.0 | exzellent | RTF ~0,5x | Top-Kandidat seit Sprachwechsel; writ-fm-Standard |
+| Chatterbox | MIT | exzellent, Voice-Cloning | mittel, ~6 GB VRAM wenn GPU | produktiv bei writ-fm; Standard-Stimme Englisch |
+| Qwen3-TTS 0.6B | Apache 2.0 | sehr gut | RTF ~4,3x | Testsieger Deutsch; auf Englisch durch Kokoro/Chatterbox geschlagen |
+| Piper (en_US-ryan-high) | MIT | "klingt nach 2020" | RTF ~0,07x | Rückfall, blitzschnell, sicher |
 
 Praxis-Lektionen (Wulff-IT-Praxistest): TTS-Server persistent halten (Modell-Load 4-42 s); autoregressive Decoder skalieren schlecht über 4-8 CPU-Threads; "500M-Mauer" (XTTS/F5/Fish nur mittel); Referenz-Audio entscheidet beim Cloning (nur echte menschliche Aufnahmen). Batch-Rendering im Director macht langsame RTF unkritisch: Clips entstehen minutenweise im Voraus.
 
