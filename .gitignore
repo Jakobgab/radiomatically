@@ -1,0 +1,13 @@
+.env
+volumes/
+__pycache__/
+*.pyc
+.venv/
+scripts/probe_out/
+scripts/.venv/
+voices/
+*.onnx
+*.onnx.json
+*.wav
+*.mp3
+!liquidsoap/*.mp3
