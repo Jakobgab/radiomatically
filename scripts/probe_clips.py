@@ -17,6 +17,11 @@ Auf einer Maschine mit Internet ausfuehren (z. B. vm-intelligence):
     # Server-Default-Stimme (per --tts-voice im Server gesetzt):
     python3 probe_clips.py --engine llamacpp --voice ""
 
+    # Eigener Probetext (z. B. mit Inline-Tags wie [laughing]/[whisper]/
+    # [pause] beim Fish Audio S2 Pro) statt des Standardtexts:
+    python3 probe_clips.py --engine llamacpp --url http://10.0.0.50:8083 \
+        --voice "" --text "Good evening! [laughing] Never a dull moment here."
+
     # Piper (Rueckfall-Engine, rendert sicher):
     cd scripts
     python3 -m venv .venv && source .venv/bin/activate
@@ -42,6 +47,8 @@ Auf einer Maschine mit Internet ausfuehren (z. B. vm-intelligence):
     python3 probe_clips.py --engine qwen3 [--voice Eder]
 
 Clips landen in probe_out/ (kokoro-<stimme>.wav, llamacpp-<stimme>.wav, ...).
+Mit --text wird der Datei ein "-custom" angehaengt, damit der Standard-
+Probetext nicht ueberschrieben wird.
 """
 
 import argparse
@@ -112,7 +119,8 @@ def probe_qwen3(out: str, voice: str) -> list[str]:
     return [path]
 
 
-def probe_llamacpp(out: str, url: str, voices: list[str]) -> list[str]:
+def probe_llamacpp(out: str, url: str, voices: list[str],
+                   suffix: str = "") -> list[str]:
     from src.engines.llamacpp_engine import make_engine
     paths = []
     for voice in voices:
@@ -120,13 +128,15 @@ def probe_llamacpp(out: str, url: str, voices: list[str]) -> list[str]:
         os.environ["LLAMACPP_TTS_VOICE"] = voice
         engine = make_engine("")
         name = (voice or "default").replace("/", "_")
-        path = os.path.join(out, f"llamacpp-{name}.wav")
+        path = os.path.join(out, f"llamacpp-{name}{suffix}.wav")
         engine.synthesize(PROBE_TEXT, path)
         paths.append(path)
     return paths
 
 
 def main():
+    global PROBE_TEXT
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", required=True,
                     choices=["piper", "kokoro", "chatterbox", "qwen3", "llamacpp"])
@@ -140,6 +150,11 @@ def main():
     ap.add_argument("--url", default="http://10.0.0.50:8081",
                     help="llamacpp: Basis-URL des llama-server-TTS "
                          "(z. B. http://10.0.0.50:8081)")
+    ap.add_argument("--text", default=None,
+                    help="Eigener Probetext statt des Standardtexts "
+                         "(z. B. mit Inline-Tags wie [laughing]/[whisper]/"
+                         "[pause] fuer das Fish Audio S2 Pro). Clip bekommt "
+                         "den Suffix -custom")
     ap.add_argument("--speed", type=float, default=1.0,
                     help="Kokoro: Sprechgeschwindigkeit (0.8-1.2, 0.95 oft natuerlicher)")
     ap.add_argument("--ref", default=None, help="Chatterbox: Referenz-Audio (5-20 s)")
@@ -148,6 +163,9 @@ def main():
     ap.add_argument("--cfg", type=float, default=0.5,
                     help="Chatterbox: Pacing-Variabilitaet (0.2-0.7, niedriger = variabler)")
     args = ap.parse_args()
+
+    if args.text:
+        PROBE_TEXT = args.text
 
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "probe_out")
     os.makedirs(out, exist_ok=True)
@@ -165,8 +183,10 @@ def main():
     elif args.engine == "qwen3":
         paths = probe_qwen3(out, args.voice)
     else:
+        suffix = "-custom" if args.text else ""
         paths = probe_llamacpp(out, args.url.rstrip("/"),
-                               [v.strip() for v in args.voice.split(",")])
+                               [v.strip() for v in args.voice.split(",")],
+                               suffix)
 
     print("\nFertig:")
     for p in paths:
