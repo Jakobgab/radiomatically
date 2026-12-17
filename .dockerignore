@@ -1,0 +1,8 @@
+.git
+.env
+volumes/
+state/
+**/__pycache__/
+*.pyc
+.venv/
+scripts/probe_out/

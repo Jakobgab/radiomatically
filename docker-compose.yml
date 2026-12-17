@@ -44,7 +44,11 @@ services:
       - "1234"   # Telnet-Kontroll-Interface, nur im Compose-Netz erreichbar
 
   director:
-    build: ./director
+    # Build-Kontext = Repo-Root: das Image braucht das komplette
+    # Repo (Config-first, SPEC 4.7), nicht nur director/.
+    build:
+      context: .
+      dockerfile: director/Dockerfile
     restart: unless-stopped
     depends_on:
       liquidsoap:
@@ -60,6 +64,7 @@ services:
       - ${MUSIC_DIR:?set in .env}:/music:ro
       - ./volumes/onair:/onair
       - ./volumes/state:/state
+      - ./config:/app/config:ro   # Config-Edit = git pull + Restart, kein Rebuild
     ports:
       - "8010:8010"   # Now-Playing/Schedule-API
 
