@@ -105,6 +105,12 @@ class Ledger:
             "\n\nKuerzlich gespielt (Ankündigungen variieren lassen):\n" + \
             ("\n".join(songs) if songs else "(noch nichts)")
 
+    def recent_lines(self, n_lines: int = 12, window_h: float = 36.0) -> list[str]:
+        """Letzte gesprochene Zeilen als Liste (Validierung gegen Wiederholung)."""
+        now = time.time()
+        return [l["text"] for l in self.data["recent_lines"]
+                if now - l["t"] < window_h * 3600][:n_lines]
+
     def artists_since(self, hours: float) -> set[str]:
         cutoff = time.time() - hours * 3600
         return {s["artist"] for s in self.data["recent_songs"] if s["t"] >= cutoff}

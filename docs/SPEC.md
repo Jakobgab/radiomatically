@@ -30,6 +30,28 @@ Nachrichten exakt zur vollen Stunde, alles andere füllt definierte Zeitfenster:
 | :27 - :57 | Musikblock B |
 | :57 | Time/Weather + Teaser |
 
+**Host-Breaks (M0.5.2):** Keine Ansage pro Song - auch echte Sender sprechen
+nur 3-4x pro Stunde, dazwischen laufen Music-Sweeps. Drei Break-Typen mit
+eigenem Prompt-Auftrag:
+
+| Slot | Typ | Auftrag |
+|---|---|---|
+| :03 | `intro` | Show begruessen, Vibe setzen, EINEN kommenden Song anreissen (Front-Sell) |
+| :25 | `backannounce` | "That was X by Y" + hoechstens ein kurzer persoenlicher Kommentar + Bruecke zum naechsten Block |
+| :57 | `outro` | Kurzer Time-Check, Ausblick auf die naechste Show (Name oder erster Artist) |
+
+- **Rotation:** Ledger-Digest der letzten Lines im Prompt; n-Gramm-Check
+  gegen Wiederholungen; Front-Sell/Back-Sell-Mix ergibt sich aus den Typen.
+- **Late-Night:** 23-02 Uhr nur `outro` (`quiet_hours`, Autopilot-Feeling).
+- **Validierung je Zeile:** Laenge 40-320 Zeichen, kein Markdown/URLs,
+  Typ-Bezug (echte Artist-/Titel-Namen aus dem Plan), sonst wird die
+  Ansage verworfen und uebersprungen; Musik laeuft weiter (kein
+  Redundanz-Layer, SPEC 0).
+- **Playout-Topologie:** Zwei Voice-Queues. News-Queue unterbricht exakt
+  (`track_sensitive=false`, volle Stunde), Break-Queue wartet das laufende
+  Lied ab (`track_sensitive=true`): nie eine Schere mitten im Song.
+  Talk-over (Stimme ueber Intro/Outro, `duck()`) bleibt Upgrade-Pfad.
+
 ### 1.2 Mood-Grid (fix) + Format-Pool (variabel) + Tagesplan (Algorithmus)
 
 Jakobs Anforderung: nicht jeden Tag derselbe Ablauf, aber Stimmung passt zur Uhrzeit. Die Lösung hat drei Ebenen:

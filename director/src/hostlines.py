@@ -35,8 +35,15 @@ def chat(system: str, user: str, max_tokens: int = 300) -> str:
         raise LLMError(f"llama.cpp nicht erreichbar/fehlerhaft: {e}") from e
 
 
-def generate_break(context: dict) -> str:
-    """Host-Ansage fuer einen Break-Slot. context siehe persona.break_user_prompt."""
-    text = chat(persona.HOST_SYSTEM_PROMPT, persona.break_user_prompt(context))
-    log.info("Host-Break %s: %s", context["time"], text[:80])
+def generate_break(btype: str, context: dict) -> str:
+    """Host-Ansage fuer einen Break-Slot (intro/backannounce/outro).
+
+    Gemma 4 ist ein Reasoning-Modell: bei zu kleinem max_tokens denkt es
+    das gesamte Budget weg und content bleibt LEER (Live-Test 17.12.).
+    Deshalb 2048 und nur 'content' parsen, reasoning_content ignorieren.
+    """
+    context = dict(context, type=btype)
+    text = chat(persona.HOST_SYSTEM_PROMPT, persona.break_user_prompt(context),
+                max_tokens=2048)
+    log.info("Host-Break %s (%s): %s", context.get("time"), btype, text[:80])
     return text

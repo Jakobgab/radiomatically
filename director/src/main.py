@@ -13,10 +13,11 @@ Ersetzt den v1-Scheduler (planner/clock/library sind GESTRICHEN). Jobs:
   api          Daemon Now-Playing/Schedule-API auf :8010
   startup             Sende-Tag sicherstellen (cold start baut nach)
 
-Tier B/C (Host-Lines rollierend, News :48) folgen in M0.5: Sie brauchen
-das sequenzielle Rendering gegen vm-intelligence (SPEC 4.3, Variante A
-verifizieren) und Host-Lines gegen Plan v2. Bis dahin: reiner Musikbetrieb,
-Fehler = Logs, Musik laeuft weiter (Jakobs Redundanz-Verzicht).
+Tier B ist da (M0.5.2): voice_job jede Minute - Host-Breaks 3x pro
+Stunde gegen vm-intelligence (Gemma schreibt, S2-Pro-Cloning spricht,
+Push in die track_sensitive breaks-Queue). News folgen in M0.5.3 mit
+eigener, exakt unterbrechender Queue. Fehler = Logs, Musik laeuft
+weiter (Jakobs Redundanz-Verzicht).
 """
 
 import logging
@@ -120,6 +121,22 @@ def now_playing_job():
         json.dump(state, f, ensure_ascii=False)
 
 
+def voice_job():
+    """Jede Minute: faellige Host-Breaks rendern/pushen (M0.5.2, SPEC 1.1).
+
+    3 Breaks pro Stunde (intro/backannounce/outro), Lead-Fenster rendert
+    vor dem Slot, Push im Slot + Grace. Fehler = Logs, Musik laeuft
+    weiter. Tier B gegen vm-intelligence ist teuer (~70 s Gemma-Swap +
+    ~30-60 s TTS), deshalb sequentiell im Tick, nie parallel.
+    """
+    from src import voice
+    try:
+        voice.voice_tick(datetime.now(TZ), _conf()["station"],
+                         S.STATE_DIR, S.ONAIR_DIR, _ledger())
+    except Exception as exc:  # noqa: BLE001 - Musik laeuft weiter
+        log.warning("Voice-Tick fehlerhaft: %s", exc)
+
+
 # ---------------------------------------------------------------- API
 
 def run_api():
@@ -155,6 +172,10 @@ def main():
     scheduler.add_job(now_playing_job,
                       CronTrigger(minute="*/5", timezone=TZ),
                       id="now_playing")
+    # Tier B: Host-Breaks (render im Lead-Fenster vor dem Slot, Push im
+    # Slot; leere Ticks kosten nichts, sie finden nur keine due Slots).
+    scheduler.add_job(voice_job, CronTrigger(minute="*", timezone=TZ),
+                      id="voice_breaks")
 
     # Cold start: heutiger Sende-Tag fehlt? Nachbauen (idempotent).
     ensure_on_air()

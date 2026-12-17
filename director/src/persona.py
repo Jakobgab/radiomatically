@@ -26,19 +26,62 @@ natural when read aloud.
 """
 
 
+def _songs(entries) -> str:
+    """['A - B', 'C - D'] -> 'A - B, then C - D' (leer: 'nothing lined up')."""
+    if not entries:
+        return "nothing lined up"
+    return ", then ".join(entries)
+
+
 def break_user_prompt(context: dict) -> str:
+    """User-Prompt je Break-Typ (SPEC 1.1: 3x pro Stunde, nicht pro Song)."""
+    btype = context.get("type", "intro")
+    if btype == "backannounce":
+        return f"""\
+Write ONE short radio line for the next host break.
+
+Time on air: {context['time']}
+Show: {context['show']} ({context['daypart']})
+Just played, in this order: {_songs(context['past'])}
+Coming up next: {_songs(context['upcoming'])}
+
+This is a backannounce break: name one of the songs that just played \
+("that was ... by ..."), add one short personal comment about it, and \
+optionally bridge into what is coming next.
+
+{context['ledger_digest']}
+
+Do not repeat any of the recently said lines."""
+    if btype == "outro":
+        return f"""\
+Write ONE short radio line for the next host break.
+
+Time on air: {context['time']}
+Show: {context['show']} ({context['daypart']})
+Coming up next in this show: {_songs(context['upcoming'])}
+The NEXT show after this one: {context['next_show'] or 'the night continues'}
+
+This is an outro break near the end of the hour: give a quick time \
+check, wrap up the current hour and tease the next show or the next \
+songs.
+
+{context['ledger_digest']}
+
+Do not repeat any of the recently said lines."""
+    # intro (Default)
     return f"""\
 Write ONE short radio line for the next host break.
 
 Time on air: {context['time']}
 Show: {context['show']} ({context['daypart']})
 Mood of the slot: {context['vibe']}
-Coming up next, in this order: {context['upcoming']}
+Coming up next, in this order: {_songs(context['upcoming'])}
 
 {context['ledger_digest']}
 
-Refer to the time, the show, or one of the upcoming songs. Do not repeat \
-any of the recently said lines."""
+This is an intro break at the top of the hour: welcome into the show, \
+name the show and tease one of the upcoming songs. \
+Do not repeat any of the recently said lines."""
 
 
 NEWS_SYSTEM_PROMPT = """\

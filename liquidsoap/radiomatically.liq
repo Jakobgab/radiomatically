@@ -3,10 +3,14 @@
 #
 # - Musik: Playlist-Datei /onair/playlist.m3u (Director schreibt sie,
 #   watch-mode laedt automatisch neu)
-# - Voice: request.queue mit id "voice"; der Director schiebt Clips per
-#   Telnet:  voice.push /onair/<clip>.mp3
-# - Uebergangsstrategie: Voice unterbricht Musik (fallback). Upgrade-Pfad
-#   auf Ducking (Stimme ueber Musik) weiter unten, sobald die eingesetzte
+# - Voice, ZWEI Queues (M0.5.2, SPEC 1.1):
+#     breaks  Host-Breaks 3x pro Stunde. track_sensitive=true: wartet
+#            das laufende Lied ab - nie eine Schere mitten im Song.
+#            Push per Telnet:  breaks.push /onair/<clip>.mp3
+#     news    Nachrichten (M0.5.3). track_sensitive=false: unterbricht
+#            exakt zur vollen Stunde. Push:  news.push /onair/<clip>.mp3
+# - Uebergangsstrategie: Voice vor Musik (fallback). Upgrade-Pfad auf
+#   Ducking (Stimme ueber Musik) weiter unten, sobald die eingesetzte
 #   2.4-Version duck() verifiziert ist.
 #
 # 2.4-Migration (M0.4.4): crossfade kennt start_next/default/
@@ -55,19 +59,27 @@ music = crossfade(
 )
 
 # ---------------------------------------------------------------- Voice
-voice = request.queue(id="voice")
+# Zwei getrennte Queues: News duerfen/kommen exakt (unterbrechen),
+# Host-Breaks warten das laufende Lied ab. Beide in 2.4 fallible
+# (leere Queue = keine Quelle), der aessere fallback ist dadurch
+# fallible - mksafe drumrum ist reine Typ-Absicherung (music ist
+# schon mksafe'd, der fallback ist nie down).
+news   = request.queue(id="news")
+breaks = request.queue(id="breaks")
 
 # --------------------------------------------------------- Zusammenschnitt
-# Variante A (aktiv, garantiert kompatibel): Voice unterbricht die Musik.
-# request.queue ist in 2.4 fallible (leere Queue = keine Quelle), damit ist der
-# ganze fallback fallible - output.icecast verlangt aber infallible. mksafe drumrum
-# ist reine Typ-Absicherung: music ist schon mksafe'd, der fallback ist nie down.
-radio = mksafe(fallback(track_sensitive=false, [voice, music]))
+# News zuerst (unterbrechen exakt), dann Breaks (wartet den Song ab),
+# dann Musik. Der innere fallback ist track_sensitive=true: waehrend
+# ein Song laeuft, wandert der Break nicht vor ihn, sondern dahinter.
+radio = mksafe(fallback(track_sensitive=false, [
+  news,
+  fallback(track_sensitive=true, [breaks, music])
+]))
 
 # Variante B (Upgrade auf Ducking, Radio-Feel: Stimme ueber angespielter
 # Musik). duck() in 2.4: Reihenfolge und Labels beim Aktivieren gegen die
 # Doku pruefen:
-#   radio = duck(sensitivity=0.02, range=0.9, attack=0.2, release=2., voice, music)
+#   radio = duck(sensitivity=0.02, range=0.9, attack=0.2, release=2., breaks, music)
 
 # ---------------------------------------------------------------- Output
 output.icecast(

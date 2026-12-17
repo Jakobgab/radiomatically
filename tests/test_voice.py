@@ -1,0 +1,352 @@
+"""Tests fuer src/voice.py (M0.5.2: Host-Break-Job, reine Logik).
+
+Slots/Lead/Grace, Quiet-Hours, Kontext aus Plan v2, Zeilen-Validierung,
+Marker-Idempotenz und der Minuten-Tick mit weggestelltem Rendering/Push.
+Netzwerk (LLM/TTS/ffmpeg/Telnet) bleibt draussen: voice.py importiert
+es lazy, der Tick wird auf render_break/push_break gemonkeypatched.
+"""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+import wave
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "director"))
+
+from src import schedule, voice  # noqa: E402
+from src.ledger import Ledger  # noqa: E402
+
+TZ = ZoneInfo("Europe/Vienna")
+DAY = date(2027, 1, 15)
+
+
+def dt(h, m, s=0):
+    return datetime(DAY.year, DAY.month, DAY.day, h, m, s, tzinfo=TZ)
+
+
+def song(artist, title, dur):
+    return {"artist": artist, "title": title, "duration_s": dur}
+
+
+def fake_plan():
+    """Plan v2 mit einem Fenster 14-18 Uhr, Bloecke volle Stunde, 2 Songs."""
+    hours = []
+    for h in range(14, 18):
+        hours.append({"hour": h, "day_offset": 0, "blocks": [
+            {"start": f"{h:02d}:00", "songs": [
+                song("Fleetwood Mac", "Dreams", 180.0),
+                song("AC/DC", "Highway to Hell", 200.0),
+                song("Tame Impala", "The Less I Know The Better", 220.0),
+            ]},
+            {"start": f"{h:02d}:30", "songs": [
+                song("Eagles", "Take It Easy", 170.0),
+                song("Steely Dan", "Deacon Blues", 250.0),
+            ]},
+        ]})
+    return {
+        "date": DAY.isoformat(),
+        "windows": [{
+            "key": "afternoon", "format": "drive", "format_name":
+            "The Afternoon Drive", "mood": "high energy afternoon rock",
+            "start_hour": 14, "end_hour": 18, "hours": hours,
+        }],
+    }
+
+
+def ctx(overrides=None, **kw):
+    base = {
+        "type": "intro", "time": "4:25 in the afternoon",
+        "show": "The Afternoon Drive", "daypart": "afternoon",
+        "vibe": "high energy afternoon rock", "past": [],
+        "upcoming": ["AC/DC - Highway to Hell", "Tame Impala - The Less I Know The Better"],
+        "next_show": "The Evening Drive", "ledger_digest": "",
+    }
+    base.update(kw)
+    if overrides:
+        base.update(overrides)
+    return base
+
+
+class TestSlotsAndTimes(unittest.TestCase):
+    def test_spoken_time_dayparts(self):
+        self.assertIn("morning", voice.spoken_time(dt(9, 5)))
+        self.assertIn("afternoon", voice.spoken_time(dt(16, 3)))
+        self.assertIn("evening", voice.spoken_time(dt(20, 0)))
+        self.assertIn("night", voice.spoken_time(dt(23, 57)))
+        # Mitternacht bleibt 12, nicht 0
+        self.assertTrue(voice.spoken_time(dt(0, 30)).startswith("12:30"))
+
+    def test_next_slot(self):
+        now = dt(14, 58)
+        slot = voice._next_slot(now, 3)
+        self.assertEqual((slot.hour, slot.minute), (15, 3))
+
+    def test_voice_conf_defaults_and_override(self):
+        conf = voice.voice_conf(None)
+        self.assertEqual(conf["breaks"], {"intro": 3, "backannounce": 25,
+                                          "outro": 57})
+        self.assertEqual(conf["lead"], 6)
+        conf = voice.voice_conf({"voice": {
+            "breaks": {"intro": 4}, "render_lead_min": 9,
+            "quiet_hours": [22, 23], "max_chars": 200}})
+        self.assertEqual(conf["breaks"]["intro"], 4)
+        self.assertEqual(conf["breaks"]["outro"], 57)
+        self.assertEqual(conf["lead"], 9)
+        self.assertEqual(conf["quiet"], {22, 23})
+        self.assertEqual(conf["max_chars"], 200)
+
+
+class TestDueRender(unittest.TestCase):
+    def setUp(self):
+        self.conf = voice.voice_conf(None)
+        self.no_marker = lambda t, s: None
+
+    def test_lead_window_hits(self):
+        # 14:58 -> outro :57 in 59 min (nicht im Lead), intro :03 in 5 min
+        due = voice.due_render(dt(14, 58), self.conf, self.no_marker)
+        types = [t for t, _s in due]
+        self.assertIn("intro", types)
+        self.assertNotIn("outro", types)
+        slot = dict(due)["intro"]
+        self.assertEqual((slot.hour, slot.minute), (15, 3))
+
+    def test_far_slots_not_due(self):
+        # 14:10: alle Slots weiter als 6 Minuten weg
+        self.assertEqual(voice.due_render(dt(14, 10), self.conf,
+                                          self.no_marker), [])
+
+    def test_marker_suppresses(self):
+        marker = lambda t, s: {"status": "rendered"}
+        self.assertEqual(voice.due_render(dt(14, 58), self.conf, marker), [])
+
+    def test_quiet_hours_only_outro(self):
+        # 23:56 -> outro :57 faellig, intro :03 (naechste Stunde, 0 Uhr)
+        # faellt in quiet hour 0 -> unterdrueckt
+        due = voice.due_render(datetime(DAY.year, DAY.month, DAY.day, 23, 56,
+                                        tzinfo=TZ), self.conf, self.no_marker)
+        self.assertEqual([t for t, _ in due], ["outro"])
+
+
+class TestDuePush(unittest.TestCase):
+    def setUp(self):
+        self.conf = voice.voice_conf(None)
+
+    def test_push_in_slot_and_grace(self):
+        marker = {"status": "rendered", "pushed": False}
+        get = lambda t, s: dict(marker) if t == "intro" else None
+        # Minute 3 (exakter Slot) und Minute 5 (Grace 3) sind faellig
+        self.assertEqual(len(voice.due_push(dt(14, 3), self.conf, get)), 1)
+        self.assertEqual(len(voice.due_push(dt(14, 5), self.conf, get)), 1)
+        # Minute 7: Grace-Fenster vorbei
+        self.assertEqual(voice.due_push(dt(14, 7), self.conf, get), [])
+
+    def test_pushed_and_failed_skip(self):
+        get = lambda t, s: {"status": "rendered", "pushed": True}
+        self.assertEqual(voice.due_push(dt(14, 3), self.conf, get), [])
+        get = lambda t, s: {"status": "failed"}
+        self.assertEqual(voice.due_push(dt(14, 3), self.conf, get), [])
+
+
+class TestContext(unittest.TestCase):
+    def test_intro_context(self):
+        c = voice.context_for_break(fake_plan(), dt(15, 3), "intro")
+        self.assertEqual(c["type"], "intro")
+        self.assertEqual(c["show"], "The Afternoon Drive")
+        self.assertEqual(c["past"], [])   # Block startet 15:00, der erste
+        # Song endet exakt um 15:03, AC/DC beginnt -> upcoming
+        self.assertEqual(c["upcoming"][0], "AC/DC - Highway to Hell")
+        self.assertEqual(c["next_show"], "The Afternoon Drive")
+
+    def test_backannounce_context(self):
+        # 15:25: gespielt wurden die Songs bis 15:25, 2 kommen als past
+        c = voice.context_for_break(fake_plan(), dt(15, 25), "backannounce")
+        self.assertEqual(len(c["past"]), 2)
+        self.assertIn("AC/DC - Highway to Hell", c["past"])
+        self.assertTrue(c["upcoming"])
+
+    def test_outro_context_teases_next_show(self):
+        c = voice.context_for_break(fake_plan(), dt(15, 57), "outro")
+        self.assertEqual(len(c["past"]), 1)
+        self.assertEqual(c["next_show"], "The Afternoon Drive")
+
+
+class TestValidateLine(unittest.TestCase):
+    def test_intro_ok(self):
+        line = ("It's the top of the hour, and the afternoon drive rolls on "
+                "with Highway to Hell from AC/DC.")
+        ok, why = voice.validate_line(line, ctx(), [])
+        self.assertTrue(ok, why)
+
+    def test_too_short_and_too_long(self):
+        ok, why = voice.validate_line("Too short.", ctx(), [])
+        self.assertFalse(ok)
+        ok, why = voice.validate_line("Great song. " * 50, ctx(), [])
+        self.assertFalse(ok)
+
+    def test_markdown_rejected(self):
+        line = "The afternoon drive continues with **Highway to Hell** by AC/DC right now."
+        ok, _why = voice.validate_line(line, ctx(), [])
+        self.assertFalse(ok)
+
+    def test_intro_without_reference_rejected(self):
+        line = ("Thanks for being here with me this afternoon, it is going "
+                "to be a good one around the station.")
+        ok, why = voice.validate_line(line, ctx(), [])
+        self.assertFalse(ok)
+        self.assertIn("kein Bezug", why)
+
+    def test_backannounce_needs_past_song(self):
+        c = ctx(type="backannounce",
+                 past=["AC/DC - Highway to Hell"],
+                 upcoming=["Tame Impala - The Less I Know The Better"])
+        ok, _ = voice.validate_line(
+            "That was Highway to Hell by AC/DC, still the loudest thing "
+            "today. Now Tame Impala takes over.", c, [])
+        self.assertTrue(ok)
+        ok, why = voice.validate_line(
+            "Coming up next, some Tame Impala to keep this hour moving "
+            "along nicely for you.", c, [])
+        self.assertFalse(ok)
+
+    def test_outro_needs_next_show_or_song(self):
+        c = ctx(type="outro", past=["Eagles - Take It Easy"],
+                upcoming=["Steely Dan - Deacon Blues"],
+                next_show="The Evening Drive")
+        ok, _ = voice.validate_line(
+            "It's nearly six, Deacon Blues from Steely Dan closes the "
+            "hour, and the Evening Drive is up next.", c, [])
+        self.assertTrue(ok)
+
+    def test_exact_and_ngram_repetition(self):
+        line = ("It's the top of the hour, and the afternoon drive rolls on "
+                "with Highway to Hell from AC/DC.")
+        ok, _ = voice.validate_line(line, ctx(), [line])
+        self.assertFalse(ok)
+        other = ("Something else entirely, but the afternoon drive rolls on "
+                 "with Highway to Hell from AC/DC, again.")
+        ok, _ = voice.validate_line(other, ctx(), [line])
+        self.assertFalse(ok)
+
+
+class TestMarkerAndWav(unittest.TestCase):
+    def test_marker_roundtrip_and_idempotenz(self):
+        with tempfile.TemporaryDirectory() as d:
+            slot = dt(15, 3)
+            self.assertIsNone(voice.read_marker(d, "intro", slot))
+            voice.write_marker(d, "intro", slot,
+                               {"status": "rendered", "pushed": False})
+            m = voice.read_marker(d, "intro", slot)
+            self.assertEqual(m["status"], "rendered")
+            # anderer Typ/Slot hat keinen Marker
+            self.assertIsNone(voice.read_marker(d, "outro", slot))
+            self.assertIsNone(voice.read_marker(d, "intro", dt(16, 3)))
+
+    def test_wav_duration(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x.wav")
+            with wave.open(p, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(44100)
+                w.writeframes(b"\0" * 2 * 44100)      # 1 s
+            self.assertAlmostEqual(voice.wav_duration_s(p), 1.0)
+            self.assertIsNone(voice.wav_duration_s(p + "kein"))
+
+
+class TestVoiceTick(unittest.TestCase):
+    """Tick mit gemocktem render_break/push_break + echtem Plan/Ledger."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.tmp.name, "state")
+        self.onair = os.path.join(self.tmp.name, "onair")
+        os.makedirs(self.state)
+        os.makedirs(self.onair)
+        plan = fake_plan()
+        os.makedirs(schedule.plans_dir(self.state), exist_ok=True)
+        with open(schedule.plan_path(self.state, DAY), "w",
+                  encoding="utf-8") as f:
+            json.dump(plan, f)
+        self.ledger = Ledger(os.path.join(self.state, "ledger.json"))
+        self.rendered = []
+        self.pushed = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _patch(self, ok=True):
+        def fake_render(btype, slot, c, recent, ledger, state_dir, onair_dir):
+            self.rendered.append((btype, slot))
+            ledger.add_line(f"Line for {btype} with Dreams by Fleetwood Mac.",
+                            kind=btype)
+            if not ok:
+                return None
+            return {"status": "rendered", "type": btype,
+                    "slot": slot.isoformat(),
+                    "text": f"Line for {btype} with Dreams by Fleetwood Mac.",
+                    "clip": f"/onair/voice/{slot.strftime('%H%M')}_{btype}.mp3",
+                    "duration_s": 8.0, "pushed": False}
+
+        def fake_push(marker):
+            self.pushed.append(marker["type"])
+        voice.render_break = fake_render
+        voice.push_break = fake_push
+        self.addCleanup(restore, voice)
+
+    def test_tick_renders_and_pushes(self):
+        self._patch()
+        conf = {"voice": {}}                   # Defaults, keine quiet hours
+        # 14:59 -> intro :03 im Lead-Fenster
+        voice.voice_tick(dt(14, 59), conf, self.state, self.onair, self.ledger)
+        self.assertEqual([t for t, _ in self.rendered], ["intro"])
+        # 15:03 -> Push des gerenderten Clips
+        voice.voice_tick(dt(15, 3), conf, self.state, self.onair, self.ledger)
+        self.assertEqual(self.pushed, ["intro"])
+        self.assertEqual(self.ledger.recent_lines(1)[0],
+                         "Line for intro with Dreams by Fleetwood Mac.")
+        # Marker: pushed=True, idempotent
+        m = voice.read_marker(self.state, "intro", dt(15, 3))
+        self.assertTrue(m["pushed"])
+        # 15:04: nichts mehr faellig (Grace 3 gilt ab Slot :03, past=1 ok,
+        # aber pushed verhindert Doppelpush)
+        voice.voice_tick(dt(15, 4), conf, self.state, self.onair, self.ledger)
+        self.assertEqual(self.pushed, ["intro"])
+
+    def test_tick_failed_marker_no_retry(self):
+        self._patch(ok=False)
+        voice.voice_tick(dt(14, 59), {"voice": {}}, self.state, self.onair,
+                        self.ledger)
+        m = voice.read_marker(self.state, "intro", dt(15, 3))
+        self.assertEqual(m["status"], "failed")
+        # Noch im Lead-Fenster: kein zweiter Versuch
+        self.assertEqual(len(self.rendered), 1)
+        voice.voice_tick(dt(15, 0), {"voice": {}}, self.state, self.onair,
+                        self.ledger)
+        self.assertEqual(len(self.rendered), 1)
+
+    def test_tick_no_plan_no_crash(self):
+        self._patch()
+        # 02:00-Grenze: 01:xx liegt auf dem Vortag-Plan -> keiner da
+        voice.voice_tick(datetime(DAY.year, DAY.month, DAY.day, 1, 0,
+                                  tzinfo=TZ), {"voice": {}}, self.state,
+                         self.onair, self.ledger)
+        self.assertEqual(self.rendered, [])
+
+
+def restore(module):
+    """Gesicherte Original-Funktionen zurueckschreiben."""
+    for name in ("render_break", "push_break"):
+        if name in module.__dict__.get("_ORIG", {}):
+            setattr(module, name, module._ORIG[name])
+
+
+# Originale sichern (Mock in setUp ueberschreibt sie pro Test)
+voice._ORIG = {"render_break": voice.render_break,
+               "push_break": voice.push_break}
+
+if __name__ == "__main__":
+    unittest.main()
