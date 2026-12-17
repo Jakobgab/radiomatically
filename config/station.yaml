@@ -15,6 +15,13 @@ hour_anchors:
   news_render_lead_min: 10   # Render um :50 fuer :00 (SPEC 4.1 Tier C)
   weather_render_lead_min: 20
 
+news:                      # Nachrichten (M0.5.3); Slot = hour_anchors.news_at
+  first_hour: 6            # News 06:00 bis 23:00; nachts Autopilot ohne News
+  last_hour: 23            # (quiet_hours der Breaks betreffen News nicht)
+  push_grace_min: 3        # Push-Nachholfenster, falls der Tick rueckt
+  max_chars: 900           # ~42-50 s Sprache (SPEC 4.4)
+
+
 voice:                    # Host-Breaks (SPEC 1.1, M0.5.2)
   breaks: {intro: 3, backannounce: 25, outro: 57}   # Minute je Typ
   render_lead_min: 6      # vor dem Slot rendern (Gemma ~25 s + S2 + ffmpeg)

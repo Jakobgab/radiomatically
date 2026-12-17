@@ -17,9 +17,12 @@ Ersetzt den v1-Scheduler (planner/clock/library sind GESTRICHEN). Jobs:
 
 Tier B ist da (M0.5.2): voice_job jede Minute - Host-Breaks 3x pro
 Stunde gegen vm-intelligence (Gemma schreibt, S2-Pro-Cloning spricht,
-Push in die track_sensitive breaks-Queue). News folgen in M0.5.3 mit
-eigener, exakt unterbrechender Queue. Fehler = Logs, Musik laeuft
-weiter (Jakobs Redundanz-Verzicht).
+Push in die track_sensitive breaks-Queue). Tier C ist da (M0.5.3):
+news_job jede Minute - Nachrichten um :50 rendern (RSS ORF/Tagesschau/
+Standard -> Gemma dedupliziert + uebersetzt, Drei-Block Austria/Europe/
+World -> S2-Pro), um :00 Push in die track_sensitive=false news-Queue
+(unterbricht exakt). Fehler = Logs, Musik laeuft weiter (Jakobs
+Redundanz-Verzicht).
 """
 
 import logging
@@ -171,6 +174,25 @@ def voice_job():
         log.warning("Voice-Tick fehlerhaft: %s", exc)
 
 
+def news_job():
+    """Jede Minute: faellige News rendern (:50 Lead) / pushen (:00).
+
+    Nachrichten unterbrechen exakt zur vollen Stunde (news-Queue,
+    track_sensitive=false, SPEC 1.1/4.4): deutsche RSS-Quellen (ORF/
+    Tagesschau/Standard) -> Gemma dedupliziert und uebersetzt ins
+    Drei-Block-Format Austria/Europe/World -> S2-Pro-TTS -> ffmpeg
+    -16 LUFS. Nachts (Default 0-5 Uhr) Autopilot ohne News
+    (station.yaml news.first_hour/last_hour). Fehler = Logs, Musik
+    laeuft weiter.
+    """
+    from src import news
+    try:
+        news.news_tick(datetime.now(TZ), _conf()["station"],
+                        S.STATE_DIR, S.ONAIR_DIR, _ledger())
+    except Exception as exc:  # noqa: BLE001 - Musik laeuft weiter
+        log.warning("News-Tick fehlerhaft: %s", exc)
+
+
 # ---------------------------------------------------------------- API
 
 def run_api():
@@ -210,6 +232,9 @@ def main():
     # Slot; leere Ticks kosten nichts, sie finden nur keine due Slots).
     scheduler.add_job(voice_job, CronTrigger(minute="*", timezone=TZ),
                       id="voice_breaks")
+    # Tier C: News (render :50, Push :00 exakt unterbrechend; M0.5.3).
+    scheduler.add_job(news_job, CronTrigger(minute="*", timezone=TZ),
+                      id="news_hour")
     # Wahrheit (M0.5.2c): ICY-Poll - reale Position, Next-up, Heilung
     # nach Liquidsoap-Neustarts.
     from apscheduler.triggers.interval import IntervalTrigger

@@ -1,0 +1,319 @@
+"""Tests fuer src/news.py (M0.5.3: News exakt zur vollen Stunde, Logik).
+
+Netzwerk bleibt draussen: RSS-Parsing gegen Fake-XML, urlopen und die
+Render/Push-Pipeline (Gemma/TTS/ffmpeg/Telnet) werden gemockt, der
+Tick laeuft mit echten Markern + echtem Ledger gegen ein Temp-State.
+"""
+
+import os
+import sys
+import tempfile
+import unittest
+import wave
+from datetime import date, datetime
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "director"))
+
+from src import ledger as ledgermod
+from src import news, persona, voice  # noqa: E402
+
+TZ = ZoneInfo("Europe/Vienna")
+DAY = date(2027, 1, 15)
+
+
+def dt(h, m, s=0):
+    return datetime(DAY.year, DAY.month, DAY.day, h, m, s, tzinfo=TZ)
+
+
+BULLETIN = ("It's three o'clock, the news. Austria's government meets "
+            "today in Vienna to discuss the new budget for the coming "
+            "year. In Europe, talks about the energy market continue in "
+            "Brussels. And the world weather service reports a cold front "
+            "moving in. More music right here on the station.")
+
+RSS_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Testfeed</title>
+<item><title>Budget: Regierung einigt sich auf Neuheit &amp;#214;kostrom</title></item>
+<item><title>Zeitungsstreit in Wien geht weiter</title></item>
+<item><title>Wetterfront zieht auf &amp;#246;stlich zu</title></item>
+</channel></rss>"""
+
+ATOM_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<entry><title>Brussels talks continue</title></entry>
+<entry><title>Cold front incoming</title></entry>
+</feed>"""
+
+
+class _Resp:
+    def __init__(self, data):
+        self._data = data
+
+    def read(self):
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _fake_tts(text, wav_out):
+    os.makedirs(os.path.dirname(wav_out), exist_ok=True)
+    with wave.open(wav_out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(b"\0" * 2 * 8000 * 30)      # 30 s: im News-Fenster
+
+
+class TestNewsConf(unittest.TestCase):
+    def test_defaults(self):
+        c = news.news_conf({})
+        self.assertEqual(c["push_minute"], 0)
+        self.assertEqual(c["lead"], 10)
+        self.assertEqual(c["grace"], 3)
+        self.assertEqual(c["hours"], set(range(6, 24)))
+        self.assertEqual(c["max_chars"], 900)
+        self.assertGreaterEqual(c["num_items"], 1)
+
+    def test_news_at_und_fenster(self):
+        c = news.news_conf({
+            "hour_anchors": {"news_at": "00:30",
+                             "news_render_lead_min": 7},
+            "news": {"first_hour": 7, "last_hour": 9,
+                     "push_grace_min": 2, "max_chars": 500,
+                     "num_items": 5},
+        })
+        self.assertEqual(c["push_minute"], 30)
+        self.assertEqual(c["lead"], 7)
+        self.assertEqual(c["grace"], 2)
+        self.assertEqual(c["hours"], {7, 8, 9})
+        self.assertEqual(c["max_chars"], 500)
+        self.assertEqual(c["num_items"], 5)
+
+
+class TestDueSlots(unittest.TestCase):
+    def setUp(self):
+        self.conf = news.news_conf({})
+
+    def test_render_im_lead_fenster(self):
+        self.assertEqual(news.due_news_render(dt(14, 50), self.conf,
+                                               lambda s: False),
+                         [dt(15, 0)])
+        self.assertEqual(news.due_news_render(dt(14, 59), self.conf,
+                                               lambda s: False),
+                         [dt(15, 0)])
+
+    def test_render_ausserhalb(self):
+        # vor dem Lead-Fenster, im Slot selbst und mit Marker
+        self.assertEqual(news.due_news_render(dt(14, 49), self.conf,
+                                              lambda s: False), [])
+        self.assertEqual(news.due_news_render(dt(14, 40), self.conf,
+                                              lambda s: False), [])
+        self.assertEqual(news.due_news_render(dt(15, 0), self.conf,
+                                              lambda s: False), [])
+        self.assertEqual(news.due_news_render(dt(14, 50), self.conf,
+                                              lambda s: True), [])
+
+    def test_render_nachts_gesperrt(self):
+        self.assertEqual(news.due_news_render(dt(2, 50), self.conf,
+                                              lambda s: False), [])
+        # 23:50 -> Slot 0:00 (naechster Tag): nachts gesperrt
+        self.assertEqual(news.due_news_render(dt(23, 50), self.conf,
+                                              lambda s: False), [])
+
+    def test_push_im_slot_und_grace(self):
+        m = {"status": "rendered", "pushed": False}
+        get = lambda s: dict(m)
+        self.assertEqual(len(news.due_news_push(dt(15, 0), self.conf, get)), 1)
+        self.assertEqual(len(news.due_news_push(dt(15, 3), self.conf, get)), 1)
+        self.assertEqual(news.due_news_push(dt(15, 4), self.conf, get), [])
+
+    def test_push_nur_ungepushte_und_erfolgreiche(self):
+        for marker in ({"status": "rendered", "pushed": True},
+                       {"status": "failed", "pushed": False}):
+            get = lambda s: dict(marker)
+            self.assertEqual(news.due_news_push(dt(15, 0), self.conf, get), [])
+
+    def test_push_nachts_gesperrt(self):
+        m = {"status": "rendered", "pushed": False}
+        get = lambda s: dict(m)
+        self.assertEqual(news.due_news_push(dt(3, 0), self.conf, get), [])
+
+
+class TestFeeds(unittest.TestCase):
+    def test_rss_und_doppeltes_escapen(self):
+        titles = news._feed_titles(RSS_XML)
+        # &amp;#214; im XML -> nach Parse &#214; -> html.unescape = Oe
+        self.assertIn("Budget: Regierung einigt sich auf Neuheit \u00d6kostrom",
+                      titles)
+        self.assertEqual(len(titles), 3)
+
+    def test_atom(self):
+        titles = news._feed_titles(ATOM_XML)
+        self.assertEqual(titles, ["Brussels talks continue",
+                                  "Cold front incoming"])
+
+    def test_fetch_dead_feed_wird_uebersprungen(self):
+        def boom(req, timeout):
+            raise OSError("kein Netz")
+        with mock.patch.object(news, "urlopen", boom):
+            self.assertEqual(news.fetch_headlines(
+                ["https://rss.orf.at/oesterreich.xml"], 8), [])
+
+    def test_fetch_kappt_pro_feed(self):
+        def fake_urlopen(req, timeout):
+            return _Resp(RSS_XML)
+        with mock.patch.object(news, "urlopen", fake_urlopen):
+            feeds = news.fetch_headlines(["https://rss.orf.at/x.xml"], 2)
+        self.assertEqual(feeds, [("rss.orf.at",
+                                  ["Budget: Regierung einigt sich auf "
+                                   "Neuheit \u00d6kostrom",
+                                   "Zeitungsstreit in Wien geht weiter"])])
+
+    def test_context_format(self):
+        ctx = news.context_for_news(dt(15, 0),
+                                    [("rss.orf.at", ["A", "B"])])
+        self.assertEqual(ctx["hour"], 3)
+        self.assertIn("[rss.orf.at]", ctx["items"])
+        self.assertIn("- A", ctx["items"])
+
+
+class TestValidateNews(unittest.TestCase):
+    def test_ok(self):
+        ok, why = news.validate_news(BULLETIN, [])
+        self.assertTrue(ok, why)
+
+    def test_zu_kurz_und_zu_lang(self):
+        self.assertFalse(news.validate_news("zu kurz", [])[0])
+        self.assertFalse(news.validate_news("x" * 901, [])[0])
+
+    def test_markdown_und_url(self):
+        for bad in ("**breaking** news " + "word " * 30,
+                    "read more at https://example.com " + "word " * 20):
+            self.assertFalse(news.validate_news(bad, [])[0])
+
+    def test_wiederholung(self):
+        self.assertFalse(news.validate_news(BULLETIN, [BULLETIN])[0])
+        repeat = BULLETIN.replace("three", "four")
+        self.assertFalse(news.validate_news(repeat, [BULLETIN])[0])
+
+
+class TestNewsTick(unittest.TestCase):
+    """Tick mit echter Marker/Ledger-Logik, Pipeline gemockt."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.tmp.name, "state")
+        self.onair = os.path.join(self.tmp.name, "onair")
+        os.makedirs(self.state)
+        os.makedirs(self.onair)
+        self.ledger = ledgermod.Ledger(
+            os.path.join(self.state, "ledger.json"))
+        self.feeds = [("rss.orf.at", ["Schlagzeile A", "Schlagzeile B"]),
+                      ("www.tagesschau.de", ["Europa-Schlagzeile"])]
+        self.pushed = []
+        self.chain_out = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _patches(self, bulletin=BULLETIN):
+        mk_chain = mock.patch("src.audio.voice_chain",
+                              side_effect=lambda i, o: self.chain_out.append(o))
+        mk_push = mock.patch("src.queue.push_clip",
+                            side_effect=lambda clip, queue_id="news":
+                            self.pushed.append((clip, queue_id)))
+        mk_tts = mock.patch("src.tts.synthesize", side_effect=_fake_tts)
+        mk_gen = mock.patch.object(news, "generate_news",
+                                   side_effect=lambda ctx: bulletin)
+        return mk_chain, mk_push, mk_tts, mk_gen
+
+    def _fetch(self, urls, num_items):
+        return self.feeds
+
+    def _tick(self, now, bulletin=BULLETIN, fetch=None):
+        with mock.patch.object(news, "fetch_headlines",
+                               side_effect=fetch or self._fetch):
+            c, p, t, g = self._patches(bulletin)
+            with c, p, t, g:
+                news.news_tick(now, {}, self.state, self.onair,
+                               self.ledger)
+
+    def test_render_dann_push(self):
+        # :50 -> Bulletin fuer den 15:00-Slot wird gerendert
+        self._tick(dt(14, 50))
+        m = voice.read_marker(self.state, "news", dt(15, 0))
+        self.assertIsNotNone(m)
+        self.assertEqual(m["status"], "rendered")
+        self.assertFalse(m["pushed"])
+        self.assertEqual(m["clip"],
+                         "/onair/voice/2027-01-15/1500_news.mp3")
+        self.assertEqual(self.pushed, [])          # noch nicht gepusht
+        # Ledger hat die News-Zeile (Breaks sehen sie via recent_lines)
+        self.assertIn(BULLETIN, self.ledger.recent_lines(20))
+        # :00 -> Push in die news-Queue
+        self._tick(dt(15, 0))
+        m = voice.read_marker(self.state, "news", dt(15, 0))
+        self.assertTrue(m["pushed"])
+        self.assertEqual(self.pushed,
+                         [("/onair/voice/2027-01-15/1500_news.mp3", "news")])
+        # kein Doppelpush im Grace-Fenster
+        self._tick(dt(15, 2))
+        self.assertEqual(len(self.pushed), 1)
+
+    def test_feed_toth_kein_marker_retry(self):
+        def dead(urls, n):
+            raise OSError("kein Netz")
+        self._tick(dt(14, 50), fetch=dead)
+        self.assertIsNone(voice.read_marker(self.state, "news", dt(15, 0)))
+        # naechster Tick mit lebenden Feeds rendert dann doch
+        self._tick(dt(14, 51))
+        m = voice.read_marker(self.state, "news", dt(15, 0))
+        self.assertEqual(m["status"], "rendered")
+
+    def test_leere_feeds_kein_marker(self):
+        self._tick(dt(14, 50), fetch=lambda u, n: [])
+        self.assertIsNone(voice.read_marker(self.state, "news", dt(15, 0)))
+
+    def test_invalides_bulletin_failed_marker(self):
+        self._tick(dt(14, 50), bulletin="zu kurz")
+        m = voice.read_marker(self.state, "news", dt(15, 0))
+        self.assertEqual(m["status"], "failed")
+        # failed wird nicht wiederholt
+        self._tick(dt(14, 51))
+        m = voice.read_marker(self.state, "news", dt(15, 0))
+        self.assertEqual(m["status"], "failed")
+        # und nichts wird gepusht
+        self._tick(dt(15, 0))
+        self.assertEqual(self.pushed, [])
+
+    def test_push_fehler_retry(self):
+        self._tick(dt(14, 50))
+        with mock.patch.object(news, "fetch_headlines",
+                               side_effect=self._fetch):
+            c, p, t, g = self._patches()
+            with c, t, g, mock.patch("src.queue.push_clip",
+                                     side_effect=OSError("telnet weg")):
+                news.news_tick(dt(15, 0), {}, self.state, self.onair,
+                               self.ledger)
+        m = voice.read_marker(self.state, "news", dt(15, 0))
+        self.assertFalse(m["pushed"])           # Marker unangetastet
+        # naechster Tick pusht erfolgreich nach
+        self._tick(dt(15, 1))
+        m = voice.read_marker(self.state, "news", dt(15, 0))
+        self.assertTrue(m["pushed"])
+
+    def test_nachts_kein_news(self):
+        self._tick(dt(2, 50))
+        self._tick(dt(3, 0))
+        self.assertIsNone(voice.read_marker(self.state, "news", dt(3, 0)))
+        self.assertEqual(self.pushed, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -26,10 +26,13 @@ class Settings:
     TTS_ENGINE = _get("TTS_ENGINE", "piper")
     PIPER_VOICE = _get("PIPER_VOICE", "/voices/de_DE-thorsten-high")
 
-    # News
+    # News (SPEC 4.4: ORF Oesterreich / Tagesschau Europa / Standard
+    # International; .env.example dokumentiert dieselben als Override)
     NEWS_FEEDS = [f.strip() for f in _get(
         "NEWS_FEEDS",
-        "https://rss.orf.at/news.xml,https://feeds.bbci.co.uk/news/world/rss.xml",
+        "https://rss.orf.at/oesterreich.xml,"
+        "https://www.tagesschau.de/ausland/europa/index~rss2.xml,"
+        "https://www.derstandard.at/rss/international",
     ).split(",") if f.strip()]
     NEWS_NUM_ITEMS = int(_get("NEWS_NUM_ITEMS", "8"))
 
