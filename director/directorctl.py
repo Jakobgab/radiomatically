@@ -511,7 +511,7 @@ def cmd_selftest(args) -> int:
     return r.returncode
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser(prog="directorctl",
                                  description="Radiomatically Director CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -523,7 +523,7 @@ def main():
 
     common(sub.add_parser("simulate", help="Tagesplan + Picker mit Fake-Bibliothek"))
     common(sub.add_parser("plan", help="Tagesplan erzeugen (nur Format-Clock)"))
-    sub.add_parser("show", help="Tagesplan anzeigen")
+    common(sub.add_parser("show", help="Tagesplan anzeigen"))
 
     p_truth = sub.add_parser("truth",
                              help="Reale Playout-Position anzeigen (Wahrheit)")
@@ -572,6 +572,11 @@ def main():
 
     sub.add_parser("selftest", help="Testsuite ausfuehren")
 
+    return ap
+
+
+def main():
+    ap = build_parser()
     args = ap.parse_args()
     fn = {"simulate": cmd_simulate, "plan": cmd_plan, "build": cmd_build,
           "scan": cmd_scan, "simfetch": cmd_simfetch, "diag": cmd_diag,
