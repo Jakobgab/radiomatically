@@ -11,3 +11,4 @@ voices/
 *.wav
 *.mp3
 !liquidsoap/*.mp3
+state/
