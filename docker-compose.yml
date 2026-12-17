@@ -23,9 +23,12 @@ services:
       retries: 3
 
   liquidsoap:
-    # Savonet publiziert auf Docker Hub (ghcr hat kein :latest).
-    # Pin auf eine konkrete Version, sobald eine gegen die .liq verifiziert ist.
-    image: savonet/liquidsoap:latest
+    # Savonet publiziert NUR Release-Tags (v2.4.7), KEIN :latest.
+    # Produktionserprobt (u. a. Radio France rf-liquidsoap): Script als
+    # command, ENTRYPOINT ist das liquidsoap-Binary. Bei Upgrade: neue
+    # Release-Tags auf hub.docker.com/r/savonet/liquidsoap/tags pruefen
+    # und die .liq gegen das Changelog verifizieren.
+    image: savonet/liquidsoap:v2.4.7
     restart: unless-stopped
     command: ["/config/radiomatically.liq"]
     depends_on:
