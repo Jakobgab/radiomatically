@@ -13,7 +13,8 @@
 # transition_in/transition_out NICHT mehr - der Operator waehlt die
 # Transition selbst nach Pegeln (crossed/nur fade-in/nur fade-out/keine),
 # fade_in/fade_out sind die Fadelangen, duration das Analysefenster.
-# getenv nimmt nur EIN Argument -> getenv_or-Helfer mit Fallback.
+# getenv(default, name): Default ZUERST, dann Variablenname
+# (2.4-Signatur, gespiegelt am offiziellen Deprecation-Shim zu environment.get).
 # =====================================================================
 
 settings.log.stdout := true
@@ -27,7 +28,7 @@ settings.server.telnet.port := 1234
 # ---------------------------------------------------------------- Env
 
 def getenv_or(key, default) =
-  v = getenv(key)
+  v = getenv(default, key)
   if v == "" then
     default
   else
