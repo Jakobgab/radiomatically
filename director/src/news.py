@@ -27,6 +27,7 @@ Telnet) werden lazy importiert bzw. als fetcher-Parameter injiziert.
 import html
 import logging
 import os
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from urllib.request import Request, urlopen
@@ -230,19 +231,32 @@ def context_for_news(slot: datetime, feed_titles: list[tuple]) -> dict:
 def generate_news(ctx: dict) -> str:
     """Bulletin-Text via Gemma (Reasoning: max_tokens hoch, nur content).
 
-    4096 statt der Break-2048: Der News-Task (mehrere Meldungen
-    uebersetzen + ordnen) denkt laenger; mit 2048 lief die Probe 18.12.
-    ins Leere (content leer, Budget im reasoning aufgebraucht).
+    8192 statt der Break-2048: Der News-Task (mehrere Meldungen
+    uebersetzen + ordnen) denkt LAenger, als 4096 hergeben - On-Air-
+    Fund 18.12. 23:00: Das Reasoning schluettelte am Weltblock das
+    Budget auf, der Bulletin-Text endete mitten im Satz ("Meanwhile,
+    in ..."), TTS sprach den halben Text, Musik lief einfach weiter.
+    chat() wirft seit M0.5.3h bei finish_reason=length, deshalb ist
+    ein zu kleines Budget hier laut statt stumm.
     """
     from src import hostlines
     text = hostlines.chat(
         persona.news_system_prompt(ctx.get("station_name", "")),
-        persona.news_user_prompt(ctx), max_tokens=4096)
+        persona.news_user_prompt(ctx), max_tokens=8192)
     log.info("News-Bulletin (%d Uhr): %s", ctx.get("hour"), text[:80])
     return text
 
 
 # ---------------------------------------------------------------- Validate
+
+# Ein sendbares Bulletin endet auf Satzzeichen (. ! ?), ggf. gefolgt von
+# schliessenden Anfuehrungszeichen/Klammern.
+_TERMINAL_END = re.compile(r"[.!?][\"'\u201d\u2019)]*\s*$")
+
+
+def _ends_terminal(text: str) -> bool:
+    return bool(_TERMINAL_END.search(text or ""))
+
 
 def validate_news(text: str, recent_lines: list[str],
                   max_chars: int = NEWS_MAX_CHARS) -> tuple[bool, str]:
@@ -261,6 +275,12 @@ def validate_news(text: str, recent_lines: list[str],
         # SPEC 0: Der Projektname ist NIE der Sendername - ein Bulletin,
         # das ihn nennt, ist FALSCH, egal wie der Sender heissen wird.
         return False, "Projektname on air (SPEC 0)"
+    if not _ends_terminal(text):
+        # M0.5.3h: Ein Bulletin, das mitten im Satz aufhoert, ist
+        # abgeschnitten (Gemma-Budget) - genau das lief 18.12. 23:00
+        # on air ("Meanwhile, in ..." -> Musik). Letzte Verteidigung,
+        # falls finish_reason fehlt oder ein anderer Pfad liefert.
+        return False, "endet mitten im Satz (Truncation)"
     if text.lower() in [r.lower() for r in recent_lines]:
         return False, "exakte Wiederholung"
     if recent_lines and voice._has_repeat_ngram(text, recent_lines):

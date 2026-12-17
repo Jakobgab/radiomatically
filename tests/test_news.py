@@ -265,6 +265,29 @@ class TestValidateNews(unittest.TestCase):
         repeat = BULLETIN.replace("three", "four")
         self.assertFalse(news.validate_news(repeat, [BULLETIN])[0])
 
+    def test_mitten_im_satz_verworfen(self):
+        """M0.5.3h: Ein Bulletin, das mitten im Satz aufhoert, ist
+        abgeschnitten (Gemma-Budget, 18.12. 23:00 on air) und geht
+        NIE mehr on air - auch wenn die Laenge zufaellig passt."""
+        cut = ("It's eleven o'clock, the news. In Austria, the government "
+               "meets in Vienna to discuss the new budget for next year "
+               "and the debate about the energy market continues in "
+               "Brussels. Meanwhile, in")
+        self.assertGreaterEqual(len(cut), news.NEWS_MIN_CHARS)
+        ok, why = news.validate_news(cut, [])
+        self.assertFalse(ok)
+        self.assertIn("Truncation", why)
+
+    def test_satzzeichen_enden_ok(self):
+        base = ("It's three o'clock, the news. Austria's government "
+                "meets today in Vienna to discuss the new budget for "
+                "the coming year. In Europe, talks about the energy "
+                "market continue in Brussels. And the world weather "
+                "service reports a cold front moving in")
+        for end in (".", "!", "?", '."', '”.'):
+            ok, why = news.validate_news(base + end, [])
+            self.assertTrue(ok, why)
+
 
 class TestNewsTick(unittest.TestCase):
     """Tick mit echter Marker/Ledger-Logik, Pipeline gemockt."""
@@ -357,6 +380,22 @@ class TestNewsTick(unittest.TestCase):
         self._tick(dt(15, 0))
         self.assertEqual(self.pushed, [])
 
+    def test_abgeschnittenes_bulletin_failed_marker(self):
+        """M0.5.3h: Verteidigung fuer den Fall, dass chat() die Truncation
+        nicht sieht (finish_reason fehlt): validate_news wirft den
+        mitten im Satz endenden Text raus - failed statt Halb-Bulletin
+        on air (18.12. 23:00)."""
+        cut = ("It's eleven o'clock, the news. In Austria, the "
+               "government meets in Vienna to discuss the new budget "
+               "for next year and the debate about the energy market "
+               "continues in Brussels. Meanwhile, in")
+        self.assertGreaterEqual(len(cut), news.NEWS_MIN_CHARS)
+        self._tick(dt(14, 50), bulletin=cut)
+        m = voice.read_marker(self.state, "news", dt(15, 0))
+        self.assertEqual(m["status"], "failed")
+        self._tick(dt(15, 0))
+        self.assertEqual(self.pushed, [])
+
     def test_push_fehler_retry(self):
         self._tick(dt(14, 50))
         with mock.patch.object(news, "fetch_headlines",
@@ -435,14 +474,16 @@ class TestGemmasLeereAntwort(unittest.TestCase):
     content leer -> S2 /tts HTTP 400)."""
 
     class _Resp:
-        def __init__(self, content):
+        def __init__(self, content, finish_reason=None):
             self._content = content
+            self._finish = finish_reason
 
         def raise_for_status(self):
             return None
 
         def json(self):
-            return {"choices": [{"message": {"content": self._content}}]}
+            return {"choices": [{"message": {"content": self._content},
+                                 "finish_reason": self._finish}]}
 
     def test_chat_leer_raise(self):
         with mock.patch.object(hostlines.requests, "post",
@@ -453,9 +494,22 @@ class TestGemmasLeereAntwort(unittest.TestCase):
 
     def test_chat_ok(self):
         with mock.patch.object(hostlines.requests, "post",
-                               return_value=self._Resp("  text  "),
+                               return_value=self._Resp("  text  ",
+                                                       "stop"),
                                create=True):
             self.assertEqual(hostlines.chat("s", "u"), "text")
+
+    def test_chat_abgeschnitten_raise(self):
+        """M0.5.3h: finish_reason=length = Antwort bei max_tokens MITTEN
+        im Satz abgeschnitten (On-Air-Fund 18.12. 23:00: Bulletin endete
+        bei "Meanwhile, in ..."). KEIN sendbarer Text, klarer Fehler."""
+        with mock.patch.object(
+                hostlines.requests, "post",
+                return_value=self._Resp("Meanwhile, in", "length"),
+                create=True):
+            with self.assertRaises(hostlines.LLMError) as cm:
+                hostlines.chat("system", "user", max_tokens=4096)
+        self.assertIn("abgeschnitten", str(cm.exception))
 
     def test_chat_timeout_aus_config(self):
         """LLM-Timeout ist konfigurierbar (LLAMA_TIMEOUT_S, Default 240
@@ -472,7 +526,7 @@ class TestGemmasLeereAntwort(unittest.TestCase):
         self.assertEqual(captured["timeout"], hostlines.S.LLAMA_TIMEOUT_S)
         self.assertGreaterEqual(captured["timeout"], 240)
 
-    def test_generate_news_budget_4096(self):
+    def test_generate_news_budget_8192(self):
         captured = {}
 
         def fake_chat(system, user, max_tokens=300):
@@ -482,7 +536,9 @@ class TestGemmasLeereAntwort(unittest.TestCase):
         with mock.patch.object(hostlines, "chat", side_effect=fake_chat):
             text = news.generate_news({"hour": 3, "items": "- a"})
         self.assertEqual(text, BULLETIN)
-        self.assertEqual(captured["max_tokens"], 4096)
+        # 8192 statt 4096 (M0.5.3h): Gemma-Reasoning schluettelte bei
+        # 4096 mitten im Bulletin-Text das Budget auf (18.12. 23:00).
+        self.assertEqual(captured["max_tokens"], 8192)
 
     def test_leere_antwort_im_tick_unmarkiert(self):
         # Live-Pfad: LLMError aus generate_news -> Render-Exception ->
