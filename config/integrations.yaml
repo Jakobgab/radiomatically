@@ -1,0 +1,32 @@
+# API-Integrationen (SPEC 4.8).
+# Secrets NIE hier: die liegen in .env (z. B. AUDIOMUSE_TOKEN, JELLYFIN_API_KEY).
+
+llm:
+  base_url: "http://10.0.0.50:8080/v1"
+  model: "gemma-4-12b"
+  temperature: 0.9
+
+tts:
+  base_url: "http://10.0.0.50:8083"
+  host_speaker_ref: "/models/s2pro/ref.wav"
+  news_speaker_ref: ""    # leer = Host-Stimme, bis zweite Referenz besorgt (SPEC 6.2)
+
+audiomuse:
+  base_url: "http://10.0.0.50:8000"
+  token_env: "AUDIOMUSE_TOKEN"
+  top_per_seed: 50        # aehnlichste Songs je Seed (SPEC 3.2 Schritt 1)
+
+jellyfin:
+  base_url: "http://10.0.0.30:8096"
+  api_key_env: "JELLYFIN_API_KEY"
+  stat_base_url: "http://10.0.0.30:8011"   # Jellystat, Affinitaets-Score (SPEC 3.3)
+
+weather:
+  provider: "open_meteo"
+  locations:
+    - name: "Rohrbach"
+      lat: 48.57
+      lon: 14.53
+    - name: "Vienna"
+      lat: 48.21
+      lon: 16.37

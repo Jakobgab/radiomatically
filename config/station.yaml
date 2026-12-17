@@ -1,0 +1,21 @@
+# Stations-Grundwerte (SPEC 4.7)
+# Der Sendername ist offen (Radiomatically ist nur der Projektname, SPEC 0):
+# ein einzelner Wert, geaendert wird er genau hier.
+
+station_name: "STATION_NAME_TBD"
+language: "en"
+persona_style: "american"
+
+audio:
+  speech_lufs: -16        # Sprachclips; Musik bleibt unangetastet (SPEC 5)
+  crossfade_s: 8
+
+hour_anchors:
+  news_at: "00:00"        # Nachrichten exakt zur vollen Stunde (SPEC 1.1)
+  news_render_lead_min: 10   # Render um :50 fuer :00 (SPEC 4.1 Tier C)
+  weather_render_lead_min: 20
+
+rules:
+  song_cooldown_h: 8
+  artist_separation_min: 60
+  duration_tolerance_s: 30

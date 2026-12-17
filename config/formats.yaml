@@ -1,0 +1,307 @@
+# Format-Pool + Mood-Grid (SPEC 1.2, docs/SPEC.md)
+#
+# Erweiterung = neue Zeile: Ein neues Show-Format ist ein neuer Eintrag unter
+# `formats` plus der Name in der `formats`-Liste des Fensters. Ab der
+# naechsten Tagesplanung nimmt der Zufallspool es auf.
+#
+# seeds: "Artist - Titel" (exakt wie getaggt in der Bibliothek, case-insensitiv).
+#        Die Seeds definieren den Klang und laufen selbst mit (Format-Kern,
+#        hoeheres Ziehungsgewicht). Feinjustierung: Seeds anpassen.
+# density: Ansage-Dichte des Fensters (high/medium/low/minimal, SPEC 3.1).
+# exceptions: double_shot (Artist-Sperre im Block aufgehoben, SPEC 3.2),
+#             album_flow (Album Hour spielt ganze Alben in Track-Reihenfolge)
+
+planner:
+  seed_prefix: "radiomatically"
+  min_per_week: 1
+  special_days:
+    artist_spotlight_chance: 0.0   # M2: erst aus
+
+mood_grid:
+  - key: overnight
+    start_hour: 2
+    end_hour: 6
+    mood: "deep night flow, almost unmoderated"
+    energy: minimal
+    density: minimal
+    formats: [overnight_flow]
+  - key: morning
+    start_hour: 6
+    end_hour: 9
+    mood: "wake-up energy, classic rock sunshine"
+    energy: high
+    density: high
+    formats: [morning_drive, wake_up_call, rise_and_rock]
+  - key: midday
+    start_hour: 9
+    end_hour: 13
+    mood: "unhurried, album-oriented focus, city pop"
+    energy: medium
+    density: medium
+    formats: [deep_cuts, city_pop_brunch, the_sunday_paper]
+  - key: afternoon
+    start_hour: 13
+    end_hour: 17
+    mood: "afternoon drive, guitars up"
+    energy: high
+    density: high
+    formats: [afternoon_drive, eighties_overdrive, guitar_hour]
+  - key: prime
+    start_hour: 17
+    end_hour: 20
+    mood: "the day's peak: featured album, long tracks, epic"
+    energy: epic
+    density: low
+    formats: [album_hour, progressive_nights, songwriters]
+  - key: evening
+    start_hour: 20
+    end_hour: 23
+    mood: "evening ease, rock core, rotating flavors"
+    energy: medium
+    density: medium
+    formats: [evening_core, neo_psychedelia_night, indie_hour, vinyl_classics]
+  - key: latenight
+    start_hour: 23
+    end_hour: 26           # = 02:00 Folgetag
+    mood: "winding down, mellow, sparse talking"
+    energy: low
+    density: low
+    formats: [late_night_low, the_night_shift]
+
+# Wochenend-Anker (SPEC 1.2 Ebene 3): Samstag-Marathon, Sonntag-Countdown.
+anchors:
+  saturday:
+    prime: album_marathon
+  sunday:
+    afternoon: classic_rock_countdown
+
+formats:
+  morning_drive:
+    name: "The Morning Drive"
+    seeds:
+      - "Fleetwood Mac - Dreams"
+      - "Eagles - Take It Easy"
+      - "Doobie Brothers - Listen to the Music"
+      - "Bob Seger - Night Moves"
+      - "Rolling Stones - Start Me Up"
+    music:
+      genre_keywords: [classic rock, rock, pop rock]
+      era: [1970, 1985]
+    exceptions: []
+  wake_up_call:
+    name: "Wake-Up Call"
+    seeds:
+      - "Eagles - Hotel California"
+      - "Fleetwood Mac - Go Your Own Way"
+      - "Doobie Brothers - Long Train Runnin'"
+      - "America - Sister Golden Hair"
+    music:
+      genre_keywords: [classic rock, soft rock]
+      era: [1970, 1985]
+    exceptions: []
+  rise_and_rock:
+    name: "Rise & Rock"
+    seeds:
+      - "Led Zeppelin - Rock and Roll"
+      - "The Rolling Stones - Jumpin' Jack Flash"
+      - "Deep Purple - Smoke on the Water"
+      - "The Who - Baba O'Riley"
+    music:
+      genre_keywords: [hard rock, rock, classic rock]
+      era: [1965, 1985]
+    exceptions: []
+  deep_cuts:
+    name: "Deep Cuts"
+    seeds:
+      - "Genesis - Firth of Fifth"
+      - "Steely Dan - Aja"
+      - "King Crimson - Epitaph"
+      - "Yes - Roundabout"
+      - "Pink Floyd - Shine On You Crazy Diamond"
+    music:
+      genre_keywords: [progressive rock, art rock, jazz rock, album rock]
+      era: [1968, 1982]
+    exceptions: []
+  city_pop_brunch:
+    name: "City Pop Brunch"
+    seeds:
+      - "Tatsuro Yamashita - Sparkle"
+      - "Mariya Takeuchi - Plastic Love"
+      - "Anri - Cat's Eye"
+      - "Miki Matsubara - Mayonaka no Door"
+    music:
+      genre_keywords: [city pop, funk, boogie, j-pop]
+      era: [1978, 1990]
+    exceptions: []
+  the_sunday_paper:
+    name: "The Sunday Paper"
+    seeds:
+      - "America - Ventura Highway"
+      - "Gerry Rafferty - Baker Street"
+      - "Boz Scaggs - Lowdown"
+      - "Steely Dan - Reeling in the Years"
+    music:
+      genre_keywords: [soft rock, yacht rock, mellow]
+      era: [1970, 1985]
+    exceptions: []
+  afternoon_drive:
+    name: "The Afternoon Drive"
+    seeds:
+      - "Billy Idol - Rebel Yell"
+      - "Def Leppard - Pour Some Sugar on Me"
+      - "ZZ Top - Sharp Dressed Man"
+      - "Bon Jovi - You Give Love a Bad Name"
+    music:
+      genre_keywords: [rock, hard rock, arena rock]
+      era: [1975, 1995]
+    exceptions: []
+  eighties_overdrive:
+    name: "80s Overdrive"
+    seeds:
+      - "Billy Idol - White Wedding"
+      - "Toto - Rosanna"
+      - "Survivor - Eye of the Tiger"
+      - "Def Leppard - Hysteria"
+    music:
+      genre_keywords: [new wave, synth-pop, 80s, pop rock]
+      era: [1980, 1989]
+    exceptions: []
+  guitar_hour:
+    name: "Guitar Hour"
+    seeds:
+      - "Pearl Jam - Even Flow"
+      - "Led Zeppelin - Good Times Bad Times"
+      - "Jimi Hendrix - All Along the Watchtower"
+      - "Stevie Ray Vaughan - Pride and Joy"
+    music:
+      genre_keywords: [blues rock, guitar, grunge, rock]
+      era: [1965, 1995]
+    exceptions: []
+  album_hour:
+    name: "The Album Hour"
+    seeds:
+      - "Pink Floyd - Echoes"
+      - "King Crimson - In the Wake of Poseidon"
+      - "Genesis - Supper's Ready"
+    music:
+      genre_keywords: [progressive rock, album rock, psychedelic]
+      era: [1968, 1980]
+    exceptions: [album_flow]
+  progressive_nights:
+    name: "Progressive Nights"
+    seeds:
+      - "King Crimson - Starless"
+      - "Pink Floyd - Astronomy Domine"
+      - "Genesis - The Cinema Show"
+      - "Jethro Tull - Aqualung"
+    music:
+      genre_keywords: [progressive rock, art rock]
+      era: [1968, 1982]
+    exceptions: []
+  songwriters:
+    name: "Songwriters"
+    seeds:
+      - "Steely Dan - Deacon Blues"
+      - "Genesis - Dancing with the Moonlit Knight"
+      - "Elton John - Madman Across the Water"
+      - "Jackson Browne - The Pretender"
+    music:
+      genre_keywords: [singer-songwriter, piano rock, album rock]
+      era: [1970, 1985]
+    exceptions: []
+  evening_core:
+    name: "Evening Core"
+    seeds:
+      - "Fleetwood Mac - The Chain"
+      - "Eagles - Life in the Fast Lane"
+      - "Rolling Stones - Gimme Shelter"
+      - "Queen - Somebody to Love"
+    music:
+      genre_keywords: [classic rock, rock]
+      era: [1965, 1990]
+    exceptions: []
+  neo_psychedelia_night:
+    name: "Neo-Psychedelia Night"
+    seeds:
+      - "Tame Impala - Let It Happen"
+      - "Tame Impala - Elephant"
+      - "Unknown Mortal Orchestra - So Good at Being in Trouble"
+      - "Pond - Sweep Me Off My Feet"
+    music:
+      genre_keywords: [psychedelic, neo-psychedelia, indie rock, psych pop]
+      era: [2010, 2026]
+    exceptions: []
+  indie_hour:
+    name: "The Indie Hour"
+    seeds:
+      - "Car Seat Headrest - Sober to Death"
+      - "Car Seat Headrest - Drunk Drivers/Killer Whales"
+      - "Mac DeMarco - Ode to Viceroy"
+      - "Beach House - Space Song"
+    music:
+      genre_keywords: [indie, lo-fi, indie rock, dream pop]
+      era: [2005, 2026]
+    exceptions: []
+  vinyl_classics:
+    name: "Vinyl Classics"
+    seeds:
+      - "Masayoshi Takanaka - Blue Lagoon"
+      - "Fleetwood Mac - Everywhere"
+      - "Steely Dan - Do It Again"
+      - "Tatsuro Yamashita - Ride on Time"
+    music:
+      genre_keywords: [classic rock, city pop, yacht rock]
+      era: [1970, 1990]
+    exceptions: []
+  late_night_low:
+    name: "Late Night Low"
+    seeds:
+      - "Radiohead - No Surprises"
+      - "The Smashing Pumpkins - 1979"
+      - "Fleetwood Mac - Landslide"
+      - "Nick Drake - Pink Moon"
+    music:
+      genre_keywords: [mellow, slowcore, indie, folk rock]
+      era: [1968, 2026]
+    exceptions: []
+  the_night_shift:
+    name: "The Night Shift"
+    seeds:
+      - "Tycho - A Walk"
+      - "Bonobo - Kerala"
+      - "Khruangbin - August 10"
+    music:
+      genre_keywords: [lo-fi, instrumental, downtempo, electronic]
+      era: [2000, 2026]
+    exceptions: []
+  overnight_flow:
+    name: "Overnight Flow"
+    seeds:
+      - "Pink Floyd - Us and Them"
+      - "Dire Straits - Brothers in Arms"
+      - "Tycho - A Walk"
+    music:
+      genre_keywords: [mellow, ambient, progressive rock, downtempo]
+      era: [1970, 2026]
+    exceptions: []
+  album_marathon:
+    name: "Album Marathon"
+    seeds:
+      - "Pink Floyd - Echoes"
+      - "King Crimson - Starless"
+      - "Genesis - Supper's Ready"
+    music:
+      genre_keywords: [progressive rock, album rock, psychedelic]
+      era: [1968, 1980]
+    exceptions: [album_flow]
+  classic_rock_countdown:
+    name: "The Classic Rock Countdown"
+    seeds:
+      - "Led Zeppelin - Stairway to Heaven"
+      - "Queen - Bohemian Rhapsody"
+      - "Eagles - Hotel California"
+      - "Rolling Stones - Paint It Black"
+    music:
+      genre_keywords: [classic rock, rock]
+      era: [1965, 1990]
+    exceptions: [double_shot]

@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""directorctl - Bedienungswerkzeug (SPEC 4.7).
+
+  plan      Tagesplan fuer ein Datum erzeugen (braucht config/ + state/)
+  simulate  Komplettdurchlauf mit Fake-Bibliothek: kein Infrastrukturbedarf
+  show      gespeicherten Tagesplan anzeigen
+  selftest  Testsuite (tests/) ausfuehren
+
+Beispiele:
+  python3 director/directorctl.py simulate
+  python3 director/directorctl.py plan --date 2026-12-18
+  python3 director/directorctl.py show --date 2026-12-18
+"""
+
+import argparse
+import os
+import random
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from src import cfg, picker, schedule  # noqa: E402
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _paths(args) -> tuple:
+    config_dir = args.config_dir or os.path.join(REPO_ROOT, "config")
+    state_dir = args.state_dir or os.path.join(REPO_ROOT, "state")
+    return config_dir, state_dir
+
+
+# ---------------------------------------------------------------- simulate
+
+def fake_library(n: int = 120, seed: int = 42) -> list:
+    """Deterministische Fake-Bibliothek: kuratierte Seed-Titel + Fuellwerk.
+
+    Nur fuer simulate/Tests. Die Seed-Eintraege entsprechen den Seeds aus
+    config/formats.yaml, damit der Format-Kern sichtbar wird.
+    """
+    # (artist, title, genre, year, dauer_s)
+    curated = [
+        ("Fleetwood Mac", "Dreams", "classic rock", 1977, 258),
+        ("Eagles", "Take It Easy", "classic rock", 1972, 234),
+        ("Doobie Brothers", "Listen to the Music", "classic rock", 1972, 290),
+        ("Bob Seger", "Night Moves", "classic rock", 1976, 285),
+        ("Rolling Stones", "Start Me Up", "classic rock", 1981, 216),
+        ("Eagles", "Hotel California", "soft rock", 1976, 391),
+        ("Fleetwood Mac", "Go Your Own Way", "classic rock", 1977, 218),
+        ("America", "Sister Golden Hair", "soft rock", 1975, 201),
+        ("Led Zeppelin", "Rock and Roll", "hard rock", 1971, 220),
+        ("Rolling Stones", "Jumpin' Jack Flash", "rock", 1968, 224),
+        ("Deep Purple", "Smoke on the Water", "hard rock", 1972, 370),
+        ("The Who", "Baba O'Riley", "rock", 1971, 317),
+        ("Genesis", "Firth of Fifth", "progressive rock", 1973, 595),
+        ("Steely Dan", "Aja", "jazz rock", 1977, 480),
+        ("King Crimson", "Epitaph", "progressive rock", 1969, 528),
+        ("Yes", "Roundabout", "progressive rock", 1971, 512),
+        ("Pink Floyd", "Shine On You Crazy Diamond", "progressive rock", 1975, 810),
+        ("Tatsuro Yamashita", "Sparkle", "city pop", 1982, 255),
+        ("Mariya Takeuchi", "Plastic Love", "city pop", 1984, 230),
+        ("Anri", "Cat's Eye", "city pop funk", 1983, 260),
+        ("Miki Matsubara", "Mayonaka no Door", "city pop", 1979, 200),
+        ("America", "Ventura Highway", "soft rock", 1972, 228),
+        ("Gerry Rafferty", "Baker Street", "soft rock", 1978, 380),
+        ("Boz Scaggs", "Lowdown", "yacht rock", 1976, 344),
+        ("Steely Dan", "Reeling in the Years", "jazz rock", 1972, 276),
+        ("Billy Idol", "Rebel Yell", "hard rock", 1983, 295),
+        ("Def Leppard", "Pour Some Sugar on Me", "arena rock", 1987, 270),
+        ("ZZ Top", "Sharp Dressed Man", "arena rock", 1983, 260),
+        ("Bon Jovi", "You Give Love a Bad Name", "arena rock", 1986, 205),
+        ("Billy Idol", "White Wedding", "new wave", 1982, 260),
+        ("Toto", "Rosanna", "80s pop rock", 1982, 320),
+        ("Survivor", "Eye of the Tiger", "arena rock", 1982, 245),
+        ("Def Leppard", "Hysteria", "arena rock", 1987, 327),
+        ("Pearl Jam", "Even Flow", "grunge", 1991, 293),
+        ("Led Zeppelin", "Good Times Bad Times", "hard rock", 1969, 165),
+        ("Jimi Hendrix", "All Along the Watchtower", "blues rock", 1968, 240),
+        ("Stevie Ray Vaughan", "Pride and Joy", "blues rock", 1983, 235),
+        ("Pink Floyd", "Echoes", "progressive rock", 1971, 1416),
+        ("King Crimson", "In the Wake of Poseidon", "progressive rock", 1970, 356),
+        ("Genesis", "Supper's Ready", "progressive rock", 1972, 1495),
+        ("King Crimson", "Starless", "progressive rock", 1974, 732),
+        ("Pink Floyd", "Astronomy Domine", "progressive rock", 1967, 256),
+        ("Genesis", "The Cinema Show", "progressive rock", 1973, 641),
+        ("Jethro Tull", "Aqualung", "progressive rock", 1971, 378),
+        ("Steely Dan", "Deacon Blues", "jazz rock", 1977, 474),
+        ("Genesis", "Dancing with the Moonlit Knight", "progressive rock", 1973, 504),
+        ("Elton John", "Madman Across the Water", "piano rock", 1971, 342),
+        ("Jackson Browne", "The Pretender", "singer-songwriter", 1976, 370),
+        ("Fleetwood Mac", "The Chain", "classic rock", 1977, 269),
+        ("Eagles", "Life in the Fast Lane", "classic rock", 1976, 279),
+        ("Rolling Stones", "Gimme Shelter", "classic rock", 1969, 272),
+        ("Queen", "Somebody to Love", "classic rock", 1976, 297),
+        ("Tame Impala", "Let It Happen", "psychedelic indie rock", 2015, 467),
+        ("Tame Impala", "Elephant", "psychedelic indie rock", 2012, 213),
+        ("Unknown Mortal Orchestra", "So Good at Being in Trouble", "psychedelic indie rock", 2013, 245),
+        ("Pond", "Sweep Me Off My Feet", "psychedelic indie rock", 2017, 260),
+        ("Car Seat Headrest", "Sober to Death", "indie lo-fi rock", 2016, 250),
+        ("Car Seat Headrest", "Drunk Drivers/Killer Whales", "indie lo-fi rock", 2016, 350),
+        ("Mac DeMarco", "Ode to Viceroy", "indie lo-fi rock", 2012, 245),
+        ("Beach House", "Space Song", "dream pop indie", 2015, 217),
+        ("Masayoshi Takanaka", "Blue Lagoon", "city pop", 1979, 320),
+        ("Fleetwood Mac", "Everywhere", "classic rock", 1987, 230),
+        ("Steely Dan", "Do It Again", "jazz rock", 1972, 335),
+        ("Tatsuro Yamashita", "Ride on Time", "city pop", 1980, 250),
+        ("Radiohead", "No Surprises", "mellow indie rock", 1997, 229),
+        ("The Smashing Pumpkins", "1979", "mellow indie rock", 1995, 280),
+        ("Fleetwood Mac", "Landslide", "mellow folk rock", 1975, 200),
+        ("Nick Drake", "Pink Moon", "mellow folk rock", 1972, 180),
+        ("Tycho", "A Walk", "instrumental electronic downtempo", 2011, 325),
+        ("Bonobo", "Kerala", "instrumental electronic downtempo", 2013, 300),
+        ("Khruangbin", "August 10", "instrumental downtempo", 2015, 320),
+        ("Pink Floyd", "Us and Them", "mellow progressive rock", 1973, 470),
+        ("Dire Straits", "Brothers in Arms", "mellow classic rock", 1985, 402),
+        ("Led Zeppelin", "Stairway to Heaven", "classic rock", 1971, 482),
+        ("Queen", "Bohemian Rhapsody", "classic rock", 1975, 354),
+        ("Rolling Stones", "Paint It Black", "classic rock", 1966, 205),
+    ]
+    songs = []
+    for artist, title, genre, year, dur in curated:
+        songs.append({
+            "path": f"/music/{artist}/{title}.mp3".replace(" ", "_"),
+            "artist": artist, "title": title,
+            "album": f"{artist} Album", "genre": genre,
+            "year": year, "duration_s": float(dur),
+            "energy": 0.6,
+        })
+
+    rng = random.Random(seed)
+    artists = {
+        "Fleetwood Mac": "classic rock", "Eagles": "classic rock",
+        "Steely Dan": "jazz rock", "Genesis": "progressive rock",
+        "Tame Impala": "psychedelic indie rock", "Billy Idol": "new wave",
+        "Def Leppard": "arena rock", "Toto": "80s pop rock",
+        "Car Seat Headrest": "indie lo-fi rock", "Mariya Takeuchi": "city pop",
+        "Tycho": "instrumental electronic downtempo",
+    }
+    titles = ["Night Moves", "Sparkle", "Aja", "Echoes", "Let It Happen",
+              "Rebel Yell", "Rosanna", "Hysteria", "No Surprises", "A Walk"]
+    for i in range(n):
+        artist, genre = rng.choice(list(artists.items()))
+        title = f"{rng.choice(titles)} {rng.choice(['', '', 'II', 'Live'])}".strip()
+        if any(s["artist"] == artist and s["title"] == title for s in songs):
+            continue
+        songs.append({
+            "path": f"/music/{artist}/{title}_{i}.mp3".replace(" ", "_"),
+            "artist": artist, "title": title,
+            "album": f"Album {i // 8 + 1}", "genre": genre,
+            "year": 1975 + rng.randint(0, 40),
+            "duration_s": float(rng.randint(150, 420)),
+            "energy": 0.5,
+        })
+    return songs
+
+
+def cmd_simulate(args) -> int:
+    config_dir, state_dir = _paths(args)
+    from datetime import date
+    day = date.fromisoformat(args.date) if args.date else date.today()
+    os.makedirs(state_dir, exist_ok=True)
+
+    conf = cfg.load_configs(config_dir)["formats"]
+
+    plan = schedule.plan_day(day, conf, state_dir)
+    print(schedule.render_plan(plan))
+    print()
+
+    # Nach dem Tagesplan: ein Musikblock des Nachmittagsfensters durchspielen
+    win = next((w for w in plan["windows"] if w["key"] == "afternoon"), plan["windows"][0])
+    fmt_key = win["format"]
+    fmt = conf["formats"][fmt_key]
+    print(f"Simulierter Musikblock im Fenster '{win['key']}' ({win['format_name']}):")
+    print(f"  Seeds: {', '.join(fmt['seeds'][:3])} ...")
+    print()
+
+    lib = fake_library()
+    now_s = 12 * 3600.0
+    played = [{"artist": "Fleetwood Mac", "title": "Dreams", "ts": now_s - 120 * 60}]
+    pick = picker.pick_block(lib, fmt, window_s=20 * 60, played=played,
+                             now_s=now_s, rng=random.Random(1))
+    print("Songfolge:")
+    for s in pick.songs:
+        print(f"  - {s['artist']} - {s['title']} "
+              f"({int(s['duration_s']) // 60}:{int(s['duration_s']) % 60:02d})")
+    print(f"\nModus: {pick.mode} | gefuellt: {int(pick.filled_s)}s von {int(pick.target_s)}s")
+    print("\nEntscheidungs-Log:")
+    for line in pick.log:
+        print(f"  | {line}")
+    print("\nPlan gespeichert unter:", schedule.plan_path(state_dir, day))
+    return 0
+
+
+# ---------------------------------------------------------------- plan/show
+
+def cmd_plan(args) -> int:
+    from datetime import date
+    config_dir, state_dir = _paths(args)
+    day = date.fromisoformat(args.date) if args.date else date.today()
+    conf = cfg.load_configs(config_dir)["formats"]
+    plan = schedule.plan_day(day, conf, state_dir)
+    print(schedule.render_plan(plan))
+    print("\nPlan gespeichert unter:", schedule.plan_path(state_dir, day))
+    return 0
+
+
+def cmd_show(args) -> int:
+    from datetime import date
+    _, state_dir = _paths(args)
+    day = date.fromisoformat(args.date) if args.date else date.today()
+    plan = schedule.load_plan(state_dir, day)
+    if not plan:
+        print(f"Kein Plan fuer {day.isoformat()} gefunden.")
+        return 1
+    print(schedule.render_plan(plan))
+    return 0
+
+
+def cmd_selftest(args) -> int:
+    import subprocess
+    r = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s",
+         os.path.join(REPO_ROOT, "tests"), "-v"],
+        cwd=REPO_ROOT,
+    )
+    return r.returncode
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="directorctl",
+                                 description="Radiomatically Director CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p):
+        p.add_argument("--date", help="YYYY-MM-DD (Default: heute)")
+        p.add_argument("--config-dir", help="Default: config/ im Repo")
+        p.add_argument("--state-dir", help="Default: state/ im Repo")
+
+    common(sub.add_parser("simulate", help="Tagesplan + Picker mit Fake-Bibliothek"))
+    common(sub.add_parser("plan", help="Tagesplan erzeugen (nur Format-Clock)"))
+    common(sub.add_parser("show", help="Tagesplan anzeigen"))
+    sub.add_parser("selftest", help="Testsuite ausfuehren")
+
+    args = ap.parse_args()
+    fn = {"simulate": cmd_simulate, "plan": cmd_plan,
+          "show": cmd_show, "selftest": cmd_selftest}[args.cmd]
+    sys.exit(fn(args))
+
+
+if __name__ == "__main__":
+    main()
