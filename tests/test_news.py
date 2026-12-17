@@ -179,17 +179,61 @@ class TestFeeds(unittest.TestCase):
             return _Resp(RSS_XML)
         with mock.patch.object(news, "urlopen", fake_urlopen):
             feeds = news.fetch_headlines(["https://rss.orf.at/x.xml"], 2)
-        self.assertEqual(feeds, [("rss.orf.at",
+        self.assertEqual(feeds, [("AUSTRIA", "rss.orf.at",
                                   ["Budget: Regierung einigt sich auf "
                                    "Neuheit \u00d6kostrom",
                                    "Zeitungsstreit in Wien geht weiter"])])
 
     def test_context_format(self):
-        ctx = news.context_for_news(dt(15, 0),
-                                    [("rss.orf.at", ["A", "B"])])
+        ctx = news.context_for_news(dt(15, 0), [
+            ("AUSTRIA", "rss.orf.at", ["A", "B"]),
+            ("WORLD", "www.tagesschau.de", ["C"]),
+        ])
         self.assertEqual(ctx["hour"], 3)
-        self.assertIn("[rss.orf.at]", ctx["items"])
+        # Bloecke gegliedert, in BLOCK_ORDER-Reihenfolge
+        self.assertIn("[AUSTRIA - rss.orf.at]", ctx["items"])
+        self.assertIn("[WORLD - www.tagesschau.de]", ctx["items"])
         self.assertIn("- A", ctx["items"])
+        self.assertLess(ctx["items"].index("[AUSTRIA"),
+                        ctx["items"].index("[WORLD"))
+
+    def test_block_zuordnung(self):
+        self.assertEqual(news.block_for_url(
+            "https://rss.orf.at/oesterreich.xml"), "AUSTRIA")
+        self.assertEqual(news.block_for_url(
+            "https://www.tagesschau.de/ausland/europa/index~rss2.xml"),
+            "EUROPE")
+        self.assertEqual(news.block_for_url(
+            "https://www.tagesschau.de/ausland/index~rss2.xml"), "WORLD")
+        self.assertEqual(news.block_for_url("https://x.example/feed"),
+                         "WORLD")
+
+    def test_dedupe_ueber_feeds(self):
+        """Tagesschau-Feeds ueberlappen sich: identische Titel nur 1x,
+        der zuerst liefernde Feed behaelt sie."""
+        xml_orf = (b"<rss version='2.0'><channel>"
+                   b"<item><title>Titel Eins</title></item></channel></rss>")
+        xml_dup = (b"<rss version='2.0'><channel>"
+                   b"<item><title>titel eins</title></item>"
+                   b"<item><title>Titel Zwei</title></item>"
+                   b"</channel></rss>")
+
+        def fake_urlopen(req, timeout):
+            return _Resp(xml_orf if "orf" in req.full_url else xml_dup)
+
+        with mock.patch.object(news, "urlopen", fake_urlopen):
+            feeds = news.fetch_headlines(
+                ["https://rss.orf.at/x.xml",
+                 "https://www.tagesschau.de/ausland/index~rss2.xml"], 8)
+        self.assertEqual(feeds, [
+            ("AUSTRIA", "rss.orf.at", ["Titel Eins"]),
+            ("WORLD", "www.tagesschau.de", ["Titel Zwei"]),
+        ])
+
+    def test_news_prompt_drei_bloecke(self):
+        """Der System-Prompt pinnt das Drei-Block-Format (SPEC 4.4)."""
+        for block in ("AUSTRIA", "EUROPE", "WORLD"):
+            self.assertIn(block, persona.NEWS_SYSTEM_PROMPT)
 
 
 class TestValidateNews(unittest.TestCase):
@@ -223,8 +267,10 @@ class TestNewsTick(unittest.TestCase):
         os.makedirs(self.onair)
         self.ledger = ledgermod.Ledger(
             os.path.join(self.state, "ledger.json"))
-        self.feeds = [("rss.orf.at", ["Schlagzeile A", "Schlagzeile B"]),
-                      ("www.tagesschau.de", ["Europa-Schlagzeile"])]
+        self.feeds = [("AUSTRIA", "rss.orf.at",
+                       ["Schlagzeile A", "Schlagzeile B"]),
+                      ("WORLD", "www.tagesschau.de",
+                       ["Europa-Schlagzeile"])]
         self.pushed = []
         self.chain_out = []
 
@@ -332,7 +378,8 @@ class TestRenderProbe(unittest.TestCase):
             state = os.path.join(d, "state")
             os.makedirs(state)
             out = os.path.join(d, "probe.mp3")
-            feeds = [("rss.orf.at", ["Schlagzeile A", "Schlagzeile B"])]
+            feeds = [("AUSTRIA", "rss.orf.at",
+                     ["Schlagzeile A", "Schlagzeile B"])]
             with mock.patch("src.audio.voice_chain",
                             side_effect=lambda i, o: o), \
                  mock.patch("src.tts.synthesize",
@@ -357,7 +404,7 @@ class TestRenderProbe(unittest.TestCase):
             state = os.path.join(d, "state")
             os.makedirs(state)
             out = os.path.join(d, "probe.mp3")
-            feeds = [("rss.orf.at", ["A"])]
+            feeds = [("AUSTRIA", "rss.orf.at", ["A"])]
             with mock.patch("src.audio.voice_chain",
                             side_effect=lambda i, o: o), \
                  mock.patch("src.tts.synthesize",
@@ -421,7 +468,7 @@ class TestGemmasLeereAntwort(unittest.TestCase):
             os.makedirs(state)
             os.makedirs(onair)
             ledger = ledgermod.Ledger(os.path.join(state, "ledger.json"))
-            feeds = [("rss.orf.at", ["Schlagzeile A"])]
+            feeds = [("AUSTRIA", "rss.orf.at", ["Schlagzeile A"])]
             with mock.patch.object(news, "fetch_headlines",
                                   side_effect=lambda u, n: feeds), \
                  mock.patch.object(hostlines, "chat",

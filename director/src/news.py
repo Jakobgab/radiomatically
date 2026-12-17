@@ -129,6 +129,22 @@ def due_news_push(now: datetime, conf: dict,
 
 # ---------------------------------------------------------------- Feeds
 
+# Drei-Block-Format (SPEC 4.4, Jakobs Quellen 18.12.): Jeder Feed gehoert
+# zu einem Block des Bulletins. Substring-Treffer, erster gewinnt; alles
+# Unbekannte landet im World-Block (faelschliche Einordnung waere schlimmer
+# als der Sammelblock).
+BLOCK_ORDER = ("AUSTRIA", "EUROPE", "WORLD")
+
+
+def block_for_url(url: str) -> str:
+    u = (url or "").lower()
+    if "orf.at" in u:
+        return "AUSTRIA"
+    if "europa" in u:
+        return "EUROPE"
+    return "WORLD"
+
+
 def _feed_titles(xml_bytes: bytes) -> list[str]:
     """Titel aus RSS 2.0 (<item><title>) oder Atom (<entry><title>).
 
@@ -150,15 +166,23 @@ def _feed_titles(xml_bytes: bytes) -> list[str]:
 
 def fetch_headlines(urls: list[str], num_items: int,
                     timeout_s: float = FEED_TIMEOUT_S) -> list[tuple]:
-    """Schlagzeilen je Feed: [(label, [titel, ...]), ...].
+    """Schlagzeilen je Feed: [(block, label, [titel, ...]), ...].
 
     Ein toter Feed wirft nicht: er wird geloggt und uebersprungen, die
     anderen Feeds liefern trotzdem Material (Redundanz-Verzicht gilt
-    NIE gegen die ganze Stunde: 0 Feeds = 0 News). Label = Domain.
+    NIE gegen die ganze Stunde: 0 Feeds = 0 News). Label = Domain,
+    Block = block_for_url (Drei-Block-Format).
+
+    Cross-Feed-Dedupe: Die Tagesschau-Feeds ueberlappen sich (Europa-
+    Meldungen laufen auch im Auslands-Feed) - identische Titel (case-
+    fold) verschwinden, der Feed, der sie ZUERST geliefert hat, behaelt
+    sie. Reihenfolge der Feeds = Reihenfolge in NEWS_FEEDS.
     """
     out = []
+    seen = set()
     for url in urls:
         label = url.split("//")[-1].split("/")[0]
+        block = block_for_url(url)
         try:
             req = Request(url, headers={"User-Agent": FEED_USER_AGENT})
             with urlopen(req, timeout=timeout_s) as r:
@@ -166,16 +190,32 @@ def fetch_headlines(urls: list[str], num_items: int,
         except Exception as exc:  # noqa: BLE001 - ein Feed darf sterben
             log.warning("News-Feed %s unerreichbar (%s)", url, exc)
             continue
-        if titles:
-            out.append((label, titles[:num_items]))
+        fresh = []
+        for t in titles[:num_items]:
+            key = t.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            fresh.append(t)
+        if fresh:
+            out.append((block, label, fresh))
     return out
 
 
 def _format_items(feed_titles: list[tuple]) -> str:
+    """Items nach Bloecken gegliedert, in BLOCK_ORDER-Reihenfolge."""
     parts = []
-    for label, titles in feed_titles:
-        parts.append(f"[{label}]\n" +
-                     "\n".join(f"- {t}" for t in titles))
+    for block in BLOCK_ORDER:
+        lines = []
+        for b, label, titles in feed_titles:
+            if b != block:
+                continue
+            if lines:
+                lines.append("")
+            lines.append(f"[{block} - {label}]")
+            lines.extend(f"- {t}" for t in titles)
+        if lines:
+            parts.append("\n".join(lines))
     return "\n\n".join(parts)
 
 

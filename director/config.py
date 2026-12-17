@@ -26,13 +26,15 @@ class Settings:
     TTS_ENGINE = _get("TTS_ENGINE", "piper")
     PIPER_VOICE = _get("PIPER_VOICE", "/voices/de_DE-thorsten-high")
 
-    # News (SPEC 4.4: ORF Oesterreich / Tagesschau Europa / Standard
-    # International; .env.example dokumentiert dieselben als Override)
+    # News (Jakobs Quellen, 18.12.2026): ORF Oesterreich /
+    # Tagesschau Europa / Tagesschau International (ausland) - das
+    # Bulletin gliedert sich in die Bloecke Austria/Europe/World
+    # (src/news.py block_for_url, persona NEWS_SYSTEM_PROMPT).
     NEWS_FEEDS = [f.strip() for f in _get(
         "NEWS_FEEDS",
         "https://rss.orf.at/oesterreich.xml,"
         "https://www.tagesschau.de/ausland/europa/index~rss2.xml,"
-        "https://www.derstandard.at/rss/international",
+        "https://www.tagesschau.de/ausland/index~rss2.xml",
     ).split(",") if f.strip()]
     NEWS_NUM_ITEMS = int(_get("NEWS_NUM_ITEMS", "8"))
 
