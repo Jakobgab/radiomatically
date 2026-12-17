@@ -15,7 +15,12 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      - ./volumes/icecast_logs:/var/log/icecast2
+      # Named Volume statt Bind-Mount: Der icecast-Prozess laeuft als
+      # Nicht-root-User, ein frischer ./volumes-Bind-Mount gehoert root:root
+      # und Icecast koennte seine Logs nicht anlegen. Das Named Volume erbt
+      # die Rechte aus dem Image (icecast:icecast). Lesen per
+      # docker compose exec icecast tail -f /var/log/icecast2/error.log
+      - icecast_logs:/var/log/icecast2
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8000/ || exit 1"]
       interval: 30s
@@ -73,3 +78,6 @@ services:
 
 # volumes/ wird zur Laufzeit befüllt (onair-Clips, Playlists, State, Logs) und
 # bewusst NICHT in Git gepflegt (siehe .gitignore).
+
+volumes:
+  icecast_logs:
