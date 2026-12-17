@@ -8,6 +8,7 @@
   diag      Formate gegen Bibliothek + Similarity-Cache diagnostizieren
   simulate  Komplettdurchlauf mit Fake-Bibliothek: kein Infrastrukturbedarf
   show      gespeicherten Tagesplan anzeigen
+  news      Nachrichten-Zyklus rendern (Probe: kein Push/Marker/Ledger)
   truth     reale Playout-Position (ICY-Wahrheit) anzeigen
   truth-jump  Playout an die Plan-Uhr-Position vorspulen (M3U-Schnitt,
              nach Neustart-Verwerfung; laufender Song spielt aus)
@@ -20,6 +21,7 @@ Beispiele:
   python3 director/directorctl.py build --date 2026-12-18
   python3 director/directorctl.py build --fake-library   # ohne Musik-VM testen
   python3 director/directorctl.py show --date 2026-12-18
+  python3 director/directorctl.py news            # Probe-Clip nach <state>/probes/
 """
 
 import argparse
@@ -425,6 +427,29 @@ def cmd_show(args) -> int:
     return 0
 
 
+def cmd_news(args) -> int:
+    """News-Zyklus on demand: rendern, NICHT on air (Probe).
+
+    Feeds -> Gemma -> S2-Pro -> MP3 im State-Verzeichnis (Default
+    <state>/probes/news_<timestamp>.mp3). Kein Queue-Push, kein
+    Marker, kein Ledger: Der laufende Sender bleibt unberuehrt.
+    """
+    from datetime import datetime
+    from src import news
+    config_dir, state_dir = _paths(args)
+    station = cfg.load_configs(config_dir)["station"]
+    try:
+        text, path = news.render_probe(station, out_path=args.out,
+                                       now=datetime.now(), state_dir=state_dir)
+    except Exception as exc:  # noqa: BLE001 - Probe darf scheitern
+        print(f"News-Probe fehlgeschlagen: {exc}")
+        return 1
+    print(text)
+    print(f"\nAudio: {path}")
+    print("(Probe: kein Queue-Push, kein Marker, kein Ledger-Eintrag)")
+    return 0
+
+
 def cmd_truth(args) -> int:
     from datetime import datetime
     from src import truth as truthmod
@@ -525,6 +550,12 @@ def build_parser():
     common(sub.add_parser("plan", help="Tagesplan erzeugen (nur Format-Clock)"))
     common(sub.add_parser("show", help="Tagesplan anzeigen"))
 
+    p_news = sub.add_parser("news",
+                            help="Nachrichten-Zyklus rendern (Probe, kein Push)")
+    p_news.add_argument("--out",
+                        help="MP3-Ziel (Default: <state>/probes/news_<ts>.mp3)")
+    common(p_news)
+
     p_truth = sub.add_parser("truth",
                              help="Reale Playout-Position anzeigen (Wahrheit)")
     p_truth.add_argument("--date", help=argparse.SUPPRESS)
@@ -580,7 +611,7 @@ def main():
     args = ap.parse_args()
     fn = {"simulate": cmd_simulate, "plan": cmd_plan, "build": cmd_build,
           "scan": cmd_scan, "simfetch": cmd_simfetch, "diag": cmd_diag,
-          "show": cmd_show, "truth": cmd_truth,
+          "show": cmd_show, "news": cmd_news, "truth": cmd_truth,
           "truth-jump": cmd_truth_jump, "selftest": cmd_selftest}[args.cmd]
     sys.exit(fn(args))
 

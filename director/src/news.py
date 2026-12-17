@@ -322,3 +322,48 @@ def news_tick(now: datetime, station_cfg: dict, state_dir: str,
                                 "slot": slot.isoformat(), "pushed": False})
         else:
             voice.write_marker(state_dir, NEWS_TYPE, slot, marker)
+
+
+# ---------------------------------------------------------------- Probe
+
+def render_probe(station_cfg: dict | None = None,
+                 out_path: str | None = None,
+                 now: datetime | None = None,
+                 state_dir: str | None = None,
+                 fetcher=None) -> tuple[str, str]:
+    """Ein voller News-Zyklus on demand (Probe, NIE on air).
+
+    Feeds -> Gemma -> S2-Pro -> ffmpeg. KEIN Queue-Push, KEIN Marker,
+    KEIN Ledger-Eintrag: Der laufende Betrieb bleibt unberuehrt (nur der
+    llama.cpp-Modell-Swap auf vm-intelligence wird geteilt - die Probe
+    laedt Gemma/S2, genau wie ein echter Render). Validierung wird nur
+    geloggt, nicht durchgesetzt: Eine Probe soll auch anhoerbar sein,
+    wenn sie knapp zu kurz oder zu lang gerietet.
+
+    Rueckgabe: (bulletin_text, mp3_pfad).
+    """
+    from src import audio, tts
+    now = orchestrate._vienna(now or datetime.now())
+    conf = news_conf(station_cfg)
+    fetch = fetcher or fetch_headlines
+    feed_titles = fetch(S.NEWS_FEEDS, conf["num_items"])
+    if not feed_titles:
+        raise RuntimeError("keine Schlagzeilen aus den Feeds "
+                           "(alle tot oder leer)")
+    ctx = context_for_news(now, feed_titles)
+    text = generate_news(ctx)
+    ok, why = validate_news(text, [])
+    if not ok:
+        log.warning("Probe-Bulletin waere on air verworfen: %s", why)
+    if out_path is None:
+        out_path = os.path.join(
+            S.STATE_DIR, "probes",
+            f"news_{now.strftime('%Y%m%d_%H%M%S')}.mp3")
+    state = state_dir or S.STATE_DIR
+    rel = os.path.join("probes", f"news_{now.strftime('%Y%m%d_%H%M%S')}")
+    wav_out = os.path.join(state, "voice", "raw", rel + ".wav")
+    tts.synthesize(text, wav_out)
+    audio.voice_chain(wav_out, out_path)
+    dur = voice.wav_duration_s(wav_out)
+    log.info("News-Probe: %.1f s -> %s", dur or 0.0, out_path)
+    return text, out_path

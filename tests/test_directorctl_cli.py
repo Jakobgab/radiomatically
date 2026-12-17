@@ -37,7 +37,7 @@ class CliParserTest(unittest.TestCase):
         # Jeder Befehl, der _paths(args) aufruft, muss config_dir und
         # state_dir im Namespace haben (selftest braucht keine Pfade).
         for cmd in ["simulate", "plan", "build", "scan", "simfetch",
-                    "diag", "show", "truth", "truth-jump"]:
+                    "diag", "show", "news", "truth", "truth-jump"]:
             args = self._parse([cmd])
             self.assertEqual(args.cmd, cmd)
             self.assertTrue(hasattr(args, "config_dir"), cmd)

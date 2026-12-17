@@ -315,5 +315,53 @@ class TestNewsTick(unittest.TestCase):
         self.assertEqual(self.pushed, [])
 
 
+class TestRenderProbe(unittest.TestCase):
+    """Probe-Zyklus: volle Pipeline, aber ohne Marker/Ledger/Queue."""
+
+    def test_probe_rendert_ohne_marker(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = os.path.join(d, "state")
+            os.makedirs(state)
+            out = os.path.join(d, "probe.mp3")
+            feeds = [("rss.orf.at", ["Schlagzeile A", "Schlagzeile B"])]
+            with mock.patch("src.audio.voice_chain",
+                            side_effect=lambda i, o: o), \
+                 mock.patch("src.tts.synthesize",
+                            side_effect=_fake_tts), \
+                 mock.patch.object(news, "generate_news",
+                                   side_effect=lambda ctx: BULLETIN):
+                text, path = news.render_probe(
+                    {}, out_path=out, now=dt(15, 0), state_dir=state,
+                    fetcher=lambda u, n: feeds)
+            self.assertEqual(text, BULLETIN)
+            self.assertEqual(path, out)
+            # Probe beruehrt den laufenden Betrieb nicht: kein Marker
+            self.assertIsNone(voice.read_marker(state, "news", dt(15, 0)))
+
+    def test_probe_ohne_feeds(self):
+        with self.assertRaises(RuntimeError):
+            news.render_probe({}, now=dt(15, 0),
+                              fetcher=lambda u, n: [])
+
+    def test_probe_ungefaellige_laenge_wird_nur_geloggt(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = os.path.join(d, "state")
+            os.makedirs(state)
+            out = os.path.join(d, "probe.mp3")
+            feeds = [("rss.orf.at", ["A"])]
+            with mock.patch("src.audio.voice_chain",
+                            side_effect=lambda i, o: o), \
+                 mock.patch("src.tts.synthesize",
+                            side_effect=_fake_tts), \
+                 mock.patch.object(news, "generate_news",
+                                   side_effect=lambda ctx: "zu kurz"):
+                text, path = news.render_probe(
+                    {}, out_path=out, now=dt(15, 0), state_dir=state,
+                    fetcher=lambda u, n: feeds)
+            # Probe verwirft NICHT: auch "zu kurz" wird angehoerbar
+            self.assertEqual(text, "zu kurz")
+            self.assertEqual(path, out)
+
+
 if __name__ == "__main__":
     unittest.main()
