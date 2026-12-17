@@ -26,7 +26,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from src import cfg, daybuild, musiclib, picker, schedule, similarity  # noqa: E402
+from src import cfg, daybuild, musiclib, orchestrate, picker, schedule, similarity  # noqa: E402
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -43,30 +43,15 @@ def _paths(args) -> tuple:
 
 
 # ---------------------------------------------------------------- AudioMuse
+# audiomuse_conf + all_seeds leben in src/orchestrate.py (M0.4): directorctl
+# (Handbetrieb) und der laufende Director (src/main.py night_job) teilen sie.
 
 def _audiomuse_conf(config_dir: str) -> tuple:
-    """(base_url, token, top_n) aus integrations.yaml + ENV."""
-    am = {}
-    p = os.path.join(config_dir, "integrations.yaml")
-    if os.path.exists(p):
-        am = cfg.load_yaml(p).get("audiomuse") or {}
-    base_url = (os.environ.get("AUDIOMUSE_URL")
-                or am.get("base_url") or "http://10.0.0.50:8000")
-    token_env = am.get("token_env") or "AUDIOMUSE_TOKEN"
-    token = os.environ.get(token_env, "")
-    try:
-        top_n = int(am.get("top_per_seed") or 50)
-    except (TypeError, ValueError):
-        top_n = 50
-    return base_url, token, top_n
+    return orchestrate.audiomuse_conf(config_dir)
 
 
 def _all_seeds(formats_cfg: dict) -> list:
-    """Alle Seeds aller Formate, dedupliziert, stabil sortiert."""
-    seeds = set()
-    for fmt in (formats_cfg.get("formats") or {}).values():
-        seeds.update(fmt.get("seeds") or [])
-    return sorted(seeds)
+    return orchestrate.all_seeds(formats_cfg)
 
 
 # ---------------------------------------------------------------- simulate
@@ -305,7 +290,7 @@ def cmd_build(args) -> int:
     os.makedirs(state_dir, exist_ok=True)
 
     conf = cfg.load_configs(config_dir)
-    station, formats = conf["station"], conf["formats"]
+    formats = conf["formats"]
 
     if args.fake_library:
         lib = fake_library()
@@ -337,26 +322,26 @@ def cmd_build(args) -> int:
             print("  !", line)
 
     ledger = Ledger(os.path.join(state_dir, "ledger.json"))
-    plan_date = day.isoformat()
-    played = ledger.recent_plays(exclude_plan=plan_date)
+    # Kern identisch zum Director night_job (src/orchestrate.py, M0.4):
+    # daybuild + Ledger + datierte M3U (state/playlists/<date>.m3u).
+    plan, plays, m3u_dated, _n_dated = orchestrate.build_music_day(
+        day, conf, lib, state_dir, ledger, sim=sim)
 
-    plan, plays = daybuild.build_day(day, formats, station, lib,
-                                      played, state_dir, sim=sim)
-    for p in plays:
-        p["plan_date"] = plan_date
-    ledger.replace_day_plays(plan_date, plays)
-
-    m3u_default = os.path.join(os.environ.get("ONAIR_DIR") or state_dir,
-                                 f"playlist-{day.isoformat()}.m3u")
-    m3u = args.m3u or m3u_default
-    n = daybuild.write_m3u(plan, m3u)
+    # Manuelles Ziel (--m3u): zusaetzlich/woanders hinschreiben, z. B.
+    # direkt /onair/playlist.m3u zum sofortigen Aktivieren.
+    m3u = m3u_dated
+    if args.m3u:
+        m3u = args.m3u
+        daybuild.write_m3u(plan, m3u)
 
     print()
     print(daybuild.day_summary(plan))
-    print(f"\nPlaylist: {n} Titel -> {m3u}")
+    n = len(daybuild.m3u_lines(plan))
+    print(f"\nPlaylist: {n} Titel -> {m3u}"
+          + (f"  (datiert: {m3u_dated})" if m3u != m3u_dated else ""))
     print("Plan:", schedule.plan_path(state_dir, day))
     print(f"Ledger: {len(plays)} Spiele eingetragen "
-          f"(Plantag {plan_date} ersetzt, Airtime-ts)")
+          f"(Plantag {day.isoformat()} ersetzt, Airtime-ts)")
     return 0
 
 
@@ -468,7 +453,7 @@ def main():
                          help="Fake-Bibliothek statt echtem Scan (Testmodus)")
     p_build.add_argument("--no-similarity", action="store_true",
                          help="AudioMuse ueberspringen (nur Seeds als Kandidaten)")
-    p_build.add_argument("--m3u", help="Playlist-Ziel (Default: state/playlist-<date>.m3u)")
+    p_build.add_argument("--m3u", help="Playlist-Ziel (Default: state/playlists/<date>.m3u, der Director aktiviert daraus)")
 
     p_scan = sub.add_parser("scan", help="Musikbibliothek scannen -> state/library.json")
     p_scan.add_argument("--music-dir", help="Default: $MUSIC_DIR oder /music")

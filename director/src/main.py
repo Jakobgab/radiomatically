@@ -1,10 +1,22 @@
-"""Radiomatically Director: Scheduler + Jobs.
+"""Radiomatically Director v2 (M0.4): Scheduler-Jobs auf dem Plan-Stack v2.
 
-Jobs (siehe docs/DESIGN.md "Chunking"):
-  plan_day    taeglich 04:30  -> Programmskelett + playlist.m3u
-  gen_window  alle 30 min     -> Host-Lines naechste ~3 h: LLM -> TTS -> ffmpeg
-                                 -> planbare Clips, Push per Date-Job zum Sendezeitpunkt
-  news        :48             -> News-Sendung zur vollen Stunde, Push um :00
+Ersetzt den v1-Scheduler (planner/clock/library sind GESTRICHEN). Jobs:
+
+  night_job    03:00  Tier A (SPEC 4.1): Musiktag fuer MORGEN bauen
+                      Bibliotheks-Vollscan (Loeschungen werden Realitaet)
+                      + AudioMuse-Similarity auffrischen (Cache-Fenster
+                      respektiert) + daybuild + Ledger + datierte M3U
+  swap_job     02:00  Playlist auf den neuen Sende-Tag umschalten
+                      (daybuild-M3U laeuft 02:00 bis 02:00; fehlt der
+                      Tag, wird er jetzt nachgebaut: idempotent)
+  nowplaying   */5min now_playing.json fuer die API (Best-Effort)
+  api          Daemon Now-Playing/Schedule-API auf :8010
+  startup             Sende-Tag sicherstellen (cold start baut nach)
+
+Tier B/C (Host-Lines rollierend, News :48) folgen in M0.5: Sie brauchen
+das sequenzielle Rendering gegen vm-intelligence (SPEC 4.3, Variante A
+verifizieren) und Host-Lines gegen Plan v2. Bis dahin: reiner Musikbetrieb,
+Fehler = Logs, Musik laeuft weiter (Jakobs Redundanz-Verzicht).
 """
 
 import logging
@@ -13,160 +25,148 @@ import threading
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from apscheduler.schedulers.blocking import BlockingScheduler
-from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.date import DateTrigger
-
 from config import S
-from src import audio, hostlines, library, news, planner, queue, tts
+from src import cfg, musiclib, orchestrate, schedule, similarity
 from src.ledger import Ledger
 
 log = logging.getLogger("radiomatically")
-logging.basicConfig(level=S.LOG_LEVEL, format="%(asctime)s %(name)s %(levelname)s %(message)s")
-
 TZ = ZoneInfo("Europe/Vienna")
-ledger = Ledger(os.path.join(S.STATE_DIR, "ledger.json"))
-scheduler = BlockingScheduler(timezone=TZ)
+
+# Im Image: /app/director/src/main.py -> Config unter /app/config
+CONFIG_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "config")
 
 
-# ----------------------------------------------------------------- Clips
-def render_clip(text: str, name: str) -> str:
-    """LLM-Text -> sendefertiger MP3-Clip in /onair (Queue-faehig)."""
-    wav = os.path.join(S.ONAIR_DIR, f"{name}.wav")
-    mp3 = os.path.join(S.ONAIR_DIR, f"{name}.mp3")
-    tts.synthesize(text, wav)
-    clip = audio.voice_chain(wav, mp3)
-    os.remove(wav)
-    return clip
+def _conf() -> dict:
+    """Configs je Job frisch lesen: Config-Edit = sofort wirksam (SPEC 4.7)."""
+    return cfg.load_configs(CONFIG_DIR)
 
 
-def push_now(clip: str):
-    try:
-        queue.push_clip(clip)
-        ledger.add_line(os.path.basename(clip), kind=os.path.basename(clip).split(".")[0])
-    except Exception:
-        log.exception("Queue-Push fehlgeschlagen (Sender laeuft weiter)")
+def _ledger() -> Ledger:
+    return Ledger(os.path.join(S.STATE_DIR, "ledger.json"))
 
 
-def schedule_push(clip: str, when: datetime):
-    scheduler.add_job(push_now, DateTrigger(run_date=when - timedelta(seconds=2)),
-                      args=[clip], id=f"push-{os.path.basename(clip)}")
+def _lib(force: bool = False) -> list:
+    return musiclib.scan(S.MUSIC_DIR, musiclib.cache_path_for(S.STATE_DIR),
+                         force=force)
 
 
-# ----------------------------------------------------------------- Jobs
-def plan_day_job():
-    tomorrow = datetime.now(TZ) + timedelta(days=1)
-    songs = library.scan(S.MUSIC_DIR, os.path.join(S.STATE_DIR, "library.json"))
-    planner.plan_day(songs, ledger, tomorrow)
-    write_state()
+# ---------------------------------------------------------------- Jobs
+
+def night_job():
+    """03:00 Tier A: Musiktag fuer morgen (Scan + Similarity + build)."""
+    day = datetime.now(TZ).date() + timedelta(days=1)
+    conf = _conf()
+    lib = _lib(force=True)   # naechtlicher Vollscan: neue/geloeschte Songs
+    if not lib:
+        log.error("Tier A abgebrochen: Bibliotheksscan fand nichts "
+                  "(MUSIC_DIR=%s)", S.MUSIC_DIR)
+        return
+    log.info("Tier A: Bibliothek %d Songs, baue Musiktag %s", len(lib), day)
+
+    base_url, token, top_n = orchestrate.audiomuse_conf(CONFIG_DIR)
+    seeds = orchestrate.all_seeds(conf["formats"])
+    sim, notes, fetched = similarity.ensure(
+        seeds, base_url, token, S.STATE_DIR, top_n=top_n)
+    if fetched:
+        log.info("Similarity: %d frisch geholt (AudioMuse %s)",
+                  fetched, base_url)
+    for note in notes:
+        log.warning("Similarity: %s", note)
+
+    plan, plays, m3u, n = orchestrate.build_music_day(
+        day, conf, lib, S.STATE_DIR, _ledger(), sim=sim)
+    log.info("Tier A: Musiktag %s: %d Titel, %d Spiele im Ledger -> %s",
+             day, n, len(plays), m3u)
+    from src import daybuild
+    for line in daybuild.day_summary(plan).splitlines()[1:]:
+        log.info("Tier A: %s", line)
 
 
-def gen_window_job():
+def swap_job():
+    """02:00: Playlist auf den neuen Sende-Tag schalten (ggf. nachbauen)."""
+    ensure_on_air()
+
+
+def ensure_on_air():
+    """Sende-Tag aktiv? Startup- und Umschalt-Logik (idempotent)."""
     now = datetime.now(TZ)
-    plan = planner.load_plan(now) or _plan_today_fallback()
-    if not plan:
+    conf = _conf()
+    lib = _lib()
+    if not lib:
+        log.error("Sende-Tag-Sicherung: Bibliothek leer, nichts zu tun")
         return
-    for slot, hour in planner.next_breaks(plan, now, S.WINDOW_MIN):
-        if scheduler.get_job(f"push-break-{slot.strftime('%Y%m%d-%H%M')}"):
-            continue
-        context = {
-            "time": slot.strftime("%H:%M"),
-            "show": hour["show"],
-            "daypart": hour["daypart"],
-            "vibe": hour["vibe"],
-            "upcoming": "; ".join(planner.songs_around(plan, slot)),
-            "ledger_digest": ledger.digest(),
-        }
-        try:
-            text = hostlines.generate_break(context)
-        except hostlines.LLMError:
-            log.exception("Host-Break %s ohne LLM uebersprungen", slot.strftime("%H:%M"))
-            continue
-        name = f"break-{slot.strftime('%Y%m%d-%H%M')}"
-        try:
-            clip = render_clip(text, name)
-        except Exception:
-            log.exception("TTS fehlgeschlagen fuer %s", name)
-            continue
-        ledger.add_line(text, kind="break")
-        schedule_push(clip, slot)
-        log.info("Host-Break geplant: %s", name)
-    write_state()
+    # Cache reicht: der naechtliche Job haelt die Similarity frisch.
+    sim = similarity.cached_sim(S.STATE_DIR)
+    day, status = orchestrate.ensure_active_day(
+        now, conf, lib, S.STATE_DIR, _ledger(), S.ONAIR_DIR, sim=sim)
+    log.info("Sende-Tag %s: %s", day, status)
 
 
-def news_job():
-    """:48: News-Sendung fuer die kommende volle Stunde bauen."""
+def now_playing_job():
+    """now_playing.json aus dem Plan des laufenden Sende-Tags (API-State)."""
     now = datetime.now(TZ)
-    airtime = (now + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
-    try:
-        text = news.build_news_show(airtime.hour)
-    except Exception:
-        log.exception("News-Generierung fehlgeschlagen")
+    day = orchestrate.sende_day(now)
+    plan = schedule.load_plan(S.STATE_DIR, day)
+    if not plan or "hours" not in plan.get("windows", [{}])[0]:
+        log.warning("Now-Playing: kein gebauter Plan fuer %s", day)
         return
-    name = f"news-{airtime.strftime('%Y%m%d-%H')}"
-    try:
-        clip = render_clip(text, name)
-    except Exception:
-        log.exception("News-TTS fehlgeschlagen")
-        return
-    schedule_push(clip, airtime)
-    log.info("News geplant fuer %s", airtime.strftime("%H:00"))
-    write_state()
-
-
-def _plan_today_fallback() -> dict | None:
-    """Beim ersten Start existiert noch kein Plan: heute nachplanen."""
-    today = datetime.now(TZ)
-    plan = planner.load_plan(today)
-    if plan:
-        return plan
-    songs = library.scan(S.MUSIC_DIR, os.path.join(S.STATE_DIR, "library.json"))
-    return planner.plan_day(songs, ledger, today)
-
-
-# ----------------------------------------------------------------- State/API
-def write_state():
-    """now_playing/schedule-Datei fuer die API (Best-Effort aus dem Plan)."""
-    now = datetime.now(TZ)
-    plan = planner.load_plan(now)
-    if not plan:
-        return
-    hour = next((h for h in plan["hours"] if h["hour"] == now.hour), None)
-    state = {
-        "updated": now.isoformat(),
-        "show": hour["show"] if hour else "",
-        "daypart": hour["daypart"] if hour else "",
-        "next_breaks": hour["breaks"] if hour else [],
-    }
+    state = orchestrate.now_playing_from_plan(plan, now)
     os.makedirs(S.STATE_DIR, exist_ok=True)
-    with open(os.path.join(S.STATE_DIR, "now_playing.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(S.STATE_DIR, "now_playing.json"), "w",
+              encoding="utf-8") as f:
         import json
         json.dump(state, f, ensure_ascii=False)
 
 
+# ---------------------------------------------------------------- API
+
 def run_api():
-    from src.api import app
-    import uvicorn
+    try:
+        from src.api import app
+        import uvicorn
+    except ImportError:
+        log.warning("API deaktiviert: fastapi/uvicorn fehlen im Image")
+        return
     uvicorn.run(app, host="0.0.0.0", port=8010, log_level="warning")
 
 
+# ---------------------------------------------------------------- Scheduler
+
 def main():
+    logging.basicConfig(level=S.LOG_LEVEL,
+                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
     os.makedirs(S.ONAIR_DIR, exist_ok=True)
     os.makedirs(S.STATE_DIR, exist_ok=True)
 
     threading.Thread(target=run_api, daemon=True).start()
 
-    scheduler.add_job(plan_day_job, CronTrigger(hour=4, minute=30, timezone=TZ), id="plan_day")
-    scheduler.add_job(gen_window_job, CronTrigger(minute=f"*/{S.WINDOW_EVERY_MIN}", timezone=TZ),
-                      id="gen_window")
-    scheduler.add_job(news_job, CronTrigger(minute=48, timezone=TZ), id="news")
+    from apscheduler.schedulers.blocking import BlockingScheduler
+    from apscheduler.triggers.cron import CronTrigger
+    scheduler = BlockingScheduler(timezone=TZ)
 
-    # Beim Start: heute planen (falls noch nichts da) + erstes Fenster
-    _plan_today_fallback()
-    gen_window_job()
+    # Tier A nachts (~03:00, SPEC 4.1); Umschaltung exakt zur Sende-Tag-
+    # Grenze 02:00 (daybuild-M3U laeuft 02:00 bis 02:00).
+    scheduler.add_job(night_job, CronTrigger(hour=3, minute=0, timezone=TZ),
+                      id="night_tier_a")
+    scheduler.add_job(swap_job, CronTrigger(hour=2, minute=0, timezone=TZ),
+                      id="playlist_swap")
+    scheduler.add_job(now_playing_job,
+                      CronTrigger(minute="*/5", timezone=TZ),
+                      id="now_playing")
 
-    log.info("Director startet (Engine: %s, LLM: %s)", S.TTS_ENGINE, S.LLAMA_BASE_URL)
-    scheduler.start()
+    # Cold start: heutiger Sende-Tag fehlt? Nachbauen (idempotent).
+    ensure_on_air()
+    now_playing_job()
+
+    log.info("Director v2 startet (STATE_DIR=%s, ONAIR_DIR=%s, "
+             "MUSIC_DIR=%s, Config=%s)", S.STATE_DIR, S.ONAIR_DIR,
+             S.MUSIC_DIR, CONFIG_DIR)
+    try:
+        scheduler.start()
+    except (KeyboardInterrupt, SystemExit):
+        log.info("Director gestoppt")
 
 
 if __name__ == "__main__":

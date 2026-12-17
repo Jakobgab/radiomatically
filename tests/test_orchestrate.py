@@ -1,0 +1,252 @@
+"""Tests fuer src/orchestrate.py (M0.4: Jobs des Directors, reine Logik).
+
+Sende-Tag-Grenze, Tier-A-Glue (build + Ledger + datierte M3U), Playlist-
+Umschaltung, Now-Playing aus Plan v2 inkl. Uebernacht-Verkehr (day_offset).
+Ohne Scheduler/Netzwerk: alles gegen Fake-Bibliothek und Mini-Configs.
+"""
+
+import os
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "director"))
+
+import directorctl  # noqa: E402
+from src import cfg, orchestrate, schedule  # noqa: E402
+from src.ledger import Ledger  # noqa: E402
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TZ = orchestrate.TZ
+DAY = date(2027, 1, 15)   # Freitag, keine Wochenend-Anker
+
+FORMATS_CFG = {
+    "planner": {"seed_prefix": "test"},
+    "mood_grid": [
+        {"key": "overnight", "start_hour": 2, "end_hour": 6,
+         "mood": "deep night", "energy": "minimal", "density": "minimal",
+         "formats": ["night"]},
+        {"key": "morning", "start_hour": 6, "end_hour": 9,
+         "mood": "wake up", "energy": "high", "density": "high",
+         "formats": ["drive"]},
+    ],
+    "formats": {
+        "night": {"name": "Night Flow",
+                  "seeds": ["Fleetwood Mac - Dreams"]},
+        "drive": {"name": "Morning Drive",
+                  "seeds": ["Eagles - Take It Easy"]},
+    },
+    "anchors": {},
+}
+
+# Wie cfg.load_configs(): formats = KOMPLETTER formats.yaml-Inhalt
+CONF = {"station": {}, "formats": FORMATS_CFG}
+
+LIB = [
+    {"path": "/music/a/dreams.mp3", "artist": "Fleetwood Mac",
+     "title": "Dreams", "album": "Rumours", "genre": "Rock",
+     "year": 2011, "duration_s": 258.0},
+    {"path": "/music/a/easy.mp3", "artist": "Eagles",
+     "title": "Take It Easy", "album": "Desperado", "genre": "Rock",
+     "year": 1990, "duration_s": 212.0},
+    {"path": "/music/a/chain.mp3", "artist": "Fleetwood Mac",
+     "title": "The Chain", "album": "Rumours", "genre": "Rock",
+     "year": 2011, "duration_s": 269.0},
+]
+
+
+def dt(day, h, m=0, s=0):
+    return datetime(day.year, day.month, day.day, h, m, s, tzinfo=TZ)
+
+
+class TestSendeDay(unittest.TestCase):
+    def test_boundary(self):
+        """Vorm 02:00 laeuft der Vortag, ab 02:00 der neue Sende-Tag."""
+        d = date(2027, 1, 15)
+        self.assertEqual(orchestrate.sende_day(dt(d, 1, 59)), date(2027, 1, 14))
+        self.assertEqual(orchestrate.sende_day(dt(d, 2, 0)), date(2027, 1, 15))
+        self.assertEqual(orchestrate.sende_day(dt(d, 23, 30)), date(2027, 1, 15))
+
+
+class TestBuildMusicDay(unittest.TestCase):
+    def setUp(self):
+        self.state = tempfile.mkdtemp()
+        self.onair = tempfile.mkdtemp()
+        self.ledger = Ledger(os.path.join(self.state, "ledger.json"))
+
+    def test_build_writes_dated_playlist_and_ledger(self):
+        plan, plays, m3u, n = orchestrate.build_music_day(
+            DAY, CONF, LIB, self.state, self.ledger, sim={})
+        p = orchestrate.dated_playlist_path(self.state, DAY)
+        self.assertTrue(os.path.exists(p))
+        self.assertEqual(m3u, p)
+        self.assertGreater(n, 0)
+        self.assertLessEqual(n, len(LIB) * 14)  # max: 14 Bloecke x Bibliothek
+        # Ledger: alle Plays tragen den Plantag (Rebuild-Idempotenz)
+        self.assertTrue(plays)
+        for entry in plays:
+            self.assertEqual(entry["plan_date"], DAY.isoformat())
+
+    def test_rebuild_same_day_is_idempotent(self):
+        _plan, plays1, _m, _n = orchestrate.build_music_day(
+            DAY, CONF, LIB, self.state, self.ledger, sim={})
+        plan2, plays2, _m2, _n2 = orchestrate.build_music_day(
+            DAY, CONF, LIB, self.state, self.ledger, sim={})
+        # gleiche Songs in gleicher Reihenfolge (Determinismus + replace)
+        self.assertEqual([p["artist"] + p["title"] for p in plays1],
+                         [p["artist"] + p["title"] for p in plays2])
+        # replace_day_plays: der Plantag liegt genau EINMAL im Ledger,
+        # nicht doppelt (Rebuild ersetzt statt anzuhaengen)
+        in_ledger = [s for s in self.ledger.data["recent_songs"]
+                     if s.get("plan_date") == DAY.isoformat()]
+        self.assertEqual(len(in_ledger), len(plays2))
+
+
+class TestActivateAndEnsure(unittest.TestCase):
+    def setUp(self):
+        self.state = tempfile.mkdtemp()
+        self.onair = tempfile.mkdtemp()
+        self.ledger = Ledger(os.path.join(self.state, "ledger.json"))
+
+    def test_activate_without_build_fails(self):
+        self.assertFalse(orchestrate.activate_playlist(
+            DAY, self.state, self.onair))
+
+    def test_activate_copies_dated_to_active(self):
+        orchestrate.build_music_day(DAY, CONF, LIB, self.state,
+                                    self.ledger, sim={})
+        self.assertTrue(orchestrate.activate_playlist(DAY, self.state,
+                                                     self.onair))
+        active = orchestrate.active_playlist_path(self.onair)
+        self.assertTrue(os.path.exists(active))
+        self.assertEqual(orchestrate.active_day(self.state),
+                         DAY.isoformat())
+        with open(orchestrate.dated_playlist_path(self.state, DAY),
+                  encoding="utf-8") as f:
+            dated = f.read()
+        with open(active, encoding="utf-8") as f:
+            self.assertEqual(f.read(), dated)
+        # keine tmp-Reste (Liquidsoap watch-mode wuerde sie nicht stören,
+        # aber sauber ist sauber)
+        self.assertEqual([x for x in os.listdir(self.onair)
+                          if x.endswith(".tmp")], [])
+
+    def test_ensure_active_day_full_lifecycle(self):
+        now = dt(DAY, 12)
+        # 1. Cold start: Tag fehlt -> bauen + aktivieren
+        day, status = orchestrate.ensure_active_day(
+            now, CONF, LIB, self.state, self.ledger, self.onair, sim={})
+        self.assertEqual(day, DAY)
+        self.assertEqual(status, "gebaut+aktiviert")
+        self.assertTrue(os.path.exists(
+            orchestrate.active_playlist_path(self.onair)))
+        # 2. Erneut: laeuft schon -> aktiv
+        _day2, status2 = orchestrate.ensure_active_day(
+            now, CONF, LIB, self.state, self.ledger, self.onair, sim={})
+        self.assertEqual(status2, "aktiv")
+        # 3. Aktive Playlist geloescht (z. B. aufraeumen): nur neu aktivieren
+        os.remove(orchestrate.active_playlist_path(self.onair))
+        _day3, status3 = orchestrate.ensure_active_day(
+            now, CONF, LIB, self.state, self.ledger, self.onair, sim={})
+        self.assertEqual(status3, "umschaltet")
+
+    def test_ensure_before_boundary_uses_yesterday(self):
+        """01:30 am 16. -> Sende-Tag ist noch der 15."""
+        now = dt(DAY + timedelta(days=1), 1, 30)
+        orchestrate.build_music_day(DAY, CONF, LIB, self.state,
+                                    self.ledger, sim={})
+        day, status = orchestrate.ensure_active_day(
+            now, CONF, LIB, self.state, self.ledger, self.onair, sim={})
+        self.assertEqual(day, DAY)
+        self.assertEqual(status, "umschaltet")
+
+
+class TestNowPlaying(unittest.TestCase):
+    def _plan(self):
+        """Fenster 2-6 mit zwei festen Bloecken + Uebernacht-Fenster 23-26."""
+        return {
+            "version": 2, "date": DAY.isoformat(),
+            "windows": [
+                {"key": "overnight", "start_hour": 2, "end_hour": 6,
+                 "format": "night", "format_name": "Night Flow",
+                 "mood": "deep night",
+                 "hours": [{"hour": 2, "day_offset": 0, "blocks": [
+                     {"start": "02:05", "end": "02:25", "songs": [
+                         {"artist": "Fleetwood Mac", "title": "Dreams",
+                          "album": "Rumours", "duration_s": 258.0},
+                         {"artist": "Eagles", "title": "Take It Easy",
+                          "album": "Desperado", "duration_s": 212.0}]}]}]},
+                {"key": "latenight", "start_hour": 23, "end_hour": 26,
+                 "format": "night", "format_name": "Night Flow",
+                 "mood": "deep night",
+                 "hours": [{"hour": 23, "day_offset": 0, "blocks": [
+                     {"start": "23:05", "end": "23:25", "songs": [
+                         {"artist": "Fleetwood Mac", "title": "The Chain",
+                          "album": "Rumours", "duration_s": 269.0}]}]},
+                    {"hour": 0, "day_offset": 1, "blocks": [
+                        {"start": "00:05", "end": "00:25", "songs": [
+                            {"artist": "Eagles", "title": "Take It Easy",
+                             "album": "Desperado", "duration_s": 212.0}]}]}]},
+            ],
+        }
+
+    def test_song_mid_block(self):
+        state = orchestrate.now_playing_from_plan(self._plan(), dt(DAY, 2, 9))
+        self.assertEqual(state["now"]["title"], "Dreams")
+        self.assertEqual(state["show"]["show"], "Night Flow")
+        self.assertEqual(state["next"][0]["title"], "Take It Easy")
+
+    def test_gap_before_block(self):
+        """02:00-02:05 ist News-Slot: now=None, aber next/Show bekannt."""
+        state = orchestrate.now_playing_from_plan(self._plan(), dt(DAY, 2, 1))
+        self.assertIsNone(state["now"])
+        self.assertEqual(state["next"][0]["title"], "Dreams")
+        self.assertEqual(state["show"]["window"], "overnight")
+
+    def test_second_song_boundary(self):
+        state = orchestrate.now_playing_from_plan(self._plan(), dt(DAY, 2, 11))
+        # Dreams 02:05-02:09:18 -> 02:11 laeuft Take It Easy; danach
+        # kommen noch die Songs des Late-Night-Fensters (23:05 etc.)
+        self.assertEqual(state["now"]["title"], "Take It Easy")
+        self.assertEqual(state["next"][0]["title"], "The Chain")
+
+    def test_overnight_day_offset(self):
+        """00:07 am Folgetag gehoert noch zum Sende-Tag des Vortags."""
+        state = orchestrate.now_playing_from_plan(
+            self._plan(), dt(DAY + timedelta(days=1), 0, 7))
+        self.assertEqual(state["now"]["title"], "Take It Easy")
+        self.assertEqual(state["date"], DAY.isoformat())
+        self.assertEqual(state["show"]["window"], "latenight")
+
+
+class TestSharedHelpers(unittest.TestCase):
+    def test_audiomuse_conf_from_real_config(self):
+        config_dir = os.path.join(REPO_ROOT, "config")
+        base_url, token, top_n = orchestrate.audiomuse_conf(config_dir)
+        self.assertEqual(base_url, "http://10.0.0.50:8000")
+        self.assertEqual(top_n, 50)
+        os.environ["AUDIOMUSE_TOKEN"] = "t0ken"
+        try:
+            _b, token, _n = orchestrate.audiomuse_conf(config_dir)
+            self.assertEqual(token, "t0ken")
+        finally:
+            del os.environ["AUDIOMUSE_TOKEN"]
+
+    def test_all_seeds_from_real_config(self):
+        conf = cfg.load_configs(os.path.join(REPO_ROOT, "config"))
+        seeds = orchestrate.all_seeds(conf["formats"])
+        self.assertTrue(seeds)
+        self.assertEqual(seeds, sorted(set(seeds)))   # dedupliziert, sortiert
+        self.assertIn("Fleetwood Mac - Dreams", seeds)
+
+    def test_directorctl_shares_helpers(self):
+        """directorctl (Handbetrieb) und orchestrate nutzen dieselbe Logik."""
+        conf = cfg.load_configs(os.path.join(REPO_ROOT, "config"))
+        self.assertEqual(directorctl._all_seeds(conf["formats"]),
+                         orchestrate.all_seeds(conf["formats"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
