@@ -316,6 +316,39 @@ class TestVoiceTick(unittest.TestCase):
         voice.voice_tick(dt(15, 4), conf, self.state, self.onair, self.ledger)
         self.assertEqual(self.pushed, ["intro"])
 
+    def test_tick_push_vor_render(self):
+        # M0.5.2c5: On air (17.12. 20:57) blockierte das Lead-Render
+        # des NAECHSTEN Slots (~90 s LLM+TTS) den Push des JETZT
+        # faelligen Clips um 86 s. Im selben Tick: Push zuerst.
+        order = []
+        self._patch()
+        conf = {"voice": {}}
+        # 15:51: outro :57 im Lead-Fenster rendern
+        voice.voice_tick(dt(15, 51), conf, self.state, self.onair, self.ledger)
+        self.assertEqual([t for t, _ in self.rendered], ["outro"])
+        # 15:57: outro-Push UND intro-Render (16:03, Lead 6) faellig
+        real_push, real_render = voice.push_break, voice.render_break
+
+        def push_first(marker):
+            order.append("push")
+            real_push(marker)
+
+        def render_second(*args):
+            order.append("render")
+            return real_render(*args)
+
+        voice.push_break = push_first
+        voice.render_break = render_second
+        try:
+            voice.voice_tick(dt(15, 57), conf, self.state, self.onair,
+                             self.ledger)
+        finally:
+            voice.push_break = real_push
+            voice.render_break = real_render
+        self.assertEqual(order, ["push", "render"])
+        self.assertEqual(self.pushed, ["outro"])
+        self.assertEqual([t for t, _ in self.rendered], ["outro", "intro"])
+
     def test_tick_failed_marker_no_retry(self):
         self._patch(ok=False)
         voice.voice_tick(dt(14, 59), {"voice": {}}, self.state, self.onair,

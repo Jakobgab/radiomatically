@@ -355,12 +355,37 @@ def push_break(marker: dict) -> None:
 
 def voice_tick(now: datetime, station_cfg: dict, state_dir: str,
                onair_dir: str, ledger) -> None:
-    """Minuten-Job fuer main.py: faellige Renders + Pushes abarbeiten."""
+    """Minuten-Job fuer main.py: faellige Pushes und Renders abarbeiten.
+
+    M0.5.2c5: PUSHES ZUERST. On air (17.12. 20:57) blockierte das
+    Lead-Render des NAECHSTEN Slots (21:03-Intro wurde exakt bei
+    Lead-Oeffnung faellig) mit ~90 s LLM+TTS den Push des JETZT
+    faelligen Slots (20:57-Outro) - der Clip ging 86 s nach seinem
+    Slot in die Queue und lief damit erst gegen 21:00. Neue Reihenfolge:
+    erst der faellige Push (Millisekunden), danach der Render fuer den
+    kommenden Slot. Pushes brauchen keinen Plan, deshalb laufen sie
+    auch dann, wenn der Render-Teil mangels Plan abbricht.
+    """
     from src import schedule
     now = orchestrate._vienna(now)
     conf = voice_conf(station_cfg)
 
-    # 1) Renders im Lead-Fenster (Plan des laufenden Sende-Tags)
+    # 1) Pushes im Slot/Grace-Fenster (dringend: JETZT faellig)
+    for btype, slot, marker in due_push(
+            now, conf, lambda t, s: read_marker(state_dir, t, s)):
+        try:
+            push_break(marker)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Push %s %s fehlgeschlagen (%s), retry naechster "
+                        "Tick", btype, slot, exc)
+            continue
+        marker["pushed"] = True
+        marker["pushed_at"] = now.isoformat()
+        write_marker(state_dir, btype, slot, marker)
+        log.info("Host-Break %s %s on air via Queue (%.1f s)", btype, slot,
+                 marker.get("duration_s", 0.0))
+
+    # 2) Renders im Lead-Fenster (Plan des laufenden Sende-Tags)
     day = orchestrate.sende_day(now)
     plan = schedule.load_plan(state_dir, day)
     if not plan:
@@ -388,18 +413,3 @@ def voice_tick(now: datetime, station_cfg: dict, state_dir: str,
         else:
             write_marker(state_dir, btype, slot, marker)
             recent.insert(0, marker["text"])
-
-    # 2) Pushes im Slot/Grace-Fenster
-    for btype, slot, marker in due_push(
-            now, conf, lambda t, s: read_marker(state_dir, t, s)):
-        try:
-            push_break(marker)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Push %s %s fehlgeschlagen (%s), retry naechster "
-                        "Tick", btype, slot, exc)
-            continue
-        marker["pushed"] = True
-        marker["pushed_at"] = now.isoformat()
-        write_marker(state_dir, btype, slot, marker)
-        log.info("Host-Break %s %s on air via Queue (%.1f s)", btype, slot,
-                 marker.get("duration_s", 0.0))
