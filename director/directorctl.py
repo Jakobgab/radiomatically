@@ -30,8 +30,13 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _paths(args) -> tuple:
+    # Im Director-Container setzen compose/ENV-Variablen die echten Pfade
+    # (STATE_DIR=/state, ONAIR_DIR=/onair): dort sind die Defaults, damit
+    # die Befehle ohne Flags funktionieren und der Bibliotheks-Cache
+    # tatsaechlich wiederverwendet wird.
     config_dir = args.config_dir or os.path.join(REPO_ROOT, "config")
-    state_dir = args.state_dir or os.path.join(REPO_ROOT, "state")
+    state_dir = (args.state_dir or os.environ.get("STATE_DIR")
+                 or os.path.join(REPO_ROOT, "state"))
     return config_dir, state_dir
 
 
@@ -250,7 +255,9 @@ def cmd_build(args) -> int:
         p["plan_date"] = plan_date
     ledger.replace_day_plays(plan_date, plays)
 
-    m3u = args.m3u or os.path.join(state_dir, f"playlist-{day.isoformat()}.m3u")
+    m3u_default = os.path.join(os.environ.get("ONAIR_DIR") or state_dir,
+                                 f"playlist-{day.isoformat()}.m3u")
+    m3u = args.m3u or m3u_default
     n = daybuild.write_m3u(plan, m3u)
 
     print()
