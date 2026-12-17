@@ -41,10 +41,36 @@ class Ledger:
         del self.data["recent_lines"][MAX_LINES:]
         self._save()
 
-    def add_song(self, artist: str, title: str):
-        self.data["recent_songs"].insert(0, {"t": time.time(), "artist": artist, "title": title})
+    def add_song(self, artist: str, title: str, ts: float | None = None, fmt: str = ""):
+        """ts = Airtime (Epoch-Sekunden). Default: jetzt (v1-Verhalten).
+
+        Der Tagesbau (daybuild) traegt geplante Songs mit ihrer Sendezeit
+        ein, damit Coollists/Artist-Sperren taguebergreifend korrekt
+        rechnen. fmt = Format-Key des Fensters (Basis fuer Spaeter:
+        Wochen-Countdown, SPEC 2).
+        """
+        t = time.time() if ts is None else float(ts)
+        self.data["recent_songs"].insert(0, {"t": t, "artist": artist, "title": title, "fmt": fmt})
         del self.data["recent_songs"][MAX_SONGS:]
         self._save()
+
+    def add_songs(self, entries: list):
+        """Bulk-Variante von add_song, ein einziger Schreibvorgang.
+
+        entries: [{artist, title, ts, fmt}, ...] in Sende-Reihenfolge.
+        """
+        rows = [{"t": float(e.get("ts", time.time())),
+                 "artist": e["artist"], "title": e["title"],
+                 "fmt": e.get("fmt", "")} for e in entries]
+        self.data["recent_songs"] = rows[::-1] + self.data["recent_songs"]
+        del self.data["recent_songs"][MAX_SONGS:]
+        self._save()
+
+    def recent_plays(self, window_h: float = 36.0) -> list:
+        """Spiele-Historie als Picker-Played-Liste [{artist,title,ts}]."""
+        cutoff = time.time() - window_h * 3600
+        return [{"artist": s["artist"], "title": s["title"], "ts": s["t"]}
+                for s in self.data["recent_songs"] if s["t"] >= cutoff]
 
     def digest(self, n_lines: int = 12, window_h: float = 36.0) -> str:
         """Kompakter Digest fuer den LLM-Prompt."""

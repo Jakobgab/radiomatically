@@ -2,13 +2,17 @@
 """directorctl - Bedienungswerkzeug (SPEC 4.7).
 
   plan      Tagesplan fuer ein Datum erzeugen (braucht config/ + state/)
+  build     Tagesplan + echte Musikbloecke + Playlist (Tier-A-Musikbau)
+  scan      Musikbibliothek scannen -> state/library.json (mutagen, VM)
   simulate  Komplettdurchlauf mit Fake-Bibliothek: kein Infrastrukturbedarf
   show      gespeicherten Tagesplan anzeigen
   selftest  Testsuite (tests/) ausfuehren
 
 Beispiele:
   python3 director/directorctl.py simulate
-  python3 director/directorctl.py plan --date 2026-12-18
+  python3 director/directorctl.py scan --music-dir /mnt/jellyfin-media/musik
+  python3 director/directorctl.py build --date 2026-12-18
+  python3 director/directorctl.py build --fake-library   # ohne Musik-VM testen
   python3 director/directorctl.py show --date 2026-12-18
 """
 
@@ -19,7 +23,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from src import cfg, picker, schedule  # noqa: E402
+from src import cfg, daybuild, musiclib, picker, schedule  # noqa: E402
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -193,6 +197,67 @@ def cmd_simulate(args) -> int:
 
 # ---------------------------------------------------------------- plan/show
 
+def cmd_scan(args) -> int:
+    config_dir, state_dir = _paths(args)
+    music_dir = args.music_dir or os.environ.get("MUSIC_DIR", "/music")
+    cache = musiclib.cache_path_for(state_dir)
+    songs = musiclib.scan(music_dir, cache, force=args.force)
+    st = musiclib.stats(songs)
+    if not songs:
+        print("Keine Songs gefunden. --music-dir korrekt? Erst scannen lassen?")
+        return 1
+    print(f"Bibliothek: {st['songs']} Songs, {st['artists']} Artists, "
+          f"{st['albums']} Alben, {st['total_h']} h Musik")
+    print(f"Durchschnittliche Songlaenge {st['avg_s']} s | "
+          f"ohne Jahr: {st['no_year']} | ohne Genre: {st['no_genre']} | "
+          f"ohne Laufzeit: {st['no_duration']}")
+    print("Top-Genres:", ", ".join(f"{g} ({n})" for g, n in st["top_genres"]))
+    print("Cache:", cache)
+    return 0
+
+
+def cmd_build(args) -> int:
+    from datetime import date
+
+    from src.ledger import Ledger
+
+    config_dir, state_dir = _paths(args)
+    day = date.fromisoformat(args.date) if args.date else date.today()
+    os.makedirs(state_dir, exist_ok=True)
+
+    conf = cfg.load_configs(config_dir)
+    station, formats = conf["station"], conf["formats"]
+
+    if args.fake_library:
+        lib = fake_library()
+        print(f"Bibliothek: Fake ({len(lib)} Songs, nur zum Testen)")
+    else:
+        music_dir = args.music_dir or os.environ.get("MUSIC_DIR", "/music")
+        lib = musiclib.scan(music_dir, musiclib.cache_path_for(state_dir))
+        print(f"Bibliothek: {len(lib)} Songs aus {music_dir}")
+        if not lib:
+            print("Leere Bibliothek: erst 'scan' ausfuehren oder --fake-library.")
+            return 1
+
+    ledger = Ledger(os.path.join(state_dir, "ledger.json"))
+    played = ledger.recent_plays()
+
+    plan, plays = daybuild.build_day(day, formats, station, lib,
+                                      played, state_dir)
+    if plays:
+        ledger.add_songs(plays)
+
+    m3u = args.m3u or os.path.join(state_dir, f"playlist-{day.isoformat()}.m3u")
+    n = daybuild.write_m3u(plan, m3u)
+
+    print()
+    print(daybuild.day_summary(plan))
+    print(f"\nPlaylist: {n} Titel -> {m3u}")
+    print("Plan:", schedule.plan_path(state_dir, day))
+    print(f"Ledger: {len(plays)} geplante Spiele eingetragen (Airtime-ts)")
+    return 0
+
+
 def cmd_plan(args) -> int:
     from datetime import date
     config_dir, state_dir = _paths(args)
@@ -238,12 +303,27 @@ def main():
 
     common(sub.add_parser("simulate", help="Tagesplan + Picker mit Fake-Bibliothek"))
     common(sub.add_parser("plan", help="Tagesplan erzeugen (nur Format-Clock)"))
-    common(sub.add_parser("show", help="Tagesplan anzeigen"))
+    sub.add_parser("show", help="Tagesplan anzeigen")
+
+    p_build = sub.add_parser("build", help="Musiktag bauen: Bloecke + Playlist (Tier A)")
+    common(p_build)
+    p_build.add_argument("--music-dir", help="Default: $MUSIC_DIR oder /music")
+    p_build.add_argument("--fake-library", action="store_true",
+                         help="Fake-Bibliothek statt echtem Scan (Testmodus)")
+    p_build.add_argument("--m3u", help="Playlist-Ziel (Default: state/playlist-<date>.m3u)")
+
+    p_scan = sub.add_parser("scan", help="Musikbibliothek scannen -> state/library.json")
+    p_scan.add_argument("--music-dir", help="Default: $MUSIC_DIR oder /music")
+    p_scan.add_argument("--force", action="store_true", help="Cache ignorieren")
+    p_scan.add_argument("--state-dir", help="Default: state/ im Repo")
+    p_scan.add_argument("--config-dir", help=argparse.SUPPRESS)
+
     sub.add_parser("selftest", help="Testsuite ausfuehren")
 
     args = ap.parse_args()
-    fn = {"simulate": cmd_simulate, "plan": cmd_plan,
-          "show": cmd_show, "selftest": cmd_selftest}[args.cmd]
+    fn = {"simulate": cmd_simulate, "plan": cmd_plan, "build": cmd_build,
+          "scan": cmd_scan, "show": cmd_show,
+          "selftest": cmd_selftest}[args.cmd]
     sys.exit(fn(args))
 
 
