@@ -37,8 +37,11 @@ services:
     restart: unless-stopped
     command: ["/config/radiomatically.liq"]
     depends_on:
+      # service_healthy statt service_started: output.icecast stirbt bei
+      # erfolglosem Verbindungsaufbau beim Start - ohne den Healthcheck
+      # gewinnt Liquidsoap das Startup-Rennen gegen Icecast und crasht.
       icecast:
-        condition: service_started
+        condition: service_healthy
     environment:
       ICECAST_HOST: icecast
       ICECAST_PORT: "8000"
