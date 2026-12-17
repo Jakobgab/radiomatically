@@ -1,5 +1,6 @@
 """Tests fuer src/webui.py (M0.4.7: ICY-Extraktion + Now-Playing-Seite)."""
 
+import json
 import os
 import sys
 import unittest
@@ -51,6 +52,39 @@ class TestIcecastNowPlaying(unittest.TestCase):
         self.assertIsNone(res["title"])
         self.assertEqual(res["listeners"], 0)
         self.assertIsNotNone(res["error"])
+
+    def test_html_escapter_titel_wird_entescapt(self):
+        # Icecast status-json.xsl escapt Nicht-ASCII zu numerischen
+        # Referenzen (on air 17.12.: "&#39640;..." statt 高中正義):
+        # icecast_now_playing liefert die echten Zeichen.
+        body = json.dumps({"icestats": {"source": {
+            "listenurl": "http://x/radiomatically.mp3",
+            "title": "&#39640;&#20013;&#27491;&#32681; - "
+                     "&#12405;&#12358;&#12426;&#12435;",
+            "listeners": 5}}}).encode("utf-8")
+
+        class _Resp:
+            def read(self):
+                return body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        alt = webui._ICECAST_URL
+        alt_open = webui.urllib.request.urlopen
+        webui._ICECAST_URL = "http://icecast/status-json.xsl"
+        webui.urllib.request.urlopen = lambda url, timeout=None: _Resp()
+        try:
+            res = webui.icecast_now_playing()
+        finally:
+            webui._ICECAST_URL = alt
+            webui.urllib.request.urlopen = alt_open
+        self.assertEqual(res["title"], "高中正義 - ふうりん")
+        self.assertEqual(res["listeners"], 5)
+        self.assertIsNone(res["error"])
 
 
 class TestPage(unittest.TestCase):

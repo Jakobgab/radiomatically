@@ -13,6 +13,7 @@ Alles same-origin (kein CORS), keine Abhaengigkeiten jenseits FastAPI;
 der Icecast-Fetch nutzt stdlib urllib mit hartem Timeout und wirft nie.
 """
 
+import html
 import json
 import os
 import urllib.request
@@ -40,7 +41,13 @@ def extract_source(stats: dict, mount_hint: str = MOUNT_HINT):
 
 
 def icecast_now_playing(timeout: float = 2.0) -> dict:
-    """ICY-Title des laufenden Mounts (Best-Effort, wirft nie)."""
+    """ICY-Title des laufenden Mounts (Best-Effort, wirft nie).
+
+    Icecast liefert den Titel HTML-escapt (status-json.xsl macht aus
+    jedem Nicht-ASCII-Zeichen eine numerische Referenz: auf dem Sender
+    stand "&#39640;...&" statt "高中正義"). Deshalb html.unescape()
+    hier: Truth-Matching und Tab-Titel brauchen die echten Zeichen.
+    """
     try:
         with urllib.request.urlopen(_ICECAST_URL, timeout=timeout) as resp:
             stats = json.loads(resp.read().decode("utf-8", "replace"))
@@ -48,7 +55,8 @@ def icecast_now_playing(timeout: float = 2.0) -> dict:
         if not src:
             return {"title": None, "listeners": 0,
                     "error": "kein Mount verbunden"}
-        return {"title": src.get("title") or None,
+        title = html.unescape(src.get("title") or "")
+        return {"title": title or None,
                 "listeners": src.get("listeners", 0), "error": None}
     except Exception as exc:  # noqa: BLE001 - Best-Effort-Endpoint
         return {"title": None, "listeners": 0, "error": str(exc)}

@@ -162,6 +162,16 @@ class TestPoll(unittest.TestCase):
         t, ev = self._poll({"title": None, "error": "kein Mount"})
         self.assertEqual(t["position"], 2)
 
+    def test_html_escapter_icy_titel_matcht(self):
+        # Icecast status-json.xsl escapt den Titel HTML-maessig (on air
+        # 17.12. sah: 高中正義 kam als "&#39640;..." und matchte NICHT,
+        # Position hielt falsch): poll() unescapt, der Match greift.
+        self._advance_to(4)
+        t, ev = self._poll({"title": "&#65;rtist 05 - Song 05",
+                            "listeners": 1})
+        self.assertEqual(t["position"], 5)
+        self.assertEqual(t["title"], "Artist 05 - Song 05")  # clean gespeichert
+
     def test_neustart_snappt_an_die_plan_uhr(self):
         self._advance_to(9)
         # Liquidsoap-Neustart: Titel von Position 0. Plan-Uhr sagt um

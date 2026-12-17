@@ -30,6 +30,15 @@ lauffende Fehl-Song wird sofort abgeschnitten. Vorauslaufende Drift
 minutenweise vorauslaufen) kann niemand zurueckspulen - sie wird nur
 gemessen (delta in truth.json / directorctl truth).
 
+M0.5.2c4 (ICY-Unescape): Icecast liefert den Titel in status-json.xsl
+HTML-escapt - aus "高中正義 - ふうりん" macht es
+"&#39640;&#20013;&#27491;&#32681; - &#12405;&#12358;&#12426;&#12435;". Der
+Match gegen den Plan schlug deshalb fuer jeden Nicht-ASCII-Titel fehl
+("kein Treffer", Position hielt, bis der naechste West-Titel wieder
+passte). Fix: html.unescape() in webui.icecast_now_playing (Quelle,
+also auch Tab-Titel sauber) UND hier in poll() (Verteidigung, falls
+der Titel auf anderem Weg hereinkommt).
+
 Eigenschaften, die man wissen sollte:
 
   - Voice-Clips aendern den ICY-Titel ebenfalls (oder lassen ihn
@@ -44,6 +53,7 @@ Eigenschaften, die man wissen sollte:
     Argument (Quelle: webui.icecast_now_playing), sandbox-testbar.
 """
 
+import html
 import json
 import logging
 import os
@@ -193,6 +203,11 @@ def poll(now: datetime, plan: dict, icy: dict, state_dir: str,
         truth["listeners"] = icy.get("listeners")
 
     title = (icy or {}).get("title")
+    if title:
+        # Icecast escapt den Titel HTML-maessig (Nicht-ASCII wird zu
+        # numerischen Referenzen wie &#39640;): unescape BEFORE matchen
+        # (M0.5.2c4) - doppelt gesichert mit webui.icecast_now_playing.
+        title = html.unescape(title)
     if not title or title == truth.get("title"):
         # Auch ohne Titelwechsel: Plan-Uhr-Position auffrischen
         if plan:
