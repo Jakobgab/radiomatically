@@ -174,7 +174,20 @@ def context_for_break(plan: dict, slot: datetime, btype: str,
             past = [flat[min(w, len(flat) - 1)][2]]
         else:                                   # intro
             past = []
-        _cur, next_show_win = truthmod.truth_windows(flat, w)
+        # M0.5.2c6: Ein :57-Outro ist NUR am echten Fenster-Rand ein
+        # Show-Wechsel. Fenster = Dayparts (Evening 20:00-23:00 ist EINE
+        # Show "The Indie Hour"): mitten im Fenster ist der naechste
+        # Daypart Stunden weg, und der alte Kontext klebte dessen Namen
+        # ("The Night Shift", 23:00) an die Songs der naechsten Stunde
+        # -> "... handing the keys over to The Night Shift, starting
+        # off with Car Seat Headrest" bei laufendem Indie Hour.
+        # Handover nur, wenn die naechsten Songs WIRKLICH im anderen
+        # Fenster starten; sonst next_show leer (Prompt formuliert dann
+        # einen Stunden-Wrapup OHNE Wechsel).
+        next_show_win = {}
+        if (w + 1 < len(flat)
+                and (flat[w + 1][3] or {}).get("key") != show_win.get("key")):
+            next_show_win = flat[w + 1][3] or {}
         return {
             "type": btype,
             "time": spoken_time(slot),
@@ -202,6 +215,8 @@ def context_for_break(plan: dict, slot: datetime, btype: str,
 
     show = orchestrate._show_for(plan, slot)
     next_show = orchestrate._show_for(plan, slot + timedelta(hours=1))
+    if next_show.get("show") == show.get("show"):
+        next_show = {}          # gleiche Show laeuft weiter: kein Wechsel
     return {
         "type": btype,
         "time": spoken_time(slot),
@@ -262,7 +277,7 @@ def validate_line(line: str, ctx: dict, recent_lines: list[str],
             any(mentions(u) for u in ctx["upcoming"])):
         return False, "kein Bezug auf Show/kommende Songs"
     if ctx["type"] == "outro" and not (
-            ctx["next_show"].lower() in low or
+            (ctx["next_show"] and ctx["next_show"].lower() in low) or
             any(mentions(u) for u in ctx["upcoming"])):
         return False, "kein Bezug auf naechste Show"
     if text.lower() in [r.lower() for r in recent_lines]:
@@ -278,6 +293,29 @@ def _marker_path(state_dir: str, btype: str, slot: datetime) -> str:
     day = slot.date().isoformat()
     return os.path.join(state_dir, "voice", day,
                         f"{slot.strftime('%H%M')}_{btype}.json")
+
+
+def last_pushed_break(state_dir: str, before: datetime) -> dict | None:
+    """Juengster GEPUSHTER Break-Marker mit Slot < before (Stacking-
+    Guard). Nur der Tag von `before`; Kaputte Marker werden ignoriert."""
+    d = os.path.join(state_dir, "voice", before.date().isoformat())
+    if not os.path.isdir(d):
+        return None
+    best = None
+    for name in os.listdir(d):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as f:
+                m = json.load(f)
+            slot = datetime.fromisoformat(m.get("slot"))
+        except (ValueError, OSError, TypeError):
+            continue
+        if m.get("pushed") and slot < before and \
+                (best is None or slot > best["_slot"]):
+            m["_slot"] = slot
+            best = m
+    return best
 
 
 def read_marker(state_dir: str, btype: str, slot: datetime) -> dict | None:
@@ -365,14 +403,40 @@ def voice_tick(now: datetime, station_cfg: dict, state_dir: str,
     erst der faellige Push (Millisekunden), danach der Render fuer den
     kommenden Slot. Pushes brauchen keinen Plan, deshalb laufen sie
     auch dann, wenn der Render-Teil mangels Plan abbricht.
+
+    M0.5.2c6: STACKING-GUARD. Ein zweiter Clip wird nicht gepusht,
+    solange der letzte gepushte Clip noch nicht on air war (erkennbar
+    daran, dass die Truth-Position seit seinem Push unveraendert ist =
+    derselbe Song laeuft noch). Sonst spielen beide Clips beim Song-
+    Ende hintereinander weg.
     """
     from src import schedule
+    from src import truth as truthmod
     now = orchestrate._vienna(now)
     conf = voice_conf(station_cfg)
+    truth_state = truthmod.load_truth(state_dir)
 
     # 1) Pushes im Slot/Grace-Fenster (dringend: JETZT faellig)
     for btype, slot, marker in due_push(
             now, conf, lambda t, s: read_marker(state_dir, t, s)):
+        # Stacking-Guard (M0.5.2c6): Laeuft noch derselbe Song wie beim
+        # Push des letzten Clips (Truth-Position unveraendert), haengt
+        # jener Clip noch in der Queue und war noch nicht on air. Ein
+        # weiterer Push wuerde beide Clips direkt hintereinander weg-
+        # spielen, sobald der Song endet (on air 17.12.: Outro 20:58 +
+        # Intro 21:03 hinter einem 13-Minuten-Song). Zurueckhalten =
+        # Marker unangetastet, der naechste Tick probiert es erneut,
+        # bis das Grace-Fenster ablaeuft (dann faellt der Clip still,
+        # der letzte Clip hat den Stoff ohnehin angesagt).
+        pos_now = (truth_state or {}).get("position")
+        last = last_pushed_break(state_dir, slot)
+        if (pos_now is not None and last is not None
+                and last.get("pos_at_push") == pos_now):
+            log.info("Push %s %s zurueckgehalten: Break-Clip %s (%s) haengt "
+                     "noch in der Queue (Position %d spielt noch)",
+                     btype, slot, last.get("type"), last.get("slot"),
+                     pos_now)
+            continue
         try:
             push_break(marker)
         except Exception as exc:  # noqa: BLE001
@@ -380,7 +444,9 @@ def voice_tick(now: datetime, station_cfg: dict, state_dir: str,
                         "Tick", btype, slot, exc)
             continue
         marker["pushed"] = True
-        marker["pushed_at"] = now.isoformat()
+        marker["pushed_at"] = orchestrate._vienna(
+            datetime.now()).isoformat()
+        marker["pos_at_push"] = pos_now
         write_marker(state_dir, btype, slot, marker)
         log.info("Host-Break %s %s on air via Queue (%.1f s)", btype, slot,
                  marker.get("duration_s", 0.0))
@@ -393,8 +459,6 @@ def voice_tick(now: datetime, station_cfg: dict, state_dir: str,
         return
     recent = ledger.recent_lines(12) if hasattr(ledger, "recent_lines") else []
     digest = ledger.digest()
-    from src import truth as truthmod
-    truth_state = truthmod.load_truth(state_dir)
     for btype, slot in due_render(now, conf,
                                   lambda t, s: read_marker(state_dir, t, s)):
         ctx = context_for_break(plan, slot, btype, digest,

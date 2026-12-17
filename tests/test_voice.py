@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "director"))
 
-from src import schedule, voice  # noqa: E402
+from src import persona, schedule, voice  # noqa: E402
 from src.ledger import Ledger  # noqa: E402
 
 TZ = ZoneInfo("Europe/Vienna")
@@ -159,7 +159,10 @@ class TestContext(unittest.TestCase):
         self.assertEqual(c["past"], [])   # Block startet 15:00, der erste
         # Song endet exakt um 15:03, AC/DC beginnt -> upcoming
         self.assertEqual(c["upcoming"][0], "AC/DC - Highway to Hell")
-        self.assertEqual(c["next_show"], "The Afternoon Drive")
+        # M0.5.2c6: kein Show-Wechsel -> next_show leer (nicht der
+        # eigene Show-Name, der alte Prompt haette "handover zu uns
+        # selbst" erzwungen)
+        self.assertEqual(c["next_show"], "")
 
     def test_backannounce_context(self):
         # 15:25: gespielt wurden die Songs bis 15:25, 2 kommen als past
@@ -169,9 +172,26 @@ class TestContext(unittest.TestCase):
         self.assertTrue(c["upcoming"])
 
     def test_outro_context_teases_next_show(self):
+        # M0.5.2c6: Mitten im Fenster ist KEIN Show-Wechsel
         c = voice.context_for_break(fake_plan(), dt(15, 57), "outro")
         self.assertEqual(len(c["past"]), 1)
-        self.assertEqual(c["next_show"], "The Afternoon Drive")
+        self.assertEqual(c["next_show"], "")
+        self.assertTrue(c["upcoming"])
+
+    def test_outro_context_am_echten_fensterrand(self):
+        # Naechster Song im ANDEREN Fenster -> echter Handover
+        p = fake_plan()
+        p["windows"][0]["end_hour"] = 16
+        p["windows"][0]["hours"] = [h for h in p["windows"][0]["hours"]
+                                   if h["hour"] < 16]
+        evening = json.loads(json.dumps(p["windows"][0]))
+        evening.update({"key": "evening", "format": "late", "format_name":
+                         "The Evening Drive", "start_hour": 16,
+                         "end_hour": 18})
+        evening["hours"] = [h for h in evening["hours"] if h["hour"] >= 16]
+        p["windows"].append(evening)
+        c = voice.context_for_break(p, dt(15, 57), "outro")
+        self.assertEqual(c["next_show"], "The Evening Drive")
 
 
 class TestValidateLine(unittest.TestCase):
@@ -220,6 +240,37 @@ class TestValidateLine(unittest.TestCase):
             "It's nearly six, Deacon Blues from Steely Dan closes the "
             "hour, and the Evening Drive is up next.", c, [])
         self.assertTrue(ok)
+
+    def test_outro_ohne_showwechsel_braucht_songbezug(self):
+        # M0.5.2c6: next_show leer darf NICHT als Treffer gelten
+        c = ctx(type="outro", next_show="",
+                upcoming=["Steely Dan - Deacon Blues"])
+        ok, why = voice.validate_line(
+            "It's nearly nine, and Deacon Blues from Steely Dan closes "
+            "the hour for us.", c, [])
+        self.assertTrue(ok, why)
+        ok, why = voice.validate_line(
+            "It's nearly nine, wrapping up the hour nicely around here.",
+            c, [])
+        self.assertFalse(ok)
+
+
+class TestOutroPrompts(unittest.TestCase):
+    """M0.5.2c6: Outro-Prompt je nach echtem Show-Wechsel."""
+
+    def test_outro_prompt_mitten_in_show(self):
+        p = persona.break_user_prompt(ctx(type="outro", next_show=""))
+        self.assertIn("CONTINUES", p)
+        self.assertIn("NO show", p)
+        self.assertNotIn("The next show:", p)
+        self.assertNotIn("Opening the NEXT show", p)
+
+    def test_outro_prompt_mit_handover(self):
+        p = persona.break_user_prompt(
+            ctx(type="outro", next_show="The Night Shift"))
+        self.assertIn("hand over", p)
+        self.assertIn("The Night Shift", p)
+        self.assertIn("real show change", p)
 
     def test_exact_and_ngram_repetition(self):
         line = ("It's the top of the hour, and the afternoon drive rolls on "
@@ -315,6 +366,38 @@ class TestVoiceTick(unittest.TestCase):
         # aber pushed verhindert Doppelpush)
         voice.voice_tick(dt(15, 4), conf, self.state, self.onair, self.ledger)
         self.assertEqual(self.pushed, ["intro"])
+
+    def test_tick_stacking_guard(self):
+        # M0.5.2c6: Kein zweiter Push, solange der letzte gepushte
+        # Clip noch nicht on air war (Truth-Position seit seinem Push
+        # unveraendert = derselbe Song laeuft noch). On air 17.12.
+        # spielten so Outro + Intro direkt hintereinander weg, hinter
+        # einem 13-Minuten-Song.
+        self._patch()
+        conf = {"voice": {}}
+
+        def set_pos(p):
+            with open(os.path.join(self.state, "truth.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump({"position": p}, f)
+
+        set_pos(5)
+        # 15:51: outro :57 rendern; 15:57: outro pushen + intro 16:03
+        voice.voice_tick(dt(15, 51), conf, self.state, self.onair,
+                         self.ledger)
+        voice.voice_tick(dt(15, 57), conf, self.state, self.onair,
+                         self.ledger)
+        self.assertEqual(self.pushed, ["outro"])
+        # 16:03: intro faellig, aber derselbe Song laeuft noch ->
+        # zurueckhalten (Retry naechster Tick)
+        voice.voice_tick(dt(16, 3), conf, self.state, self.onair,
+                         self.ledger)
+        self.assertEqual(self.pushed, ["outro"])
+        # Song gewechselt (Position 6): jetzt kommt der Clip durch
+        set_pos(6)
+        voice.voice_tick(dt(16, 4), conf, self.state, self.onair,
+                         self.ledger)
+        self.assertEqual(self.pushed, ["outro", "intro"])
 
     def test_tick_push_vor_render(self):
         # M0.5.2c5: On air (17.12. 20:57) blockierte das Lead-Render

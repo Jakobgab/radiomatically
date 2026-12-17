@@ -53,19 +53,37 @@ optionally bridge into what is coming next.
 
 Do not repeat any of the recently said lines."""
     if btype == "outro":
-        return f"""\
+        if context.get("next_show"):
+            return f"""\
 Write ONE short radio line for the next host break.
 
 Time on air: {context['time']}
 Show: {context['show']} ({context['daypart']})
 Opening the NEXT show: {_songs(context['upcoming'])}
-The next show: {context['next_show'] or 'the night continues'}
+The next show: {context['next_show']}
 
-This is an outro break near the end of the hour: give a quick time \
+This is an outro break at a real show change: give a quick time \
 check and wrap up the current hour. Then hand over to the next show \
 by name and tease its first songs. The songs listed above ARE the \
 opening songs of that next show - present them as its start, NOT as \
 songs before it.
+
+{context['ledger_digest']}
+
+Do not repeat any of the recently said lines."""
+        return f"""\
+Write ONE short radio line for the next host break.
+
+Time on air: {context['time']}
+Show: {context['show']} ({context['daypart']})
+Coming up next: {_songs(context['upcoming'])}
+
+This is an outro break near the end of the hour, but the show \
+({context['show']}) CONTINUES after this break - there is NO show \
+change. Give a quick time check, wrap up the hour, and tease the \
+songs coming up next as part of the same show. Do NOT say goodbye \
+to the show, do NOT announce a handover, and do NOT mention any \
+other show.
 
 {context['ledger_digest']}
 

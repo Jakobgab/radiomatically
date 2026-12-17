@@ -309,7 +309,8 @@ class TestKontext(unittest.TestCase):
         self.assertEqual(ctx["upcoming"],
                          ["Artist 09 - Song 09", "Artist 10 - Song 10"])
         self.assertEqual(ctx["show"], "The Early Shift")
-        self.assertEqual(ctx["next_show"], "The Album Hour")
+        # M0.5.2c6: 07:03 mitten im Morning-Fenster = kein Show-Wechsel
+        self.assertEqual(ctx["next_show"], "")
         # Validierung nimmt einen upcoming-Song durch
         ok, why = voice.validate_line(
             "Big show energy on The Early Shift right now, and coming up "
@@ -325,6 +326,27 @@ class TestKontext(unittest.TestCase):
                                       now=now)
         self.assertEqual(len(ctx["past"]), 2)
         self.assertTrue(all("- Song" in p for p in ctx["past"]))
+
+    def test_context_outro_am_echten_fensterrand(self):
+        # M0.5.2c6: Position 29 = letzter Morning-Song, Song 30 startet
+        # das Afternoon-Fenster -> echter Handover mit Opening-Songs
+        ctx = voice.context_for_break(self.plan, dt(11, 57), "outro",
+                                      truth_state={"position": 29},
+                                      now=dt(11, 57))
+        self.assertEqual(ctx["next_show"], "The Album Hour")
+        self.assertEqual(ctx["upcoming"][0], "Artist 30 - Song 30")
+
+    def test_context_outro_mitten_in_show_kein_wechsel(self):
+        # M0.5.2c6: On-Air-Fall 17.12.: :57-Outro, aber die Show laeuft
+        # noch Stunden weiter -> KEIN Handover (sonst klebt der Prompt
+        # den Namen des naechsten Dayparts an die Songs der naechsten
+        # Stunde: "handing the keys over to The Night Shift...")
+        ctx = voice.context_for_break(self.plan, dt(7, 57), "outro",
+                                      truth_state={"position": 15},
+                                      now=dt(7, 55))
+        self.assertEqual(ctx["show"], "The Early Shift")
+        self.assertEqual(ctx["next_show"], "")
+        self.assertTrue(ctx["upcoming"])
 
     def test_context_fallback_plan_uhr(self):
         # Ohne Truth: bisheriges Verhalten (Plan-Uhr)
