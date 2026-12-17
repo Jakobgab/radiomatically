@@ -139,11 +139,17 @@ def scan(music_dir: str, cache_path: str, force: bool = False) -> list:
             "(b) auf dem Host: apt install python3-mutagen"
             " (oder pip install mutagen)")
 
+    import sys
     raw = []
+    seen_files = 0
     for root, _dirs, files in os.walk(music_dir):
         for name in sorted(files):
             if not name.lower().endswith(AUDIO_EXT):
                 continue
+            seen_files += 1
+            if seen_files % 1000 == 0:
+                print(f"  ... {seen_files} Audiodateien gelesen ({root})",
+                      file=sys.stderr, flush=True)
             path = os.path.join(root, name)
             try:
                 meta = mutagen.File(path, easy=True)
