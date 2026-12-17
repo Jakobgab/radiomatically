@@ -47,6 +47,12 @@ def now_playing():
     return _read_state("now_playing.json")
 
 
+@app.get("/truth")
+def truth():
+    """Reale Playout-Position (Wahrheits-Fix M0.5.2c, Debug/Transparenz)."""
+    return _read_state("truth.json")
+
+
 @app.get("/schedule")
 def schedule():
     from datetime import datetime

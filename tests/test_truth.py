@@ -1,0 +1,335 @@
+"""Tests fuer src/truth.py (M0.5.2c: Wahrheits-Fix, reine Logik).
+
+ICY-Poll gegen die flache Tages-Sequenz: Erst-Sync (eindeutig/Paar),
+Vorwaerts-Tracking, Voice-Clips als Nicht-Treffer, Neustart-Erkennung
+mit M3U-Schnitt (+ Hold + veraltete Truth), Tagwechsel, Now-Playing
+und Break-Kontext aus der Wahrheit, manueller Sprung.
+Netzwerk bleibt draussen: poll() bekommt das ICY-Dict injiziert.
+"""
+
+import os
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "director"))
+
+from src import orchestrate, schedule, truth, voice  # noqa: E402
+
+TZ = ZoneInfo("Europe/Vienna")
+DAY = date(2027, 1, 15)
+
+
+def dt(h, m, s=0):
+    return datetime(DAY.year, DAY.month, DAY.day, h, m, s, tzinfo=TZ)
+
+
+def song(i, dur=100.0):
+    return {"artist": f"Artist {i:02d}", "title": f"Song {i:02d}",
+            "path": f"/music/s{i:02d}.mp3", "duration_s": dur}
+
+
+def icy(i):
+    return {"title": f"Artist {i:02d} - Song {i:02d}", "listeners": 2}
+
+
+def hours_from(songs, start_hour, end_hour):
+    """Songs gleichmaessig auf Bloecke :05/:27 der Stunden verteilen."""
+    hours, rest = [], list(songs)
+    for h in range(start_hour, end_hour):
+        a, rest = rest[:3], rest[3:]
+        b, rest = rest[:2], rest[2:]
+        hours.append({"hour": h, "day_offset": 0, "blocks": [
+            {"start": f"{h:02d}:05", "songs": a},
+            {"start": f"{h:02d}:27", "songs": b},
+        ]})
+    return hours
+
+
+def fake_plan():
+    """Zwei Fenster: morning (30 Songs), afternoon (10 Songs)."""
+    morning = [song(i) for i in range(30)]
+    afternoon = [song(30 + i) for i in range(10)]
+    return {
+        "version": 2, "date": DAY.isoformat(),
+        "windows": [
+            {"key": "morning", "format": "drive",
+             "format_name": "The Early Shift", "mood": "wake up",
+             "start_hour": 6, "end_hour": 12,
+             "hours": hours_from(morning, 6, 12)},
+            {"key": "afternoon", "format": "prog",
+             "format_name": "The Album Hour", "mood": "epic",
+             "start_hour": 12, "end_hour": 14,
+             "hours": hours_from(afternoon, 12, 14)},
+        ],
+    }
+
+
+def dup_plan():
+    """8 Songs; Eagles/Pink Floyd kommen ZWEIMAL vor (2/3 und 5/6) ->
+    beide Titel einzeln zweideutig, nur das Paar ist eindeutig."""
+    entries = [("Dire Straits", "Brothers In Arms", 200.0),
+               ("Fleetwood Mac", "Dreams", 180.0),
+               ("Eagles", "Take It Easy", 170.0),
+               ("Pink Floyd", "Time", 400.0),
+               ("AC/DC", "Highway to Hell", 220.0),
+               ("Eagles", "Take It Easy", 170.0),
+               ("Pink Floyd", "Time", 400.0),
+               ("Steely Dan", "Deacon Blues", 300.0)]
+    songs = [{"artist": a, "title": t, "path": f"/m/{i}.mp3",
+              "duration_s": d} for i, (a, t, d) in enumerate(entries)]
+    return {"version": 2, "date": DAY.isoformat(), "windows": [
+        {"key": "morning", "format": "drive", "format_name": "The Early Shift",
+         "mood": "m", "start_hour": 6, "end_hour": 7,
+         "hours": [{"hour": 6, "day_offset": 0, "blocks": [
+             {"start": "06:05", "songs": songs}]}]}]}
+
+
+class TestMatching(unittest.TestCase):
+    def test_parse_icy(self):
+        self.assertEqual(truth.parse_icy("ABBA - Mamma Mia"),
+                         ("ABBA", "Mamma Mia"))
+        a, t = truth.parse_icy("Kein Trenner")
+        self.assertIsNone(a)
+        self.assertEqual(t, "Kein Trenner")
+
+    def test_norm_apostrophe(self):
+        self.assertTrue(truth.song_matches(
+            {"artist": "Fleetwood Mac", "title": "Don\u2019t Stop"},
+            "Fleetwood Mac", "Don't Stop"))
+
+    def test_kein_match_ohne_artist(self):
+        self.assertFalse(truth.song_matches({"artist": "X", "title": "Y"},
+                                             None, "Y"))
+
+
+class TestPoll(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.tmp.name, "state")
+        self.onair = os.path.join(self.tmp.name, "onair")
+        os.makedirs(self.onair, exist_ok=True)
+        self.plan = fake_plan()
+        self.now = dt(12, 0)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _poll(self, icy_dict, now=None, plan=None):
+        return truth.poll(now or self.now, plan or self.plan, icy_dict,
+                          self.state, self.onair)
+
+    def _advance_to(self, pos, now=None):
+        """Position 0..pos durchpollen (Erst-Sync + Vorwaerts)."""
+        t, ev = self._poll(icy(0), now=now)
+        for i in range(1, pos + 1):
+            t, ev = self._poll(icy(i), now=now)
+        return t
+
+    def test_erst_sync_eindeutig(self):
+        t, ev = self._poll(icy(0))
+        self.assertEqual(t["position"], 0)
+        self.assertTrue(any("sync" in e for e in ev))
+        # persistiert
+        self.assertEqual(truth.load_truth(self.state)["position"], 0)
+
+    def test_vorwaerts_und_positionshaelt(self):
+        self._advance_to(3)
+        t, ev = self._poll(icy(4))
+        self.assertEqual(t["position"], 4)
+        # gleicher Titel: keine Veraenderung, kein Event
+        t, ev = self._poll(icy(4))
+        self.assertEqual(t["position"], 4)
+
+    def test_voice_clip_ist_kein_treffer(self):
+        self._advance_to(4)
+        t, ev = self._poll({"title": "2027-01-15/1803_intro", "listeners": 0})
+        self.assertEqual(t["position"], 4)
+        self.assertTrue(any("kein Treffer" in e for e in ev))
+        # Musik laeuft weiter: naechster Titel matcht vorwaerts
+        t, ev = self._poll(icy(5))
+        self.assertEqual(t["position"], 5)
+
+    def test_kein_icy_ohne_wirkung(self):
+        self._advance_to(2)
+        t, ev = self._poll({"title": None, "error": "kein Mount"})
+        self.assertEqual(t["position"], 2)
+
+    def test_neustart_erkannt_m3u_geschnitten(self):
+        self._advance_to(9)
+        # Liquidsoap-Neustart: Titel von Position 0, Truth frisch
+        t, ev = self._poll(icy(0))
+        self.assertTrue(any("NEUSTART" in e for e in ev))
+        self.assertEqual(t["position"], 9)   # bleibt, kein Ruecksprung
+        self.assertIn("hold_until", t)
+        with open(os.path.join(self.onair, "playlist.m3u"),
+                  encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        self.assertEqual(lines[0], "#EXTM3U")
+        self.assertEqual(lines[1], "/music/s10.mp3")   # ab Position 10
+        self.assertEqual(len(lines), 1 + 30)          # Songs 10..39
+        # Hold: weiterer Ruecksprung wird ignoriert
+        t, ev = self._poll(icy(1))
+        self.assertEqual(t["position"], 9)
+        # Fortsetzung: Songs[10] matcht vorwaerts
+        t, ev = self._poll(icy(10))
+        self.assertEqual(t["position"], 10)
+
+    def test_veraltete_truth_resync_ohne_schnitt(self):
+        self._advance_to(9)
+        m3u = os.path.join(self.onair, "playlist.m3u")
+        with open(m3u, "w", encoding="utf-8") as f:
+            f.write("#EXTM3U\n/altes-lied.mp3\n")
+        t = truth.load_truth(self.state)
+        t["updated"] = dt(10, 0).isoformat()   # vor 2 h
+        truth.save_truth(self.state, t)
+        t, ev = self._poll(icy(0), now=dt(12, 0))
+        self.assertEqual(t["position"], 0)      # Realitaet angenommen
+        with open(m3u, encoding="utf-8") as f:
+            self.assertIn("altes-lied", f.read())   # NICHT geschnitten
+
+    def test_tagwechsel_resettet(self):
+        self._advance_to(5)
+        t = truth.load_truth(self.state)
+        t["day"] = "2027-01-14"
+        truth.save_truth(self.state, t)
+        t, ev = self._poll(icy(0))
+        self.assertTrue(any("Sende-Tag" in e for e in ev))
+        self.assertEqual(t["position"], 0)   # neu gesynced
+
+    def test_paar_sync_bei_duplikat(self):
+        plan = dup_plan()
+        self._poll({"title": "Eagles - Take It Easy"}, plan=plan)
+        t = truth.load_truth(self.state)
+        self.assertIsNone(t["position"])   # einzeln zweideutig
+        # jetzt Paar-Alignment (Eagles bei 2, Pink Floyd bei 3)
+        t, ev = self._poll({"title": "Pink Floyd - Time"}, plan=plan)
+        self.assertEqual(t["position"], 3)
+        # und im Vorwaerts-Fenster laeuft das Duplikat bei 5 weiter
+        t, ev = self._poll({"title": "Eagles - Take It Easy"}, plan=plan)
+        self.assertEqual(t["position"], 5)
+
+
+class TestNowPlaying(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.tmp.name, "state")
+        self.plan = fake_plan()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_aus_truth(self):
+        state = truth.now_playing_from_truth(
+            self.plan, {"position": 3}, dt(7, 10))
+        self.assertEqual(state["source"], "truth")
+        self.assertEqual(state["now"]["artist"], "Artist 03")
+        self.assertEqual([s["title"] for s in state["next"]],
+                         ["Song 04", "Song 05", "Song 06"])
+        self.assertEqual(state["show"]["show"], "The Early Shift")
+
+    def test_show_wechselt_mit_fenster(self):
+        state = truth.now_playing_from_truth(
+            self.plan, {"position": 32}, dt(12, 30))
+        self.assertEqual(state["show"]["show"], "The Album Hour")
+
+    def test_unsync_none(self):
+        self.assertIsNone(truth.now_playing_from_truth(
+            self.plan, {}, dt(7, 10)))
+
+
+class TestKontext(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.tmp.name, "state")
+        self.plan = fake_plan()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_windows_und_next_show(self):
+        flat = orchestrate._flatten(self.plan)
+        cur, nxt = truth.truth_windows(flat, 5)
+        self.assertEqual(cur.get("format_name"), "The Early Shift")
+        self.assertEqual(nxt.get("format_name"), "The Album Hour")
+
+    def test_advance_estimate(self):
+        flat = orchestrate._flatten(self.plan)   # 100-s-Songs
+        self.assertEqual(truth.advance_estimate(flat, 5, 210.0), 6)
+        self.assertEqual(truth.advance_estimate(flat, 5, 10000.0),
+                         len(flat) - 1)
+
+    def test_context_intro_aus_truth(self):
+        now = dt(6, 57)
+        slot = now + timedelta(minutes=6)
+        ctx = voice.context_for_break(self.plan, slot, "intro",
+                                      truth_state={"position": 5},
+                                      now=now)
+        # advance_estimate(5, 360 s): 50+100=150, +100=250, +100=350 -> 8
+        self.assertEqual(ctx["upcoming"],
+                         ["Artist 09 - Song 09", "Artist 10 - Song 10"])
+        self.assertEqual(ctx["show"], "The Early Shift")
+        self.assertEqual(ctx["next_show"], "The Album Hour")
+        # Validierung nimmt einen upcoming-Song durch
+        ok, why = voice.validate_line(
+            "Big show energy on The Early Shift right now, and coming up "
+            "next: Artist 09 with Song 09, stay with us!",
+            ctx, [])
+        self.assertTrue(ok, why)
+
+    def test_context_backannounce_past(self):
+        now = dt(6, 20)
+        slot = now + timedelta(minutes=5)
+        ctx = voice.context_for_break(self.plan, slot, "backannounce",
+                                      truth_state={"position": 5},
+                                      now=now)
+        self.assertEqual(len(ctx["past"]), 2)
+        self.assertTrue(all("- Song" in p for p in ctx["past"]))
+
+    def test_context_fallback_plan_uhr(self):
+        # Ohne Truth: bisheriges Verhalten (Plan-Uhr)
+        ctx = voice.context_for_break(self.plan, dt(7, 3), "intro")
+        self.assertEqual(ctx["show"], "The Early Shift")
+        # 07:03: Block A der Stunde 7 (07:05) steht bevor
+        self.assertEqual(ctx["upcoming"][0], "Artist 05 - Song 05")
+
+
+class TestJump(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.tmp.name, "state")
+        self.onair = os.path.join(self.tmp.name, "onair")
+        os.makedirs(self.onair, exist_ok=True)
+        self.plan = fake_plan()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_jump_schneidet_und_haelt(self):
+        p, n, s = truth.jump_to_position(dt(12, 0), self.plan, self.state,
+                                        self.onair, 15)
+        self.assertEqual(p, 15)
+        with open(os.path.join(self.onair, "playlist.m3u"),
+                  encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        self.assertEqual(lines[0], "#EXTM3U")
+        self.assertEqual(lines[1], "/music/s16.mp3")
+        # Truth steht auf 15, Hold aktiv: Ruecksprung-Treffer wird ignoriert
+        t, ev = truth.poll(dt(12, 0, 20), self.plan, icy(3),
+                           self.state, self.onair)
+        self.assertEqual(t["position"], 15)
+        self.assertTrue(any("Hold" in e for e in ev))
+        # und der Sprung zaehlt nicht als Neustart-Schnitt
+        self.assertFalse(any("NEUSTART" in e for e in ev))
+
+    def test_plan_clock_position(self):
+        flat = orchestrate._flatten(self.plan)
+        pos = truth.plan_clock_position(self.plan, dt(6, 12))
+        self.assertLessEqual(flat[pos][0], dt(6, 12))
+        self.assertGreater(flat[pos + 1][0], dt(6, 12))
+
+
+if __name__ == "__main__":
+    unittest.main()

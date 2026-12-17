@@ -8,6 +8,9 @@
   diag      Formate gegen Bibliothek + Similarity-Cache diagnostizieren
   simulate  Komplettdurchlauf mit Fake-Bibliothek: kein Infrastrukturbedarf
   show      gespeicherten Tagesplan anzeigen
+  truth     reale Playout-Position (ICY-Wahrheit) anzeigen
+  truth-jump  Playout an die Plan-Uhr-Position vorspulen (M3U-Schnitt,
+             nach Neustart-Verwerfung; laufender Song spielt aus)
   selftest  Testsuite (tests/) ausfuehren
 
 Beispiele:
@@ -422,6 +425,63 @@ def cmd_show(args) -> int:
     return 0
 
 
+def cmd_truth(args) -> int:
+    from datetime import datetime
+    from src import truth as truthmod
+    _, state_dir = _paths(args)
+    now = datetime.now(truthmod.TZ)
+    day = orchestrate.sende_day(now)
+    plan = schedule.load_plan(state_dir, day)
+    flat = orchestrate._flatten(plan) if plan else []
+    t = truthmod.load_truth(state_dir)
+    pos = t.get("position")
+    if pos is None:
+        print(f"Sende-Tag {day.isoformat()}: Position NICHT SYNC "
+              f"({len(flat)} Songs im Plan)")
+    else:
+        print(f"Sende-Tag {day.isoformat()}: Position {pos}/{len(flat) - 1}")
+    if t.get("title"):
+        print("ICY zuletzt:", t["title"])
+    if t.get("updated"):
+        print("Stand:", t["updated"])
+    if pos is not None and flat and 0 <= pos < len(flat):
+        for k, (_t0, _t1, s, _w) in enumerate(flat[pos:pos + 4]):
+            mark = "laeuft" if k == 0 else f"next +{k}"
+            print(f"  [{mark}] {s.get('artist', '?')} - {s.get('title', '?')}")
+    return 0
+
+
+def cmd_truth_jump(args) -> int:
+    from datetime import datetime
+    from src import truth as truthmod
+    _, state_dir = _paths(args)
+    onair_dir = (args.onair_dir or os.environ.get("ONAIR_DIR")
+                 or os.path.join(REPO_ROOT, "onair"))
+    now = datetime.now(truthmod.TZ)
+    day = orchestrate.sende_day(now)
+    plan = schedule.load_plan(state_dir, day)
+    if not plan:
+        print(f"Kein Plan fuer {day.isoformat()}")
+        return 1
+    flat = orchestrate._flatten(plan)
+    if args.position is not None:
+        target = int(args.position)
+    else:
+        target = truthmod.plan_clock_position(plan, now)
+        cur = truthmod.load_truth(state_dir).get("position")
+        if cur is not None and cur >= target:
+            print(f"Kein Sprung noetig: Truth-Position {cur} liegt schon "
+                  f"bei/vor der Plan-Uhr-Position {target}.")
+            return 0
+    p, n, s = truthmod.jump_to_position(now, plan, state_dir, onair_dir,
+                                        target)
+    print(f"Sprung auf Position {p} "
+          f"({s.get('artist', '?')} - {s.get('title', '?')})")
+    print(f"M3U neu geschnitten: {n} Zeilen ab Position {p + 1}.")
+    print("Der laufende Song spielt aus, danach geht es dort weiter.")
+    return 0
+
+
 def cmd_selftest(args) -> int:
     import subprocess
     r = subprocess.run(
@@ -445,6 +505,22 @@ def main():
     common(sub.add_parser("simulate", help="Tagesplan + Picker mit Fake-Bibliothek"))
     common(sub.add_parser("plan", help="Tagesplan erzeugen (nur Format-Clock)"))
     sub.add_parser("show", help="Tagesplan anzeigen")
+
+    p_truth = sub.add_parser("truth",
+                             help="Reale Playout-Position anzeigen (Wahrheit)")
+    p_truth.add_argument("--date", help=argparse.SUPPRESS)
+    p_truth.add_argument("--config-dir", help=argparse.SUPPRESS)
+    p_truth.add_argument("--state-dir", help="Default: $STATE_DIR oder state/ im Repo")
+
+    p_jump = sub.add_parser("truth-jump",
+                           help="Playout an Plan-Position (oder --position N) vorspulen: M3U-Schnitt")
+    p_jump.add_argument("--position", type=int,
+                        help="Explizite Zielposition (Default: Plan-Uhr jetzt)")
+    p_jump.add_argument("--onair-dir", help="Default: $ONAIR_DIR oder onair/ im Repo")
+    p_jump.add_argument("--date", help=argparse.SUPPRESS)
+    p_jump.add_argument("--config-dir", help=argparse.SUPPRESS)
+    p_jump.add_argument("--state-dir", help="Default: $STATE_DIR oder state/ im Repo")
+
 
     p_build = sub.add_parser("build", help="Musiktag bauen: Bloecke + Playlist (Tier A)")
     common(p_build)
@@ -478,7 +554,8 @@ def main():
     args = ap.parse_args()
     fn = {"simulate": cmd_simulate, "plan": cmd_plan, "build": cmd_build,
           "scan": cmd_scan, "simfetch": cmd_simfetch, "diag": cmd_diag,
-          "show": cmd_show, "selftest": cmd_selftest}[args.cmd]
+          "show": cmd_show, "truth": cmd_truth,
+          "truth-jump": cmd_truth_jump, "selftest": cmd_selftest}[args.cmd]
     sys.exit(fn(args))
 
 

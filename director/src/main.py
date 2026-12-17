@@ -10,6 +10,8 @@ Ersetzt den v1-Scheduler (planner/clock/library sind GESTRICHEN). Jobs:
                       (daybuild-M3U laeuft 02:00 bis 02:00; fehlt der
                       Tag, wird er jetzt nachgebaut: idempotent)
   nowplaying   */5min now_playing.json fuer die API (Best-Effort)
+  truth        alle 15s ICY-Poll: reale Playout-Position tracken,
+               Next-up/Show daraus, Neustarts per M3U-Schnitt heilen
   api          Daemon Now-Playing/Schedule-API auf :8010
   startup             Sende-Tag sicherstellen (cold start baut nach)
 
@@ -105,20 +107,52 @@ def ensure_on_air():
     log.info("Sende-Tag %s: %s", day, status)
 
 
-def now_playing_job():
-    """now_playing.json aus dem Plan des laufenden Sende-Tags (API-State)."""
-    now = datetime.now(TZ)
+def _write_now_playing(now: datetime) -> None:
+    """now_playing.json: reale Position (Truth), sonst Plan-Uhr-Fallback."""
+    import json
+    from src import truth
     day = orchestrate.sende_day(now)
     plan = schedule.load_plan(S.STATE_DIR, day)
     if not plan or "hours" not in plan.get("windows", [{}])[0]:
         log.warning("Now-Playing: kein gebauter Plan fuer %s", day)
         return
-    state = orchestrate.now_playing_from_plan(plan, now)
+    state = truth.now_playing_from_truth(
+        plan, truth.load_truth(S.STATE_DIR), now)
+    if state is None:
+        state = orchestrate.now_playing_from_plan(plan, now)
+        state["source"] = "plan"
     os.makedirs(S.STATE_DIR, exist_ok=True)
     with open(os.path.join(S.STATE_DIR, "now_playing.json"), "w",
               encoding="utf-8") as f:
-        import json
         json.dump(state, f, ensure_ascii=False)
+
+
+def now_playing_job():
+    """now_playing.json (API-State) - Fallback-Refresher alle 5 min."""
+    _write_now_playing(datetime.now(TZ))
+
+
+def truth_job():
+    """Alle 15 s: ICY beobachten, reale Playout-Position tracken,
+    Liquidsoap-Neustarts durch M3U-Schnitt heilen (M0.5.2c).
+
+    Die 15 s sind bewusst kurz: Ein Neustart des Playouts soll nach
+    maximal einem falschen Song wieder am richtigen Ort weitergehen.
+    Kein Plan / kein ICY = ruhiger Poll ohne Wirkung.
+    """
+    from src import truth, webui
+    now = datetime.now(TZ)
+    day = orchestrate.sende_day(now)
+    plan = schedule.load_plan(S.STATE_DIR, day)
+    if not plan or "hours" not in plan.get("windows", [{}])[0]:
+        return
+    prev = truth.load_truth(S.STATE_DIR).get("position")
+    _t, events = truth.poll(now, plan, webui.icecast_now_playing(),
+                            S.STATE_DIR, S.ONAIR_DIR)
+    for e in events:
+        log.info("Truth: %s", e)
+    if _t.get("position") != prev:
+        _write_now_playing(now)
 
 
 def voice_job():
@@ -176,9 +210,15 @@ def main():
     # Slot; leere Ticks kosten nichts, sie finden nur keine due Slots).
     scheduler.add_job(voice_job, CronTrigger(minute="*", timezone=TZ),
                       id="voice_breaks")
+    # Wahrheit (M0.5.2c): ICY-Poll - reale Position, Next-up, Heilung
+    # nach Liquidsoap-Neustarts.
+    from apscheduler.triggers.interval import IntervalTrigger
+    scheduler.add_job(truth_job, IntervalTrigger(seconds=15, timezone=TZ),
+                      id="truth_poll")
 
     # Cold start: heutiger Sende-Tag fehlt? Nachbauen (idempotent).
     ensure_on_air()
+    truth_job()
     now_playing_job()
 
     log.info("Director v2 startet (STATE_DIR=%s, ONAIR_DIR=%s, "

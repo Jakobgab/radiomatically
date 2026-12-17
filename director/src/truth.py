@@ -1,0 +1,383 @@
+"""Wahrheits-Fix (M0.5.2c): die reale Playout-Position ist die Wahrheit.
+
+Problem (on air 17.12.): Der Director plant gegen die Stundenuhr
+(Airtimes im Plan), aber das Playout laeuft als FREIE M3U-Sequenz und
+kennt keine Uhr. Zwei sichtbare Folgen:
+
+  - Next-up auf der Now-Playing-Seite rechnet gegen Plan-Airtimes und
+    driftet von der Realitaet weg - nach jedem Liquidsoap-Neustart
+    (der die M3U von Zeile 1 abspielt) um Stunden.
+  - Host-Breaks kontextualisieren gegen die Plan-Uhr, waehrend wirklich
+    etwas anderes laeuft.
+
+Loesung: Liquidsoap sagt via Icecast-ICY, was WIRKLICH laeuft. Der
+Director pollt den Titel (wie die WebUI, src/webui.py), matchet ihn
+gegen die flache Tages-Sequenz (= M3U-Reihenfolge, orchestrate._flatten)
+und trackt so die reale Position. Daraus: Next-up, Show und Break-
+Kontext. Und: Ein Ruecksprung der Position = Liquidsoap-Neustart ->
+die M3U wird hinter der letzten bekannten Position neu geschnitten,
+der watch-Reload zieht sie, der unterbrochene Tag laeuft ab dort
+weiter (statt wieder von vorne).
+
+Eigenschaften, die man wissen sollte:
+
+  - Voice-Clips aendern den ICY-Titel ebenfalls (oder lassen ihn
+    stehen): ein Treffer ausserhalb des Erwartungsfensters wird
+    ignoriert, die Position haelt.
+  - Gleichnamige Songs im Tagesplan sind ok: Erst-Sync braucht einen
+    eindeutigen Treffer ODER zwei aufeinanderfolgende Titel (Paar-
+    Alignment), laufender Betrieb matcht nur im Fenster vorwaerts.
+  - Veraltete Truth (Director lange down) schneidet NICHT, sondern
+    synct neu auf die Realitaet.
+  - Alles reine Datenverarbeitung: poll() nimmt das ICY-Dict als
+    Argument (Quelle: webui.icecast_now_playing), sandbox-testbar.
+"""
+
+import json
+import logging
+import os
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from src import orchestrate
+
+log = logging.getLogger("radiomatically.truth")
+TZ = ZoneInfo("Europe/Vienna")
+
+TRUTH_FILE = "truth.json"
+LOOKAHEAD = 12        # Match-Fenster vorwaerts (Normallfall: +1; Toleranz
+                      # fuer ungepaarte Titel/Metadaten-Schweinereien)
+REPEAT_WINDOW = 5     # Treffer in diesem Abstand = Nahdritt-Anpassung
+HOLD_MIN = 20         # nach Recovery/Sprung: so lange keine erneute
+FRESH_MIN = 30        # Truth gilt nur so lange als frisch (sonst neu
+                      # syncen statt schneiden)
+HISTORY_MAX = 8       # ICY-Historie (Debug/Sync)
+
+
+# ---------------------------------------------------------------- State I/O
+
+def truth_path(state_dir: str) -> str:
+    return os.path.join(state_dir, TRUTH_FILE)
+
+
+def load_truth(state_dir: str) -> dict:
+    p = truth_path(state_dir)
+    if os.path.exists(p):
+        try:
+            with open(p, encoding="utf-8") as f:
+                return json.load(f)
+        except (ValueError, OSError):
+            log.warning("truth.json unlesbar, starte neu")
+    return {}
+
+
+def save_truth(state_dir: str, truth: dict) -> None:
+    p = truth_path(state_dir)
+    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(truth, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, p)
+
+
+# ---------------------------------------------------------------- Matching
+
+def _norm(s: str) -> str:
+    """Robuster Vergleich: casefold, Whitespace, Apostroph-Varianten."""
+    s = (s or "").casefold().replace("\u2019", "'").replace("\u02bc", "'")
+    return " ".join(s.split())
+
+
+def parse_icy(title: str) -> tuple:
+    """'Artist - Title' -> (artist, title); ohne ' - ': (None, title)."""
+    i = (title or "").find(" - ")
+    if i <= 0:
+        return None, (title or "").strip()
+    return title[:i].strip(), title[i + 3:].strip()
+
+
+def song_matches(song: dict, artist: str, title: str) -> bool:
+    if not artist or not title:
+        return False
+    return (_norm(song.get("artist")) == _norm(artist)
+            and _norm(song.get("title")) == _norm(title))
+
+
+def candidates(flat: list, artist: str, title: str) -> list:
+    """Indizes in der Tages-Sequenz, auf die der ICY-Titel passt."""
+    return [i for i, (_t0, _t1, s, _w) in enumerate(flat)
+            if song_matches(s, artist, title)]
+
+
+def _fresh(truth: dict, now: datetime) -> bool:
+    try:
+        upd = datetime.fromisoformat(truth.get("updated"))
+        return (now - upd) <= timedelta(minutes=FRESH_MIN)
+    except (TypeError, ValueError):
+        return False
+
+
+def _in_hold(truth: dict, now: datetime) -> bool:
+    try:
+        hold = datetime.fromisoformat(truth.get("hold_until"))
+        return hold > now
+    except (TypeError, ValueError):
+        return False
+
+
+# ---------------------------------------------------------------- M3U-Schnitt
+
+def cut_playlist_after(flat: list, pos: int, onair_dir: str) -> int:
+    """/onair/playlist.m3u auf den Rest ab pos+1 neu schneiden (atomar).
+
+    Liquidsoaps watch-Reload behaelt den laufenden Track, danach laeuft
+    die neue Liste von oben - also genau songs[pos+1]. Rueckgabe:
+    Anzahl der geschriebenen Zeilen.
+    """
+    lines = ["#EXTM3U"]
+    lines += [s.get("path") for (_t0, _t1, s, _w) in flat[pos + 1:]
+              if s.get("path")]
+    dst = os.path.join(onair_dir, "playlist.m3u")
+    os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+    tmp = dst + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, dst)
+    return len(lines) - 1
+
+
+# ---------------------------------------------------------------- Sync
+
+def _try_sync(flat: list, pending: list) -> int | None:
+    """Erst-Sync: eindeutiger Treffer oder zwei Titel hintereinander."""
+    if not pending:
+        return None
+    artist, title = parse_icy(pending[-1])
+    cands = candidates(flat, artist, title)
+    if len(cands) == 1:
+        return cands[0]
+    if len(pending) >= 2:
+        artist2, title2 = parse_icy(pending[-2])
+        for i, (_t0, _t1, s, _w) in enumerate(flat[:-1]):
+            if song_matches(s, artist2, title2) \
+                    and song_matches(flat[i + 1][2], artist, title):
+                return i + 1
+    return None
+
+
+# ---------------------------------------------------------------- Poll
+
+def poll(now: datetime, plan: dict, icy: dict, state_dir: str,
+         onair_dir: str) -> tuple:
+    """Ein ICY-Poll-Schritt. Rueckgabe (truth, events); events nur fuer
+    Log/Tests (lesbare Strings)."""
+    now = orchestrate._vienna(now)
+    truth = load_truth(state_dir)
+    events = []
+    was_fresh = _fresh(truth, now)   # VOR dem Update-Stamp gueltig?
+
+    day = orchestrate.sende_day(now)
+    if truth.get("day") != day.isoformat():
+        truth = {"day": day.isoformat(), "position": None, "title": None,
+                 "pending": [], "synced_at": None, "updated": None}
+        events.append("neuer Sende-Tag: Truth zurueckgesetzt")
+    truth["updated"] = now.isoformat()
+    if (icy or {}).get("listeners") is not None:
+        truth["listeners"] = icy.get("listeners")
+
+    title = (icy or {}).get("title")
+    if not title or title == truth.get("title"):
+        save_truth(state_dir, truth)
+        return truth, events
+
+    flat = orchestrate._flatten(plan) if plan else []
+    if not flat:
+        truth["title"] = title
+        save_truth(state_dir, truth)
+        events.append("kein Plan: Titel nur mitgeschrieben")
+        return truth, events
+
+    artist, t = parse_icy(title)
+    pos = truth.get("position")
+
+    if pos is None:
+        # Erst-Sync: Titel sammeln, eindeutig oder als Paar hintereinander
+        pending = list((truth.get("pending") or [])[-(HISTORY_MAX - 1):])
+        pending.append(title)
+        truth["pending"] = pending
+        new_pos = _try_sync(flat, pending)
+        if new_pos is not None:
+            truth["position"] = new_pos
+            truth["synced_at"] = now.isoformat()
+            truth["pending"] = []
+            events.append(f"sync auf Position {new_pos} ({title})")
+    else:
+        cands = candidates(flat, artist, t)
+        forward = next((i for i in cands
+                        if pos < i <= pos + LOOKAHEAD), None)
+        if forward is not None:
+            truth["position"] = forward
+            events.append(f"Position {forward} ({title})")
+        else:
+            back = [i for i in cands if i < pos - REPEAT_WINDOW]
+            if back:
+                if _in_hold(truth, now):
+                    events.append(
+                        f"Ruecksprung ignoriert (Hold): {title}")
+                elif was_fresh:
+                    # Liquidsoap-Neustart: M3U hinter der letzten Position
+                    # neu schneiden, der Tag laeuft ab dort weiter.
+                    n = cut_playlist_after(flat, pos, onair_dir)
+                    truth["hold_until"] = (
+                        now + timedelta(minutes=HOLD_MIN)).isoformat()
+                    events.append(
+                        f"NEUSTART ERKANNT: Position {pos}, M3U auf {n} "
+                        f"Zeilen ab Position {pos + 1} geschnitten")
+                else:
+                    truth["position"] = min(back)
+                    truth["synced_at"] = now.isoformat()
+                    events.append(
+                        f"Truth veraltet: resync auf {min(back)} ({title})")
+            else:
+                near = [i for i in cands
+                        if abs(i - pos) <= REPEAT_WINDOW]
+                if near:
+                    truth["position"] = min(near)
+                    events.append(
+                        f"Nahdritt-Anpassung auf {min(near)} ({title})")
+                elif cands:
+                    truth["position"] = min(cands)
+                    truth["synced_at"] = now.isoformat()
+                    events.append(
+                        f"weit entfernter Treffer: resync auf {min(cands)}")
+                else:
+                    events.append(
+                        f"kein Treffer (Voice-Clip/Metadaten), "
+                        f"Position {pos} haelt: {title[:40]}")
+
+    truth["title"] = title
+    hist = [title] + [h for h in (truth.get("history") or [])
+                      if h != title]
+    truth["history"] = hist[:HISTORY_MAX]
+    save_truth(state_dir, truth)
+    return truth, events
+
+
+# ---------------------------------------------------------------- Now-Playing
+
+def now_playing_from_truth(plan: dict, truth: dict, now: datetime,
+                           n_next: int = 3) -> dict | None:
+    """now_playing-Struktur auf Basis der REAL gespielten Position.
+
+    None = Truth nicht synchronisiert (Aufrufer faellt auf die Plan-Uhr
+    zurueck). 'show' = Fenster des laufenden Songs, nicht Wanduhr -
+    nach einem Neustart/Drift sendet der Sender real ein anderes
+    Fenster als die Uhr sagt.
+    """
+    pos = (truth or {}).get("position")
+    if pos is None:
+        return None
+    flat = orchestrate._flatten(plan)
+    if not (0 <= pos < len(flat)):
+        return None
+    now = orchestrate._vienna(now)
+    cur = flat[pos]
+
+    def song_info(s):
+        return {k: s.get(k) for k in ("artist", "title", "album",
+                                      "duration_s")}
+
+    win = cur[3] or {}
+    return {
+        "updated": now.isoformat(),
+        "date": plan.get("date"),
+        "source": "truth",
+        "position": pos,
+        "show": {"window": win.get("key", ""),
+                 "format": win.get("format", ""),
+                 "show": win.get("format_name", ""),
+                 "mood": win.get("mood", "")},
+        "now": song_info(cur[2]),
+        "next": [song_info(x[2]) for x in flat[pos + 1:pos + 1 + n_next]],
+    }
+
+
+# ---------------------------------------------------------------- Kontext
+
+def truth_windows(flat: list, pos: int) -> tuple:
+    """(Fenster an Position pos, naechstes ANDERES Fenster danach).
+
+    Fuer Break-Kontext: 'next_show' ist der erste Show-Wechsel, der im
+    Playout WIRKLICH kommt, nicht der, den die Uhr verspricht.
+    """
+    if not (0 <= pos < len(flat)):
+        return {}, {}
+    cur = flat[pos][3] or {}
+    nxt = {}
+    for _t0, _t1, _s, w in flat[pos + 1:]:
+        if (w or {}).get("key") != cur.get("key"):
+            nxt = w or {}
+            break
+    return cur, nxt
+
+
+def advance_estimate(flat: list, pos: int, seconds: float) -> int:
+    """Erwartete Position nach `seconds` Playout-Sekunden (Song-Laengen).
+
+    Der laufende Song zaehlt zur Haelfte (Unbekannt: wie viel von ihm
+    noch bleibt). Das ist eine Schaetzung fuer den Break-Kontext: Der
+    Clip wird im Lead-Fenster gerendert, aber je ~1 Song weiter vorn
+    gespielt werden. Crossfade-Uberlappungen (wenige Sekunden je Rand)
+    sind bei Song-Groesse egal.
+    """
+    if not flat:
+        return 0
+    pos = max(0, min(pos, len(flat) - 1))
+    acc = float(flat[pos][2].get("duration_s") or 0) / 2.0
+    i = pos
+    while i + 1 < len(flat):
+        d = float(flat[i + 1][2].get("duration_s") or 0)
+        if acc + d > seconds:
+            break
+        acc += d
+        i += 1
+    return i
+
+
+# ---------------------------------------------------------------- Sprung (Handbetrieb)
+
+def plan_clock_position(plan: dict, now: datetime) -> int:
+    """Index des laut Plan-UHR laufenden Songs (letzter Start <= jetzt)."""
+    now = orchestrate._vienna(now)
+    flat = orchestrate._flatten(plan)
+    idx = 0
+    for i, (t0, _t1, _s, _w) in enumerate(flat):
+        if t0 <= now:
+            idx = i
+        else:
+            break
+    return idx
+
+
+def jump_to_position(now: datetime, plan: dict, state_dir: str,
+                     onair_dir: str, pos: int) -> tuple:
+    """Manueller Sprung (directorctl truth-jump): M3U hinter `pos`
+    schneiden, Truth auf pos setzen. Der laufende Song spielt aus,
+    dann geht es mit songs[pos+1] weiter. Hold schuetzt die Folgepolls
+    davor, den Sprung als Neustart zu misszuverstehen."""
+    now = orchestrate._vienna(now)
+    flat = orchestrate._flatten(plan)
+    pos = max(0, min(int(pos), len(flat) - 1))
+    n = cut_playlist_after(flat, pos, onair_dir)
+    truth = load_truth(state_dir)
+    truth.update({
+        "day": orchestrate.sende_day(now).isoformat(),
+        "position": pos,
+        "title": None,
+        "pending": [],
+        "synced_at": now.isoformat(),
+        "updated": now.isoformat(),
+        "hold_until": (now + timedelta(minutes=HOLD_MIN)).isoformat(),
+    })
+    save_truth(state_dir, truth)
+    return pos, n, flat[pos][2]

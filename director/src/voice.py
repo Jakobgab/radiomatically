@@ -132,10 +132,61 @@ def _song_line(s: dict) -> str:
 
 
 def context_for_break(plan: dict, slot: datetime, btype: str,
-                      ledger_digest: str = "") -> dict:
-    """Prompt-Kontext fuer einen Break-Slot aus dem Tagesplan v2."""
+                      ledger_digest: str = "",
+                      truth_state: dict | None = None,
+                      now: datetime | None = None) -> dict:
+    """Prompt-Kontext fuer einen Break-Slot.
+
+    M0.5.2c: Wenn die reale Playout-Position bekannt ist (state/truth.
+    json, src/truth.py), haengen past/upcoming/show an der WAHRHEIT -
+    der Clip laeuft dort, wo das Playout wirklich ist, nicht wo die
+    Plan-Uhr ihn haben will. Der Clip wird im Lead-Fenster gerendert,
+    spielt aber erst am naechsten Song-Rand: die Fenster sind deshalb
+    mit advance_estimate (Song-Laengen) hochgerechnet und bewusst 2
+    Songs breit (Restunsicherheit +-1 ist bei track_sensitive Breaks
+    inherente, die Zuverlaessigkeit gegenueber der Plan-Uhr ist dennoch
+    eine andere Groessenordnung - nach Neustarts lag die Plan-Uhr um
+    Stunden daneben).
+
+    Ohne Truth (Position unbekannt): Fallback auf die Plan-Uhr
+    (bisheriges Verhalten).
+    """
     slot = orchestrate._vienna(slot)
     flat = orchestrate._flatten(plan)
+    pos = (truth_state or {}).get("position")
+
+    if pos is not None and 0 <= pos < len(flat):
+        from src import truth as truthmod
+        seconds = ((slot - orchestrate._vienna(
+            now or slot)).total_seconds() if now else 0.0)
+        w = truthmod.advance_estimate(flat, pos, max(seconds, 0.0))
+
+        def window(i):
+            return (flat[i][3] or {}) if 0 <= i < len(flat) else {}
+
+        show_win = window(w)
+        nxt_songs = [flat[i][2] for i in
+                     range(w + 1, min(len(flat), w + 3))]
+        if btype == "backannounce":
+            past = [flat[i][2] for i in
+                    range(max(0, w - 1), min(len(flat), w + 1))]
+        elif btype == "outro":
+            past = [flat[min(w, len(flat) - 1)][2]]
+        else:                                   # intro
+            past = []
+        _cur, next_show_win = truthmod.truth_windows(flat, w)
+        return {
+            "type": btype,
+            "time": spoken_time(slot),
+            "show": show_win.get("format_name", ""),
+            "daypart": show_win.get("key", ""),
+            "vibe": show_win.get("mood", ""),
+            "past": [_song_line(s) for s in past],
+            "upcoming": [_song_line(s) for s in nxt_songs],
+            "next_show": next_show_win.get("format_name", ""),
+            "ledger_digest": ledger_digest,
+        }
+
     past = [s for (t0, _t1, s, _w) in flat if t0 < slot]
     upcoming = [(t0, s) for (t0, _t1, s, _w) in flat if t0 >= slot]
 
@@ -317,9 +368,12 @@ def voice_tick(now: datetime, station_cfg: dict, state_dir: str,
         return
     recent = ledger.recent_lines(12) if hasattr(ledger, "recent_lines") else []
     digest = ledger.digest()
+    from src import truth as truthmod
+    truth_state = truthmod.load_truth(state_dir)
     for btype, slot in due_render(now, conf,
                                   lambda t, s: read_marker(state_dir, t, s)):
-        ctx = context_for_break(plan, slot, btype, digest)
+        ctx = context_for_break(plan, slot, btype, digest,
+                                truth_state=truth_state, now=now)
         try:
             marker = render_break(btype, slot, ctx, recent, ledger,
                                   state_dir, onair_dir)
