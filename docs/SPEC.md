@@ -1,0 +1,250 @@
+# Radiomatically: Sendungsstruktur & Senderarchitektur
+
+**v0.3, 17.12.2026.** Jakobs Feedback aus v0.2 ist eingearbeitet (Tagesplan = Zufallsalgorithmus statt KI). Von Jakob abgenommen (17.12.2026). Verbindliche Spezifikation für den Build; Änderungen künftig über dieses Dokument (Version hochzählen).
+
+## 0. Fixierte Entscheidungen
+
+- **Nomenklatur:** *Radiomatically* ist der Projekt-/Repo-Name (Programm, Director, Stack). Der **Sendername on air ist noch offen** (Jakob entscheidet); in Config und Code ist er ein einzelner Wert (`STATION_NAME` in `station.yaml`), bis zur Entscheidung ein Placeholder. Vor M3 (Imaging-Produktion) muss er stehen, für den Build M0 ist er irrelevant.
+
+- Stack: **Liquidsoap + Icecast** auf vm-services, **Director** (Python) als Sendeleitung, Musik via NFS von tank.
+- LLM: Gemma-4-12B (llama.cpp) auf vm-intelligence:8080. TTS: **S2 Pro** auf :8083, Host-Stimme = Jakobs Clone-Referenz, per Request (`/tts` + `speaker_ref`).
+- Stationsprache durchgängig **Englisch**, Persona-Stil **amerikanisch**.
+- **News-Voice:** eine feste, eigene Stimme (eigene Referenz), immer dieselbe, distinkt vom Host.
+- **Imaging-Stimme (Promo-Voice):** vorgefertigte Audio-Lines für Sendungsnamen („Radiomatically Album Hour"), produziert und abgemischt von Jakob (Effekte/Post sind seine Domäne, Support bei Bedarf). Der Director spielt nur Dateien.
+- **VRAM:** sequenzielles Rendering, nie parallel (Abschnitt 4.3).
+- **Keine Redundanz-Maschinerie:** fällt was aus, fallen Ansagen aus; Musik läuft weiter. Der Sender ist privat, Verfügbarkeit ist unkritisch.
+- Betrieb nur LAN/Tailnet. AudioMuse-AI auf vm-intelligence:8000 liefert Sonic-Embeddings.
+
+## 1. Programmschema
+
+### 1.1 Grundprinzip: Die Stundenuhr ist heilig
+
+Nachrichten exakt zur vollen Stunde, alles andere füllt definierte Zeitfenster:
+
+| Zeit | Element |
+|---|---|
+| :00:00 | News-Chime + Nachrichten (2-3 min, Blockstruktur s. 4.4) |
+| :03 | Stunden-/Show-Intro (Imaging-Line + Host) |
+| :05 - :25 | Musikblock A |
+| :25 | Back-Announce + ggf. Imaging-Sweeper |
+| :27 - :57 | Musikblock B |
+| :57 | Time/Weather + Teaser |
+
+### 1.2 Mood-Grid (fix) + Format-Pool (variabel) + Tagesplan (Algorithmus)
+
+Jakobs Anforderung: nicht jeden Tag derselbe Ablauf, aber Stimmung passt zur Uhrzeit. Die Lösung hat drei Ebenen:
+
+**Ebene 1 — Mood-Grid (fix):** Jedes Tageszeitfenster hat ein festes Stimmungsprofil. Das ändert sich nie.
+
+| Zeit | Mood | Energie |
+|---|---|---|
+| 06-09 | Aufwachen, Schwung, Classic-Rock-Energie | hoch |
+| 09-13 | Fokus, entspannt, album-orientiert + City Pop | mittel |
+| 13-17 | Drive, nachmittäglich, Rock + 80er | hoch |
+| 17-20 | Höhepunkt: Featured Album, lange Strecken | episch |
+| 20-23 | Abend: Rock-Kern, 80er, Specialty | mittel-hoch |
+| 23-02 | Runterkommen, mellow, Lo-fi | niedrig |
+| 02-06 | Overnight: Flow, fast ohne Moderation | minimal |
+
+**Ebene 2 — Format-Pool (pro Mood-Fenster 3-5 Show-Formate):** Jedes Format ist ein benanntes „Show-Konstrukt" mit Musikprofil, Ansagestil und Imaging-Line. Beispiele:
+
+- 06-09: *The Morning Drive* (Classic Rock 70s), *Wake-Up Call* (Eagles/Doobie/Fleetwood-Fokus), *Rise & Rock* (härter: Zeppelin/Stones)
+- 09-13: *Deep Cuts* (Genesis, Steely Dan, King Crimson), *City Pop Brunch* (Takanaka, Mariya Takeuchi), *The Sunday Paper* (soft: America, Gerry Rafferty)
+- 13-17: *Afternoon Drive* (Billy Idol, Def Leppard), *80s Overdrive* (dicht 80er), *Guitar Hour* (Pearl Jam, Zeppelin, Guitar-Lastiges)
+- 17-20: *Album Hour* (Featured Album des Tages, s. 3.3), *Progressive Nights* (King Crimson, Floyd-Langecks), *Songwriters* (Steely Dan, Genesis-LPs)
+- 20-23: *Evening Core* (Classic-Rock-Rotation), *Neo-Psychedelia Night* (Tame Impala), *Indie Hour* (Car Seat Headrest), *Vinyl Classics* (City Pop + 70er)
+- 23-02: *Late Night Low* (mellow, Radiohead, Deep Cuts), *The Night Shift* (Lo-fi, instrumentale Strecken)
+
+Der Pool wächst später beliebig (jede neue Zeile im Config = neues Format).
+
+**Ebene 3 — Tagesplan (nächtlicher Zufallsalgorithmus mit Regeln):** Jede Nacht (Tier A, s. 4.1) würfelt der Director den Programmplan für den Folgetag. Kein LLM, ein simpler, reproduzierbarer Algorithmus (Seed = Datum, also nachvollziehbar und im Nachhinein erklärbar): für jedes Mood-Fenster wird ein Format aus dem Pool gewählt — gewichtetes Ziehen unter harten Constraints:
+
+- nie dasselbe Format wie gestern im selben Fenster (harte Sperre)
+- jedes Pool-Format mindestens 1x pro Woche: Gewichte bevorzugen Formate, die ihre Wochen-Quote noch nicht erfüllt haben (bei 3-5 Formaten pro Fenster mathematisch entspannt)
+- Wochenend-Anker bleiben fix: Sa = *Album Marathon* (nur Langecks), So = *Classic Rock Countdown* (Top 20 der Woche aus Playstatistik) + Double Shots
+- Special Days per Konfiguration (z. B. 20 % Chance auf einen „Artist Spotlight"-Tag: ein Artist bekommt 2-3 Slots, durchs Tagesprogramm mit rotem Faden; oder manuell für den nächsten Tag gesetzt)
+
+Ergebnis: ein Plan-JSON pro Tag (Format-Clock), verbindlich für den Director. **Jeder Tag sieht anders aus, klingt aber immer zur richtigen Zeit richtig** — die Kreativität kommt aus Poolgröße + Zufall, die Verlässlichkeit aus den Regeln. Die „immer dieselben 4 Songs"-Falle killen zusätzlich die Rotationsregeln aus 3.2.
+
+### 1.3 Podcast-Fenster (echte Podcasts, Englisch)
+
+- Podcasts sind kostenlos: jeder öffentliche Podcast liefert seine Episoden über seinen RSS-Feed. Der Director lädt selbst (nächtlich: neueste Episode je Abo), **kein zusätzlicher Container nötig**. Wer später lieber eine UI will: Podgrab oder PodFetch sind arr-artige Selfhosted-Downloader, optionaler Zusatz, nicht Teil des MVP.
+- Abos: 2-3 englische Podcasts von Jakobs Wahl (offen, s. 6).
+- Slot: flexibel über den Tagesplan: 3-4 Podcast-Fenster pro Woche, geplant in Midday- oder Late-Night-Fenstern (20-45 min je Episode-Länge), mit Imaging-Line „The Podcast Corner" + Ansage, danach die ganze Episode.
+- Lizenz: Wiedergabe nur im privaten LAN, sauber.
+
+### 1.4 Timing-Mathe: „Wie geht sich das aus?"
+
+Blöcke sind Zeitfenster, keine Songlisten. Der Director plant rückwärts von fixen Punkten:
+
+1. Kandidatenset je Block (Abschnitt 3.2).
+2. **Duration-Matching**: Songfolge per echter Datei-Laufzeiten so wählen, dass die Summe ins Fenster passt (±30 s).
+3. Restzeit: Talk-over über das Song-Intro, sanfter früherer Fade, kurzer Bed als Gummi.
+4. Liquidsoap erzwingt harte Grenzen; News haben Vorrang, notals wird ein Song gefadet.
+
+## 2. Kontinuität: das Ledger
+
+- **Play-History**: alle Songs mit Timestamp + Format (Basis für Countdowns, Coollists, Statistiken).
+- **Wortlautprotokoll**: letzte ~10 Ansagen wörtlich, mit Sendung und Uhrzeit.
+- **Threads**: offene Themen, Running Gags, Tagesmotto, Wetter-Snapshots, News-Schlagzeilen der letzten Stunden.
+- **Formulierungs-Sperrliste**: benutzte Phrasen der letzten 2 h.
+
+Prompt-Schichten je Ansage: Persona → Show-Kontext → Ledger-Auszug → Aufgabenprompt. Hard rule: Callbacks nur mit Ledger-Beleg, keine erfundenen Songs/Fakten. Der Host kennt den Tagesplan und darf auf frühere Sendungen des Tages anspielen („this morning we heard...").
+
+## 3. Ansagen & Musik
+
+### 3.1 Zwei Stimmebenen + Ansage-Typen
+
+- **Host (dynamisch, S2 Pro + Clone):** Intro, Back-Announce, Transition, Time/Weather, Teaser, News-Überleitung. Dichte nach Mood-Fenster (Morning dicht, Deep Cuts sparsam, Late Night selten; Startwerte im Config, feinjustiert nach Hörerfühl). Emotion-Tags sparsam (ca. jede 3.-4. Ansage eine Zutat).
+- **Imaging (statisch, vorgefertigt):** Sendungsnamen, Station-IDs, Top-of-Hour-Elemente als fertige Audio-Dateien. Jakob produziert sie (Stimme + Effekte + Mixing), der Director spielt sie getaktet. Starter-Pack (Vorschlag): Stationsname-Sweeper, die ~12 Formatnamen aus 1.2, „News is coming up at the top of the hour", Countdown-Fanfare.
+- **News-Voice (dynamisch, eigene Referenz):** nur die Nachrichten, immer dieselbe Stimme.
+
+### 3.2 Musikauswahl: AudioMuse + Regelwerk, das LLM wählt NICHT
+
+Der Picker pro Musikblock läuft in vier festen Schritten, jede Entscheidung wird mit Begründung geloggt (Auditierbarkeit: jede gespielte Song-Wahl ist im Nachhinein erklärbar):
+
+**Schritt 1 — Kandidatenset:** Jedes Format (aus dem Format-Pool) definiert seine Klangidentität über **5-10 Seed-Songs** in der Config (nicht einen Song: eine Liste deckt die Bandbreite des Formats ab). Die **Seeds selbst sind Teil des Kandidatensets** (sie sind die definierenden Songs des Formats und müssen im Sender natürlich laufen), dazu liefert AudioMuse für jeden Seed die ähnlichsten Songs der Bibliothek (z. B. Top 50 je Seed); die Vereinigung ergibt das Kandidatenset (typisch 100-400 Songs, dedupe). Seeds und Songs mit Ähnlichkeit zu mehreren Seeds bilden den Format-Kern und bekommen ein höheres Ziehungsgewicht (Overlap-Zählung) — das sortiert automatisch: der typische Sound des Formats bleibt präsenter als Grenzfälle. Gegen Überdrehung schützen die normalen Regeln (Coollists/Sperren), auch für Seeds. Fällt der AudioMuse-API-Weg weg: Kandidatenset rein über Genre-Tags (Seeds inklusive), Rest identisch.
+
+**Schritt 2 — Harte Regeln (Screening):** Aus der Kandidatenmenge fliegen raus:
+- Song-Coollist: in den letzten 8 h gespielt
+- Artist-Sperrfrist: Artist lief in den letzten 60 min
+- Max. 1 Song pro Artist und Block, kein Album zweimal im selben Block
+- Energie-Filter nach Slot-Position: jeder Block hat eine Energiekurve (Einstieg energiegeladen, Mitte trägt, Ende Richtung Überleitung abflachend); zulässig ist nur, was in das Energieband der Position passt (AudioMuse-Energy-Wert)
+- Format-Ausnahmen dürfen Regeln bewusst brechen: Double-Shot-Formate ignorieren die Artist-Sperre, die Album Hour spielt ausnahmsweise ganze Alben
+
+**Schritt 3 — Sequenz-Bau (Duration-Matching):** Aus dem Screen-Rest (typisch 30-100 Songs) baut ein Backtracking-Algorithmus die Songfolge: Er wählt entlang der Energiekurve, kumuliert echte Datei-Laufzeiten und landet innerhalb ±30 s im Blockfenster (Subset-Sum-Logik; bei dieser Kandidatengröße in Millisekunden lösbar). Passt keine Kombination (z. B. 3 min Rest, aber kein passender Song): Schritt 4, ansonsten fertig.
+
+**Schritt 4 — Gummi:** Restzeit über Talk-over im Song-Intro, sanften früheren Fadeout oder einen kurzen Bed auffüllen.
+
+**Rotation über Tage:** Jedes Spielen aktualisiert die Coollists; dadurch arbeitet der Sender die Bibliothek über Tage gleichmäßig durch, statt Favoriten zu loopen. Optionaler Config-Knob (M1+): Rotationsgewichte (z. B. Lieblingsstärken aus der Jellyfin-Bibliothek erhöhen die Ziehungswahrscheinlichkeit leicht). Die Woche-Statistik dieser Historie füttert den Sonntag-Countdown.
+
+### 3.3 Featured Album (Album Hour, 17-20 Uhr)
+
+Algorithmus statt Zufall (nächtlicher Lauf, Seed = Datum):
+
+1. **Kandidaten + Qualitäts-Gate:** Alben der Bibliothek mit überwiegend langen Tracks (Filter: mind. die Hälfte der Songs > 6 min) UND Abend-Mood-Passung (AudioMuse-Energie „episch/niedrig-mittel") UND **Affinitäts-Score**: Jakobs eigenes Hörverhalten (Jellyfin/Jellystat-Play-Historie) als Hauptsignal — ein Album braucht ein Mindestmaß an eigenen Plays, um überhaupt kandidieren zu können; mehr eigene Plays erhöhen auch die Ziehungswahrscheinlichkeit (Gewicht). Damit ist „gut genug" definiert als: *Album, das Jakob tatsächlich hört und das in den Abend passt* — die einzige Wertung, die auf seinem Sender zählt. Bei Gleichstand entscheidet Zufall. Plus **Blacklist-Config**: einmal gevetoertes Album kandidiert nie wieder.
+2. **Core-Disc-Logik (Disc-2-Falle):** Der Kandidaten-Filter (Länge, Affinität) rechnet nur mit der **Haupt-Disc** eines Albums (Disc 1, bzw. die Disc mit den meisten Normal-Tracks); Bonus-/Live-Discs verfälschen weder Länge noch Score und disqualifizieren so kein eigentlich passendes Album. Die Album Hour spielt standardmäßig ebenfalls nur die Haupt-Disc in Track-Reihenfolge; Ausnahmen (echte Live-/Konzept-Doppelalben, bei denen Disc 2 dazugehört) per Config-Flag pro Album (`include_discs`).
+3. **Screening:** nicht in den letzten 14 Tagen featured; Artist nicht unter den letzten 3 Featured Albums; Genre nicht identisch mit gestrigen (wöchentliche Streuung).
+4. **Auswahl:** gewichteter Zufall über den Rest (derselbe Mechanismus wie der Tagesplan).
+
+**Takt:** täglich im Album-Hour-Fenster (17-20 Uhr). Sinkt der qualifizierte Pool unter ~25 Alben, reduziert der Director die Taktung automatisch (z. B. 3x pro Woche + normale Musikblöcke an den übrigen Tagen).
+
+**Fakten für den Host — vollautomatisch, keine manuelle Pflege:** Sobald das Album des Tages gezogen ist, recherchiert der Director overnight selbst: MusicBrainz (verlässliche Metadaten: Jahr, Label, Besetzung) + Wikipedia-Zusammenfassung (falls ein Artikel existiert). **Quellenhierarchie bewusst: MusicBrainz ist die Wahrheit, NICHT die Datei-Tags** (in Jakobs Bibliothek sind Jahres-Tags bekannt unzuverlässig, alle anderen Tags verlässlich). Gemma bekommt nur die verifizierten Fakten geliefert und formuliert daraus zwei, drei englische Sätze im Host-Stil — es darf keine eigenen Jahreszahlen/Wissen einbringen, nur das vorgelegte Material sprachlich formen. Keine Quellen gefunden → generische Intro-Ansage ohne Fakten. Ergebnis wird gecacht (ein Album wird nur beim ersten Feature recherchiert). Manuelle Korrektur bleibt möglich (Config-Edit), ist aber nie nötig.
+
+## 4. Technische Architektur
+
+### 4.1 Render-Philosophie: gestaffelte Frische
+
+- **Tier A (nacht, ~03:00):** Tagesplan-Algorithmus (Format-Clock) + Featured Album + Show-Intros + Teaser + Evergreen-Rubriken: Skripte und Renders für den ganzen Tag.
+- **Tier B (rollierend, 60-120 min Vorlauf):** normale Musik-Ansagen laufen nach.
+- **Tier C (kurzfristig):** News um :50 (frisch gezogen, übersetzt, gerendert), Wetter um :40.
+
+```mermaid
+flowchart TD
+  subgraph director["Director, vm-services"]
+    plan["Tier A nachts: Tagesplan + Skripte"]
+    roll["Tier B rollierend + Tier C :40/:50"]
+    ledger["Ledger JSON"]
+    rules["Regelwerk + AudioMuse + Duration-Matching"]
+  end
+  subgraph gpu["vm-intelligence, sequenziell"]
+    gemma["Phase 1: Gemma 4-12B, Skripte"]
+    s2["Phase 2: S2 Pro, Renders mit speaker_ref"]
+  end
+  subgraph air["On Air"]
+    queue["Clip-Queue WAV, -16 LUFS"]
+    liq["Liquidsoap + Imaging-Pack"]
+    ice["Icecast + Now-Playing"]
+  end
+  plan --> rules --> gemma --> s2 --> queue --> liq --> ice
+  roll --> gemma
+  ledger <--> gemma
+```
+
+### 4.2 Director-Pipeline pro Ansage
+
+Scheduler → Prompt (Persona + Format + Ledger + Aufgabe) → Gemma → Skript-Validierung (nur echte Songs, Länge ok) → S2-Pro-Render (mit `speaker_ref`, News mit News-Referenz) → Audio-Check (Dauer plausibel) → ffmpeg: -16 LUFS → Queue → Ledger-Update. Fehler bei einem Schritt = Ansage wird verworfen und übersprungen. Musik läuft unabhängig weiter. Mehr nicht (bewusst, nach Jakobs Redundanz-Verzicht).
+
+### 4.3 VRAM: sequenzielles Rendering (Jakobs Entscheidung)
+
+Nie LLM und TTS gleichzeitig. Der Director orchestriert Phasen: erst alle Skripte einer Charge (Gemma), dann alle Renders (S2 Pro). Zwei Umsetzungsvarianten, Build-Verifikation entscheidet:
+
+- **Variante A (bevorzugt, zu verifizieren):** Ein llama.cpp-Router mit **beiden Modellen im `--models-dir` und `--models-max 1`**: der Router lädt Modelle on demand und wirft das jeweils andere raus. Ein Dienst, kein Container-Gewechsel, Open WebUI bleibt angeschlossen.
+- **Variante B (Fallback):** Zwei Dienste, der Director stoppt/startet sie über ein kleines Script nur während der Renderfenster.
+
+Ladezeit ~30-60 s pro Wechsel ist im Batch-Betrieb egal (Alles im Voraus, on air merkt man nichts). Tagesprofil: 1 großes Tier-A-Fenster nachts, Tier-B-Chargen alle ~60 min, News-Render :50. Damit ist die P100 nie überlastet, und die Q8-Qualität bleibt komplett erhalten (kein kleineres Quant nötig).
+
+### 4.4 News-Pipeline (englisch, Drei-Block-Format)
+
+- **Quellen:** ORF Österreich (`rss.orf.at/oesterreich.xml`), Tagesschau Europa (`tagesschau.de/ausland/europa/index~rss2.xml`), Der Standard International (`derstandard.at/rss/international`).
+- **Verarbeitung :50:** RSS ziehen → Gemma dedupliziert Überschneidungen und sortiert jede Meldung in genau einen Block, übersetzt ins Englische, Nachrichten-Stil (kurz, faktisch, keine Kommentare, keine Wertung): **„Austria:"** (2-3 Meldungen) → **„Europe:"** (2-3) → **„World:"** (2-3). Gesamt 60-90 s.
+- **Voice:** die feste News-Voice (eigene Referenz), gerendert als ein Clip, News-Chime davor.
+- **Dedup-Regel:** dieselbe Story aus mehreren Quellen = eine Meldung, die relevantere/zeitnähere Quelle gewinnt. Der Ledger merkt sich die Schlagzeilen der letzten Stunden, damit die :00-News nicht die :00-News von vor drei Stunden nacherzählen.
+
+### 4.5 Podcast-Pipeline
+
+Director-Plugin (kein Extra-Dienst): nächtlicher RSS-Pull je Abo, neueste Episode in tank-Musikverzeichnis-Unkanal (eigener Ordner), Slots kommen aus dem Tagesplan (1.3). Ansage + Imaging-Sting + Episode + Übergang zurück ins Format. „Jetzt läuft" zeigt Podcastname.
+
+### 4.6 Wetter
+
+Open-Meteo (keyless, DSGVO-sauber) für Rohrbach/Wien. Zeitpunkte: Morning Drive, Time-Slots, Teaser. Fällt die API aus: Ansagen ohne Wetter, Punkt.
+
+### 4.7 Konfiguration & Verwaltung (Extension & Steuerung)
+
+**Grundsatz: Config-first, keine Web-Oberfläche fürs MVP.** Alles Steuerbare lebt in versionierten Config-Dateien im Repo (Git = Historie, Diffs, Rollback). Die Ledger- und Play-Daten sind Laufzeit-Daten und liegen getrennt im Datenverzeichnis.
+
+| Datei | Inhalt |
+|---|---|
+| `config/station.yaml` | Stationsname (Placeholder bis entschieden), Sprache, LUFS, Pfade, Stunden-Anker (News-Slot), Sonderregeln |
+| `config/persona.md` | Der komplette Host-Prompt als Markdown: Charakter, Stil (amerikanisch), harte Regeln (keine Erfindungen, Tag-Dosierung), Beispiele |
+| `config/formats.yaml` | Mood-Grid + Format-Pool: pro Format Name, Imaging-Line, Seed-Songs, Ansage-Dichte, Musikprofil, Regelausnahmen (Double Shots etc.) |
+| `config/news.yaml` | RSS-Feeds, Blockzuordnung (Austria/Europe/World), Meldungsanzahl |
+| `config/podcasts.yaml` | Abos (RSS-URLs), Fenster-Häufigkeit |
+| `config/albums.yaml` | Blacklist, `include_discs`-Flags, fakultative Fakten-Overrides |
+
+**Erweiterung = Config-Edit:** Neuer Programmpunkt = ein neuer Eintrag in `formats.yaml` (Name, Seeds, Dichte, Imaging-Line-Zuordnung) — ab der nächsten nächtlichen Planung ist er im Zufallspool. Neuer Feed, neues Podcast-Abo, neues Album-Veto: je eine Zeile. Die Formatnamen mit Stationspräfix („Radiomatically Album Hour") heißen nach der Namensentscheidung neu; Imaging-Lines referenzieren den Config-Wert.
+
+**Betrieb:** kleines CLI (`directorctl status | plan | override | …`) für Diagnose und manuelle Tagesplan-Overrides; keine UI-Zwangsjacke. Eine schlanke Weboberfläche (Jetzt läuft, Tagesplan einsehen, Overrides setzen, Blacklist verwalten) ist als optionale Erweiterung nach M3 vorgesehen, bewusst nicht früher: erst wenn der Sender läuft und die Bedürfnisse klar sind.
+
+### 4.8 Deployment, Container & API-Integrationen
+
+**Laufort & Compose:** Der Sender läuft als **eigener Compose-Stack auf vm-services** (getrennt von arr-suite etc.), ein zentrales `docker-compose.yml` im Repo mit **drei Containern**:
+
+1. `liquidsoap` — Playout (Playlists, Crossfade, Ducking, sendet an Icecast; boring & stabil, keine Abhängigkeit zum Director außer dem Queue-Ordner)
+2. `icecast` — Stream-Endpoint :8000
+3. `director` — Python-Sendeleitung (Scheduler, Picker, Ledger, LLM/TTS-Calls, ffmpeg-Post)
+
+Begründung (Beschluss 15.12.): drei Container statt einem, damit Director-Updates den Playout nicht unterbrechen. Geteilte Volumes: `onair/` (Director schreibt Clips, Liquidsoap spielt sie) und die Musikbibliothek read-only per NFS-Mount in liquidsoap + director.
+
+**vm-intelligence bleibt separat:** Der Radio-Stack dupliziert KEINE Inferenz-Container. Der Director konsumiert über statische LAN-IPs (10.0.0.50) die bestehenden Dienste der intelligence-Compose: Gemma über llama.cpp :8080, S2 Pro-TTS :8083 (sequenziell nach 4.3), AudioMuse :8000. Die KI-VM wird also nur per HTTP integriert, nie direkt angefasst.
+
+**API-Endpunkte & Credentials:** Alle Integrationen stehen in **`config/integrations.yaml`** (URLs, Ports, Referenz-Clip-Pfade für Host- und News-Stimme), Secrets (API-Keys für Jellyfin/Jellystat und AudioMuse) über **`.env`** außerhalb des Git. Keyless-APIs (Open-Meteo, MusicBrainz, Wikipedia, News-RSS) brauchen keine Credentials. Übersicht:
+
+| Integration | Zweck | Config |
+|---|---|---|
+| llama.cpp :8080 | Gemma-Skripte | `integrations.yaml` |
+| S2 Pro-TTS :8083 | Renders (+ `speaker_ref`-Pfade) | `integrations.yaml` |
+| AudioMuse :8000 | Similarity/Energie | `integrations.yaml` + `.env` (Token) |
+| Jellyfin/Jellystat | Hör-Historie (Affinitäts-Score) | `integrations.yaml` + `.env` (API-Key) |
+| Open-Meteo, MusicBrainz, Wikipedia, RSS-Feeds | Wetter, Album-Fakten, News | keyless, URLs in den jeweiligen Configs |
+| Musikbibliothek | NFS read-only | Compose-Volume |
+
+## 5. Sounddesign (Jakobs Domäne)
+
+- Imaging-Pack: Stationsname-Sweeper, Formatnamen, News-Chime, Countdown-Fanfare — als Dateien produziert von Jakob (Effekte, Mixing), Director spielt sie getaktet.
+- LUFS: Musik unberührt, Sprachclips -16 LUFS (ffmpeg im Director), Imaging-Dateien bringt Jakob fertig gemischt.
+- Icecast-Now-Playing-Metadata sauber; „Jetzt läuft"-Webseite (Phase 3, optional).
+
+## 6. Noch offen (nur noch Feinheiten)
+
+1. Podcast-Abos: welche 2-3 englischen Podcasts?
+2. News-Voice: zweite Referenz besorgen (gleiche Quelle wie Host-Referenz, „Announcer"-Typus) oder erstmal Host-Stimme für News?
+3. Imaging: Stimm-Rohmaterial für die Promo-Voices (Jakob produziert) — Zeitbedarf abschätzen, bis dahin Imaging-Slots leer lassen oder Host-TTS-Ersatz.
+4. Feinjustierung Ansagedichte nach ersten echten Sendertagen.
+
+## 7. Build-Reihenfolge
+
+- **M0 (Sender geht on air):** Format-Clock-Scheduler + Mood-Grid/Format-Pool + Tagesplan + Regelwerk-Musikwahl + Liquidsoap-Grid + Intro/Back-Announce + Ledger + sequenzielles Rendering (4.3, Variante A verifizieren). Voller Musikbetrieb mit amerikanisch moderiertem Host, ohne News/Podcasts.
+- **M1:** News-Pipeline (4.4) + Wetter + Time-Slots.
+- **M2:** Podcast-Fenster + Countdown/Double Shots + Featured-Album-Logik.
+- **M3:** Imaging-Pack-Integration + News-Voice als eigene Stimme + „Jetzt läuft"-Seite + Feinjustierung.
