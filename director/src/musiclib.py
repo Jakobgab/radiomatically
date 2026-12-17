@@ -133,8 +133,11 @@ def scan(music_dir: str, cache_path: str, force: bool = False) -> list:
         import mutagen
     except ImportError:
         raise RuntimeError(
-            "Kein Cache und kein mutagen: pip install mutagen (oder erst "
-            "auf der VM scannen, siehe directorctl scan)")
+            "Kein Cache und kein mutagen. Zwei Wege:\n"
+            "(a) im Director-Container (hat mutagen): docker compose run --rm "
+            "director python3 director/directorctl.py scan --state-dir /state\n"
+            "(b) auf dem Host: apt install python3-mutagen"
+            " (oder pip install mutagen)")
 
     raw = []
     for root, _dirs, files in os.walk(music_dir):
