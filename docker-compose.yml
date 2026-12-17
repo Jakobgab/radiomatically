@@ -23,8 +23,9 @@ services:
       retries: 3
 
   liquidsoap:
-    # Pin auf eine konkrete Version, sobald 2.5.x verifiziert getestet ist.
-    image: ghcr.io/savonet/liquidsoap:latest
+    # Savonet publiziert auf Docker Hub (ghcr hat kein :latest).
+    # Pin auf eine konkrete Version, sobald eine gegen die .liq verifiziert ist.
+    image: savonet/liquidsoap:latest
     restart: unless-stopped
     command: ["/config/radiomatically.liq"]
     depends_on:
