@@ -4,7 +4,8 @@
   plan      Tagesplan fuer ein Datum erzeugen (braucht config/ + state/)
   build     Tagesplan + echte Musikbloecke + Playlist (Tier-A-Musikbau)
   scan      Musikbibliothek scannen -> state/library.json (mutagen, VM)
-  diag      Formate gegen die Bibliothek diagnostizieren (Seed-/Genre-Matches)
+  simfetch  AudioMuse-Similarity je Seed holen -> state/similarity.json
+  diag      Formate gegen Bibliothek + Similarity-Cache diagnostizieren
   simulate  Komplettdurchlauf mit Fake-Bibliothek: kein Infrastrukturbedarf
   show      gespeicherten Tagesplan anzeigen
   selftest  Testsuite (tests/) ausfuehren
@@ -12,6 +13,7 @@
 Beispiele:
   python3 director/directorctl.py simulate
   python3 director/directorctl.py scan --music-dir /mnt/jellyfin-media/musik
+  python3 director/directorctl.py simfetch
   python3 director/directorctl.py build --date 2026-12-18
   python3 director/directorctl.py build --fake-library   # ohne Musik-VM testen
   python3 director/directorctl.py show --date 2026-12-18
@@ -24,7 +26,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from src import cfg, daybuild, musiclib, picker, schedule  # noqa: E402
+from src import cfg, daybuild, musiclib, picker, schedule, similarity  # noqa: E402
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -38,6 +40,33 @@ def _paths(args) -> tuple:
     state_dir = (args.state_dir or os.environ.get("STATE_DIR")
                  or os.path.join(REPO_ROOT, "state"))
     return config_dir, state_dir
+
+
+# ---------------------------------------------------------------- AudioMuse
+
+def _audiomuse_conf(config_dir: str) -> tuple:
+    """(base_url, token, top_n) aus integrations.yaml + ENV."""
+    am = {}
+    p = os.path.join(config_dir, "integrations.yaml")
+    if os.path.exists(p):
+        am = cfg.load_yaml(p).get("audiomuse") or {}
+    base_url = (os.environ.get("AUDIOMUSE_URL")
+                or am.get("base_url") or "http://10.0.0.50:8000")
+    token_env = am.get("token_env") or "AUDIOMUSE_TOKEN"
+    token = os.environ.get(token_env, "")
+    try:
+        top_n = int(am.get("top_per_seed") or 50)
+    except (TypeError, ValueError):
+        top_n = 50
+    return base_url, token, top_n
+
+
+def _all_seeds(formats_cfg: dict) -> list:
+    """Alle Seeds aller Formate, dedupliziert, stabil sortiert."""
+    seeds = set()
+    for fmt in (formats_cfg.get("formats") or {}).values():
+        seeds.update(fmt.get("seeds") or [])
+    return sorted(seeds)
 
 
 # ---------------------------------------------------------------- simulate
@@ -222,6 +251,42 @@ def cmd_scan(args) -> int:
     return 0
 
 
+def cmd_simfetch(args) -> int:
+    """AudioMuse-Similarity fuer alle Seeds holen/erneuern (Cache fuellen)."""
+    config_dir, state_dir = _paths(args)
+    os.makedirs(state_dir, exist_ok=True)
+    conf = cfg.load_configs(config_dir)
+    base_url, token, top_n = _audiomuse_conf(config_dir)
+    if args.top:
+        top_n = args.top
+    seeds = _all_seeds(conf["formats"])
+    print(f"AudioMuse: {base_url} | {len(seeds)} Seeds, Top {top_n} je Seed")
+    if not token:
+        print("WARNUNG: AUDIOMUSE_TOKEN ist nicht gesetzt - bei aktivierter "
+              "Auth schlagen alle Calls fehl (API-Token der AudioMuse-Config).")
+
+    sim, notes, fetched = similarity.ensure(
+        seeds, base_url, token, state_dir, top_n=top_n, force=args.force)
+
+    entries = similarity.load_cache(state_dir)["entries"]
+    total, have, _missing = similarity.coverage(seeds, sim)
+    print(f"\n{fetched} Calls gemacht | Cache: {have}/{total} Seeds mit Daten")
+    for s in seeds:
+        k = similarity.seed_key(s)
+        rows = sim.get(k) or []
+        entry = entries.get(k) or {}
+        if rows:
+            print(f"  ok    {s}: {len(rows)} aehnliche Songs")
+        elif entry.get("error"):
+            print(f"  FEHL  {s}: {entry['error']}")
+        else:
+            print(f"  --    {s}: keine Daten")
+    if not have:
+        print("\nKeine Similarity-Daten: AudioMuse erreichbar? Analyse fertig?")
+        return 1
+    return 0
+
+
 def cmd_build(args) -> int:
     from datetime import date
 
@@ -245,12 +310,30 @@ def cmd_build(args) -> int:
             print("Leere Bibliothek: erst 'scan' ausfuehren oder --fake-library.")
             return 1
 
+    # Similarity (SPEC 3.2 Schritt 1): je Seed Top-N Nachbarn von AudioMuse.
+    # Fehler sind hier nur Warnungen: der Build laeuft mit dem weiter, was
+    # im Cache ist (Seeds selbst spielen trotzdem).
+    seeds = _all_seeds(formats)
+    if args.no_similarity:
+        sim, notes, fetched = {}, [], 0
+    else:
+        base_url, token, top_n = _audiomuse_conf(config_dir)
+        sim, notes, fetched = similarity.ensure(
+            seeds, base_url, token, state_dir, top_n=top_n)
+        n_cov = sum(1 for s in seeds if similarity.seed_key(s) in sim)
+        print(f"Similarity: {n_cov}/{len(seeds)} Seeds mit Daten "
+              f"({fetched} frisch geholt, AudioMuse {base_url})")
+        if not token:
+            print("  Hinweis: AUDIOMUSE_TOKEN nicht gesetzt.")
+        for line in notes:
+            print("  !", line)
+
     ledger = Ledger(os.path.join(state_dir, "ledger.json"))
     plan_date = day.isoformat()
     played = ledger.recent_plays(exclude_plan=plan_date)
 
     plan, plays = daybuild.build_day(day, formats, station, lib,
-                                      played, state_dir)
+                                      played, state_dir, sim=sim)
     for p in plays:
         p["plan_date"] = plan_date
     ledger.replace_day_plays(plan_date, plays)
@@ -270,13 +353,12 @@ def cmd_build(args) -> int:
 
 
 def cmd_diag(args) -> int:
-    """Format-Diagnose gegen die echte Bibliothek (Seed-/Genre-Matches).
+    """Format-Diagnose gegen Bibliothek + Similarity-Cache.
 
-    Zeigt pro Format: Kandidatenzahl, Seed-Treffer (Fehltreffer mit Liste),
-    Genre-Keyword-Match-Zahlen. Grundlage zum Justieren von formats.yaml.
+    Zeigt pro Format: Kandidaten (Seeds + Similarity), Kern-Anteil,
+    Seed-Treffer in der Bibliothek (Fehltreffer mit Liste) und ob
+    Similarity-Daten vorliegen. Grundlage zum Justieren von formats.yaml.
     """
-    from src import picker
-
     config_dir, state_dir = _paths(args)
     conf = cfg.load_configs(config_dir)
     fmts = conf["formats"]["formats"]
@@ -290,34 +372,37 @@ def cmd_diag(args) -> int:
         print("Leere Bibliothek: erst 'scan' ausfuehren oder --fake-library.")
         return 1
 
+    sim = similarity.cached_sim(state_dir)
+    all_seeds = _all_seeds(conf["formats"])
+    total, have, _missing = similarity.coverage(all_seeds, sim)
+
     norm = picker.normalize(lib)
     keys = {s["_key"] for s in norm}
-    print(f"Format-Diagnose gegen {len(lib)} Songs:\n")
+    print(f"Format-Diagnose gegen {len(lib)} Songs:")
+    print(f"Similarity-Cache: {have}/{total} Seeds mit Daten"
+          + ("" if sim else "  (noch keine: 'simfetch' laufen lassen)"))
+    print()
     empty = 0
     for fkey, fmt in fmts.items():
         seeds = fmt.get("seeds", [])
         misses = [s for s in seeds if picker._norm(s) not in keys]
-        music = fmt.get("music") or {}
-        kw_counts = {}
-        for k in music.get("genre_keywords", []):
-            klow = picker._norm(k)
-            kw_counts[k] = sum(1 for s in norm if klow and klow in picker._norm(s.get("genre", "")))
-        cands, _log = picker.candidate_set(lib, fmt)
+        sim_seeds = sum(1 for s in seeds if picker._norm(s) in sim)
+        cands, _log = picker.candidate_set(lib, fmt, sim)
         n_core = sum(1 for c in cands if c.get("core"))
         flag = ""
         if not cands:
-            flag = "  <-- LEER! (lauft in den NOTFALL: Formate justieren)"
+            flag = "  <-- STUMM! (Seeds/Similarity matchen nicht)"
             empty += 1
         print(f"{fkey} ({fmt.get('name', fkey)}): {len(cands)} Kandidaten, "
-              f"{n_core} Kern | Seeds {len(seeds) - len(misses)}/{len(seeds)}{flag}")
-        if kw_counts:
-            print("    Genre:", ", ".join(f"{k}={v}" for k, v in kw_counts.items()))
+              f"{n_core} Kern | Seeds {len(seeds) - len(misses)}/{len(seeds)}, "
+              f"Sim {sim_seeds}/{len(seeds)}{flag}")
         if misses:
             print("    Seeds ohne Treffer:", " | ".join(misses))
     if empty:
-        print(f"\n{empty} Format(e) ohne Kandidaten: Diese Fenster laufen in den NOTFALL.")
-    print("\nHinweis: Seeds muessen 'Artist - Titel' exakt wie getaggt sein "
-          "(case-insensitiv); Genre-Keywords sind Substring-Matches.")
+        print(f"\n{empty} Format(e) ohne Kandidaten: Diese Bloecke bleiben stumm.")
+    print("\nHinweis: Kandidaten = Seeds + AudioMuse-Similarity (Top N je Seed).")
+    print("Seeds muessen 'Artist - Titel' exakt wie getaggt sein; Similarity")
+    print("braucht eine abgeschlossene AudioMuse-Analyse der Bibliothek.")
     return 0
 
 
@@ -373,6 +458,8 @@ def main():
     p_build.add_argument("--music-dir", help="Default: $MUSIC_DIR oder /music")
     p_build.add_argument("--fake-library", action="store_true",
                          help="Fake-Bibliothek statt echtem Scan (Testmodus)")
+    p_build.add_argument("--no-similarity", action="store_true",
+                         help="AudioMuse ueberspringen (nur Seeds als Kandidaten)")
     p_build.add_argument("--m3u", help="Playlist-Ziel (Default: state/playlist-<date>.m3u)")
 
     p_scan = sub.add_parser("scan", help="Musikbibliothek scannen -> state/library.json")
@@ -381,7 +468,13 @@ def main():
     p_scan.add_argument("--state-dir", help="Default: state/ im Repo")
     p_scan.add_argument("--config-dir", help=argparse.SUPPRESS)
 
-    p_diag = sub.add_parser("diag", help="Formate gegen Bibliothek diagnostizieren (Seed-/Genre-Matches)")
+    p_sim = sub.add_parser("simfetch", help="AudioMuse-Similarity je Seed holen (Cache fuellen)")
+    p_sim.add_argument("--force", action="store_true", help="Cache ignorieren, alles neu holen")
+    p_sim.add_argument("--top", type=int, help="Top N je Seed (Default: integrations.yaml)")
+    p_sim.add_argument("--config-dir", help="Default: config/ im Repo")
+    p_sim.add_argument("--state-dir", help="Default: state/ im Repo")
+
+    p_diag = sub.add_parser("diag", help="Formate gegen Bibliothek + Similarity diagnostizieren")
     p_diag.add_argument("--music-dir", help="Default: $MUSIC_DIR oder /music")
     p_diag.add_argument("--fake-library", action="store_true", help="Fake-Bibliothek statt echtem Scan")
     p_diag.add_argument("--state-dir", help="Default: state/ im Repo")
@@ -391,8 +484,8 @@ def main():
 
     args = ap.parse_args()
     fn = {"simulate": cmd_simulate, "plan": cmd_plan, "build": cmd_build,
-          "scan": cmd_scan, "diag": cmd_diag, "show": cmd_show,
-          "selftest": cmd_selftest}[args.cmd]
+          "scan": cmd_scan, "simfetch": cmd_simfetch, "diag": cmd_diag,
+          "show": cmd_show, "selftest": cmd_selftest}[args.cmd]
     sys.exit(fn(args))
 
 

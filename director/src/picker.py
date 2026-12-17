@@ -3,9 +3,10 @@
 Vier feste Schritte, jede Entscheidung mit Begruendung im Log (Auditierung:
 jede gespielte Song-Wahl ist im Nachhinein erklaerbar).
 
-  1. Kandidatenset: Seeds (Format-Kern, Gewicht 3) + Genre-Treffer (+1 je
-     Keyword). AudioMuse-Similarity (SPEC: Top 50 je Seed) wird spaeter als
-     Provider daruebergelegt; dieser Fallback bleibt vom Interface identisch.
+  1. Kandidatenset: Seeds (Format-Kern, Gewicht 3) + AudioMuse-Similarity
+     (SPEC 3.2: Top 50 je Seed). Kein Genre-Fallback, kein NOTFALL aus
+     der Gesamtbibliothek: ein Format ohne Kandidaten bleibt stumm
+     (Jakobs Entscheidung: lieber Stille als Behelfsmusik).
   2. Screening: Song-Coollist, Artist-Sperre, max. 1 Artist je Block,
      kein Album doppelt im Block. Format-Ausnahmen (double_shot) heben
      Regeln bewusst auf.
@@ -28,6 +29,10 @@ DEFAULTS = {
     "duration_tolerance_s": 30,
     "crossfade_s": 8,
 }
+
+SIM_WEIGHT_PER_LIST = 1.0   # je Seed-Liste, in der der Song auftaucht
+SIM_WEIGHT_CAP = 3.0        # Overlap-Bonus gedeckelt
+SIM_OVERLAP_CORE = 2        # in >=2 Seed-Listen -> Format-Kern (SPEC 3.2)
 
 
 # ---------------------------------------------------------------- Normalisierung
@@ -69,30 +74,46 @@ def _fmt_mmss(sec: float) -> str:
 
 # ---------------------------------------------------------------- Schritt 1
 
-def candidate_set(library: list, fmt_cfg: dict) -> tuple:
+def candidate_set(library: list, fmt_cfg: dict, sim: dict = None) -> tuple:
     """Kandidatenset mit Gewichten. Rueckgabe: (kandidaten, log).
 
-    Kandidaten sind Dicts {song, weight, core}. Seeds = Format-Kern (weight 3),
-    Genre-Treffer +1 je Keyword. Nichts passt -> leere Liste (Aufrufer
-    entscheidet ueber Fallback-Verhalten, SPEC 3.2).
+    sim = Similarity-Map {seed_key: [{author,title,album,distance},...]}
+    (src/similarity.py). None = nur Seeds (z. B. simulate ohne AudioMuse).
+
+    Gewichtung: Seed in der Bibliothek = 3.0 (Kern). Similarity-Treffer
+    = 1.0 je Seed-Liste (gedeckelt), Overlap in >= 2 Listen = Kern
+    (SPEC 3.2: Overfall-Zaehlung definiert den Format-Kern).
+    Era-Filter gilt fuer alle Kandidaten. Nichts passt -> leere Liste;
+    der Aufrufer (daybuild) laesst den Block dann bewusst stumm.
     """
     songs = normalize(library)
     seeds = {_norm(s) for s in fmt_cfg.get("seeds", [])}
-    keywords = [(_norm(k), k) for k in
-                (fmt_cfg.get("music", {}) or {}).get("genre_keywords", [])]
     era = (fmt_cfg.get("music", {}) or {}).get("era") or None
+
+    # Similarity-Union: wie viele Seed-Listen enthalten den Song?
+    sim_hits, sim_rows_total = {}, 0
+    for seed_str in fmt_cfg.get("seeds", []):
+        for row in (sim or {}).get(_norm(seed_str), []):
+            sim_rows_total += 1
+            k = song_key(row.get("author", ""), row.get("title", ""))
+            if k and k != " - ":
+                sim_hits[k] = sim_hits.get(k, 0) + 1
 
     candidates = {}
     log = []
+    n_sim_matched = 0
     for s in songs:
         weight = 0.0
         core = False
         if s["_key"] in seeds:
             weight += 3.0
             core = True
-        for klow, korig in keywords:
-            if klow and klow in _norm(s.get("genre", "")):
-                weight += 1.0
+        hits = sim_hits.get(s["_key"], 0)
+        if hits:
+            n_sim_matched += 1
+            weight += min(hits * SIM_WEIGHT_PER_LIST, SIM_WEIGHT_CAP)
+            if hits >= SIM_OVERLAP_CORE:
+                core = True
         if not weight:
             continue
         if era and len(era) == 2 and s.get("year"):
@@ -104,19 +125,16 @@ def candidate_set(library: list, fmt_cfg: dict) -> tuple:
         else:
             candidates[s["_key"]] = {"song": s, "weight": weight, "core": core}
 
+    n_core = sum(1 for c in candidates.values() if c["core"])
+    if sim_rows_total:
+        log.append(f"SIMILARITY: {sim_rows_total} Zeilen, "
+                   f"{n_sim_matched} davon in der Bibliothek")
     if not candidates:
-        if fmt_cfg.get("fallback_all"):
-            # NOTFALL (daybuild Stufe 3): Format matcht nichts in der
-            # Bibliothek -> ganze Bibliothek, Gewicht 1, keine Era-Filter.
-            for s in songs:
-                candidates[s["_key"]] = {"song": s, "weight": 1.0, "core": False}
-            log.append(f"NOTFALL: Kandidatenset leer -> ganze Bibliothek "
-                       f"({len(candidates)} Songs, Gewicht 1.0)")
-        else:
-            log.append("KANDIDATEN: leer (Seeds/Genre matchen nicht in der Bibliothek)")
+        log.append("KANDIDATEN: leer (kein Seed und kein Similarity-Treffer "
+                   "in der Bibliothek) -> Block bleibt stumm")
     else:
-        n_core = sum(1 for c in candidates.values() if c["core"])
-        log.append(f"KANDIDATEN: {len(candidates)} Songs ({n_core} Seed-Treffer)")
+        log.append(f"KANDIDATEN: {len(candidates)} Songs "
+                   f"({n_core} Kern, {n_sim_matched} Similarity-Treffer)")
     return list(candidates.values()), log
 
 
@@ -174,7 +192,8 @@ class BlockPick:
 
 
 def pick_block(library: list, fmt_cfg: dict, window_s: float, played: list,
-               now_s: float, rng: random.Random, cfg: dict = None) -> BlockPick:
+               now_s: float, rng: random.Random, cfg: dict = None,
+               sim: dict = None) -> BlockPick:
     """Baut die Songfolge fuer ein Musikblock-Zeitfenster."""
     cfg = {**DEFAULTS, **(cfg or {})}
     tol = cfg["duration_tolerance_s"]
@@ -185,7 +204,7 @@ def pick_block(library: list, fmt_cfg: dict, window_s: float, played: list,
 
     out = BlockPick(target_s=window_s)
 
-    cands, log = candidate_set(library, fmt_cfg)
+    cands, log = candidate_set(library, fmt_cfg, sim)
     out.log.extend(log)
     if not cands:
         out.log.append("ABBRUCH: keine Kandidaten")

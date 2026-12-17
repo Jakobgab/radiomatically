@@ -1,8 +1,9 @@
 """Tests fuer src/daybuild.py (Stundenuhr, Determinismus, M3U, Rotation).
 
 Nutzt directorctl.fake_library(): die kuratierten Seed-Titel entsprechen
-genau config/formats.yaml, damit jeder Waehlbare Format-Kern sichtbar
-wird. Alles laeuft ohne Infrastruktur.
+genau config/formats.yaml. Die Similarity wird per Fake-Map simuliert
+(jeder Seed bekommt Nachbar-Songs aus der Fake-Bibliothek), alles laeuft
+ohne Infrastruktur.
 """
 
 import os
@@ -13,17 +14,35 @@ from datetime import date
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "director"))
 
 import directorctl  # noqa: E402
-from src import cfg, daybuild, schedule  # noqa: E402
+from src import cfg, daybuild, picker, schedule  # noqa: E402
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DAY = date(2027, 1, 15)   # Freitag, keine Wochenend-Anker
 LIB = directorctl.fake_library()
 
 
-def _build(state_dir, played=None, day=DAY):
-    conf = cfg.load_configs(os.path.join(REPO_ROOT, "config"))
+def _sim_map(conf, lib=LIB):
+    """Fake-AudioMuse: jeder Seed bekommt 25 Nachbar-Songs aus der Bibliothek."""
+    import random
+    rng = random.Random(99)
+    sim = {}
+    for fmt in (conf["formats"].get("formats") or {}).values():
+        for seed in fmt.get("seeds", []):
+            sim[picker._norm(seed)] = [
+                {"author": s["artist"], "title": s["title"],
+                 "album": s.get("album", ""), "distance": rng.random()}
+                for s in rng.sample(lib, min(25, len(lib)))
+            ]
+    return sim
+
+
+CONF = cfg.load_configs(os.path.join(REPO_ROOT, "config"))
+SIM = _sim_map(CONF)
+
+
+def _build(state_dir, played=None, day=DAY, sim=SIM, conf=CONF):
     return daybuild.build_day(day, conf["formats"], conf["station"], LIB,
-                              played or [], state_dir)
+                              played or [], state_dir, sim=sim)
 
 
 class TestDayBuild(unittest.TestCase):
@@ -129,10 +148,26 @@ class TestDayBuild(unittest.TestCase):
             self.assertTrue(content.startswith("#EXTM3U"))
             self.assertEqual(n, len(daybuild.m3u_lines(plan)))
 
+    def test_rebuild_with_ledger_is_stable(self):
+        """Rebuild desselben Tags mit Ledger: kein Selbst-Lock, gleiche Picks."""
+        from src.ledger import Ledger
+        led = Ledger(os.path.join(self.state_dir, "ledger.json"))
+        plan1, plays1 = _build(self.state_dir)
+        raw1 = [dict(p) for p in plays1]          # Kopie ohne plan_date
+        day_iso = DAY.isoformat()
+        for p in plays1:
+            p["plan_date"] = day_iso
+        led.replace_day_plays(day_iso, plays1)
+
+        played = led.recent_plays(exclude_plan=day_iso)
+        plan2, plays2 = daybuild.build_day(
+            DAY, CONF["formats"], CONF["station"], LIB,
+            played, self.state_dir, sim=SIM)
+        self.assertEqual(raw1, plays2, "Rebuild muss identisch bleiben")
 
 
-class TestNotfall(unittest.TestCase):
-    """NOTFALL-Stufe 3: Format ohne Kandidaten -> Block aus Gesamtbibliothek."""
+class TestEmptyFormat(unittest.TestCase):
+    """Format ohne Kandidaten bleibt STUMM (kein NOTFALL-Behelf, SPEC 3.2)."""
 
     def setUp(self):
         import tempfile
@@ -142,8 +177,8 @@ class TestNotfall(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _build_empty_format(self):
-        formats_cfg = {
+    def _formats_cfg(self):
+        return {
             "planner": {"seed_prefix": "t"},
             "mood_grid": [{"key": "test", "start_hour": 10, "end_hour": 11,
                            "mood": "x", "energy": "medium", "density": "medium",
@@ -151,44 +186,35 @@ class TestNotfall(unittest.TestCase):
             "formats": {"leer": {"name": "Leeres Format",
                                  "seeds": ["Niemand - Nichts"]}},
         }
-        station = {"rules": {}, "audio": {}}
-        return daybuild.build_day(date(2027, 2, 1), formats_cfg, station,
-                                  LIB, [], self.state_dir)
 
-    def test_notfall_fuellt_block(self):
-        plan, plays = self._build_empty_format()
+    def test_empty_format_stays_silent(self):
+        plan, plays = daybuild.build_day(
+            date(2027, 2, 1), self._formats_cfg(), {"rules": {}, "audio": {}},
+            LIB, [], self.state_dir)
+        self.assertEqual(plays, [])
         for hour in plan["windows"][0]["hours"]:
             for block in hour["blocks"]:
-                self.assertGreaterEqual(len(block["songs"]), 1,
-                                        "NOTFALL muss den Block fuellen")
-                self.assertTrue(block["log"][0].startswith("NOTFALL"))
-        self.assertGreater(len(plays), 0)
+                self.assertEqual(block["songs"], [],
+                                 "Ohne Kandidaten darf kein Behelf kommen")
+                self.assertTrue(block["log"][0].startswith("LEER"))
+        # M3U bleibt leer, Summary meldet stumme Bloecke
+        self.assertEqual(daybuild.m3u_lines(plan), [])
+        summary = daybuild.day_summary(plan)
+        self.assertIn("2 stumm", summary)
 
-    def test_rebuild_with_ledger_is_stable(self):
-        """Rebuild desselben Tags mit Ledger: kein Selbst-Lock, gleiche Picks."""
+    def test_silent_even_with_ledger_history(self):
+        """Stille aendert sich auch bei Ledger-Historie nicht."""
         from src.ledger import Ledger
         led = Ledger(os.path.join(self.state_dir, "ledger.json"))
-        plan1, plays1 = self._build_empty_format()
-        raw1 = [dict(p) for p in plays1]          # Kopie ohne plan_date
-        day = date(2027, 2, 1).isoformat()
-        for p in plays1:
-            p["plan_date"] = day
-        led.replace_day_plays(day, plays1)
+        led.replace_day_plays("2027-01-31", [
+            {"artist": "Irgendwer", "title": "X", "ts": 1.0,
+             "fmt": "leer", "plan_date": "2027-01-31"}])
+        played = led.recent_plays(exclude_plan="2027-02-01")
+        plan, plays = daybuild.build_day(
+            date(2027, 2, 1), self._formats_cfg(), {"rules": {}, "audio": {}},
+            LIB, played, self.state_dir)
+        self.assertEqual(plays, [])
 
-        # Rebuild: Ledger enthaelt die Plays des Tags schon -> muessen exkludiert sein
-        played = led.recent_plays(exclude_plan=date(2027, 2, 1).isoformat())
-        formats_cfg = {
-            "planner": {"seed_prefix": "t"},
-            "mood_grid": [{"key": "test", "start_hour": 10, "end_hour": 11,
-                           "mood": "x", "energy": "medium", "density": "medium",
-                           "formats": ["leer"]}],
-            "formats": {"leer": {"name": "Leeres Format",
-                                 "seeds": ["Niemand - Nichts"]}},
-        }
-        plan2, plays2 = daybuild.build_day(date(2027, 2, 1), formats_cfg,
-                                           {"rules": {}, "audio": {}}, LIB,
-                                           played, self.state_dir)
-        self.assertEqual(raw1, plays2, "Rebuild muss identisch bleiben")
 
 if __name__ == "__main__":
     unittest.main()

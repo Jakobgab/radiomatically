@@ -5,7 +5,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "director"))
 
-from src import picker
+from src import picker, similarity
 
 
 def song(artist, title, genre="classic rock", dur=200.0, album="Album 1",
@@ -18,38 +18,96 @@ def song(artist, title, genre="classic rock", dur=200.0, album="Album 1",
 FMT = {
     "name": "Test Drive",
     "seeds": ["Fleetwood Mac - Dreams", "Steely Dan - Aja"],
-    "music": {"genre_keywords": ["classic rock", "jazz rock"], "era": [1970, 1990]},
+    "music": {"era": [1970, 1990]},
     "exceptions": [],
 }
 
 
+def sim_rows(*pairs):
+    """pairs: (artist, title) -> AudioMuse-Zeile."""
+    return [{"author": a, "title": t, "album": "X", "distance": 0.1}
+            for a, t in pairs]
+
+
 class TestCandidates(unittest.TestCase):
 
-    def test_seeds_are_core(self):
-        lib = [song("Fleetwood Mac", "Dreams"), song("Eagles", "Take It Easy"),
-               song("Somebody", "Unrelated", genre="techno")]
+    def test_seeds_are_core_without_sim(self):
+        lib = [song("Fleetwood Mac", "Dreams"),
+               song("Steely Dan", "Aja"),
+               song("Somebody", "Unrelated")]
         cands, log = picker.candidate_set(lib, FMT)
         keys = [c["song"]["_key"] for c in cands]
-        self.assertIn("fleetwood mac - dreams", keys)
-        self.assertIn("eagles - take it easy", keys)   # Genre-Treffer
-        self.assertNotIn("somebody - unrelated", keys)
+        self.assertEqual(sorted(keys),
+                         ["fleetwood mac - dreams", "steely dan - aja"])
         core = [c for c in cands if c["core"]]
-        self.assertEqual(len(core), 1)  # nur der Seed
-        # Seed-Treffer (3.0) + Genre-Treffer (1.0) = Format-Kern 4.0
-        self.assertEqual(core[0]["weight"], 4.0)
+        self.assertEqual(len(core), 2)      # beide Seeds = Kern
+        self.assertTrue(all(c["weight"] == 3.0 for c in core))
+        self.assertTrue(any("KANDIDATEN" in l for l in log))
+
+    def test_sim_candidate_weight_1(self):
+        lib = [song("Fleetwood Mac", "Dreams"),
+               song("Tom Petty", "Free Fallin'")]
+        sim = {"fleetwood mac - dreams": sim_rows(("Tom Petty", "Free Fallin'"))}
+        cands, log = picker.candidate_set(lib, FMT, sim)
+        by_key = {c["song"]["_key"]: c for c in cands}
+        self.assertEqual(by_key["tom petty - free fallin'"]["weight"], 1.0)
+        self.assertFalse(by_key["tom petty - free fallin'"]["core"])
+        self.assertTrue(any("SIMILARITY" in l for l in log))
+
+    def test_sim_overlap_makes_core(self):
+        """SPEC 3.2: Song in >=2 Seed-Listen = Format-Kern."""
+        lib = [song("Fleetwood Mac", "Dreams"),
+               song("Steely Dan", "Aja"),
+               song("Tom Petty", "Free Fallin'")]
+        sim = {
+            "fleetwood mac - dreams": sim_rows(("Tom Petty", "Free Fallin'")),
+            "steely dan - aja": sim_rows(("Tom Petty", "Free Fallin'")),
+        }
+        cands, _log = picker.candidate_set(lib, FMT, sim)
+        by_key = {c["song"]["_key"]: c for c in cands}
+        overlap = by_key["tom petty - free fallin'"]
+        self.assertTrue(overlap["core"])
+        self.assertEqual(overlap["weight"], 2.0)   # 1.0 je Seed-Liste
+
+    def test_sim_rows_not_in_library_are_ignored(self):
+        lib = [song("Fleetwood Mac", "Dreams")]
+        sim = {"fleetwood mac - dreams":
+               sim_rows(("Ghost Band", "Nirwana-Titel"))}
+        cands, log = picker.candidate_set(lib, FMT, sim)
+        self.assertEqual(len(cands), 1)
+        self.assertTrue(any("SIMILARITY" in l for l in log))
 
     def test_era_filter(self):
-        lib = [song("X", "Old", year=1965, genre="classic rock"),
-               song("Y", "Fit", year=1980, genre="classic rock")]
-        cands, _ = picker.candidate_set(lib, FMT)
-        keys = [c["song"]["artist"] for c in cands]
-        self.assertEqual(keys, ["Y"])
+        fmt = {"seeds": ["X - Old", "Y - Fit"], "music": {"era": [1970, 1990]}}
+        lib = [song("X", "Old", year=1965), song("Y", "Fit", year=1980)]
+        cands, _log = picker.candidate_set(lib, fmt)
+        self.assertEqual([c["song"]["artist"] for c in cands], ["Y"])
+
+    def test_era_filter_applies_to_sim_candidates(self):
+        lib = [song("Fleetwood Mac", "Dreams", year=1977),
+               song("Tom Petty", "Free Fallin'", year=1989),
+               song("Nirvana", "Smells Like Teen Spirit", year=1991)]
+        sim = {"fleetwood mac - dreams": sim_rows(
+            ("Tom Petty", "Free Fallin'"), ("Nirvana", "Smells Like Teen Spirit"))}
+        cands, _log = picker.candidate_set(lib, FMT, sim)
+        artists = {c["song"]["artist"] for c in cands}
+        self.assertIn("Tom Petty", artists)
+        self.assertNotIn("Nirvana", artists)   # 1991 > era-Ende 1990
 
     def test_empty_set_logs(self):
         cands, log = picker.candidate_set(
             [song("N", "T", genre="techno")], FMT)
         self.assertEqual(cands, [])
         self.assertTrue(any("leer" in l for l in log))
+
+    def test_no_fallback_even_if_flagged(self):
+        """Jakobs Entscheidung: kein Behelfs-Musik, auch nicht per Flag."""
+        lib = [{"path": "a", "artist": "X", "title": "Y", "genre": "rock",
+                "duration_s": 200.0, "year": 1980, "album": ""}]
+        cands, log = picker.candidate_set(
+            lib, {"seeds": ["A - B"], "fallback_all": True})
+        self.assertEqual(cands, [])
+        self.assertFalse(any("NOTFALL" in l for l in log))
 
 
 class TestScreen(unittest.TestCase):
@@ -79,15 +137,15 @@ class TestScreen(unittest.TestCase):
 
 class TestBlock(unittest.TestCase):
 
-    def test_duration_matching(self):
+    def test_duration_matching_with_sim(self):
         lib = [song(f"Artist{i}", f"Song{i}", dur=200.0, album=f"Alb{i}")
                for i in range(20)]
         lib += [song("Fleetwood Mac", "Dreams", dur=210.0, album="Rumours")]
-        played = []
-        pick = picker.pick_block(lib, FMT, window_s=20 * 60, played=played,
-                                now_s=0.0, rng=random.Random(7))
+        sim = {"fleetwood mac - dreams": sim_rows(
+            *((f"Artist{i}", f"Song{i}") for i in range(20)))}
+        pick = picker.pick_block(lib, FMT, window_s=20 * 60, played=[],
+                                 now_s=0.0, rng=random.Random(7), sim=sim)
         self.assertGreater(len(pick.songs), 0)
-        # Ziel: 20 min, Toleranz 30 s; entweder exact oder klar geloggt
         self.assertIn(pick.mode, ("exact", "fade_early", "underfilled"))
         self.assertTrue(pick.log)
         # Kein Artist doppelt im Block
@@ -97,22 +155,20 @@ class TestBlock(unittest.TestCase):
             self.assertLessEqual(abs(pick.filled_s - 20 * 60), 30 + 8)
 
     def test_double_shot_allows_two(self):
-        fmt = {**FMT, "exceptions": ["double_shot"]}
+        fmt = {**FMT, "exceptions": ["double_shot"],
+               "seeds": ["Led Zeppelin - Song1"]}
         lib = [song("Led Zeppelin", "Song1", dur=240, album="L1"),
                song("Led Zeppelin", "Song2", dur=240, album="L2"),
                song("Led Zeppelin", "Song3", dur=240, album="L3"),
                song("Led Zeppelin", "Song4", dur=240, album="L4")]
-        lib[0]["genre"] = "hard rock"
-        lib[1]["genre"] = "hard rock"
-        lib[2]["genre"] = "hard rock"
-        lib[3]["genre"] = "hard rock"
-        fmt2 = {**fmt, "music": {"genre_keywords": ["hard rock"], "era": [1970, 1990]}}
-        pick = picker.pick_block(lib, fmt2, window_s=17 * 60, played=[],
-                                 now_s=0.0, rng=random.Random(3))
+        sim = {"led zeppelin - song1": sim_rows(
+            ("Led Zeppelin", "Song2"), ("Led Zeppelin", "Song3"),
+            ("Led Zeppelin", "Song4"))}
+        pick = picker.pick_block(lib, fmt, window_s=17 * 60, played=[],
+                                 now_s=0.0, rng=random.Random(3), sim=sim)
         artists = [s["artist"] for s in pick.songs]
         # double_shot: derselbe Artist darf zweimal im Block vorkommen
         self.assertEqual(artists.count("Led Zeppelin"), 2)
-        # und genau deshalb gibt es zwei Songs statt einem
         self.assertEqual(len(artists), 2)
 
     def test_seed_survives_when_not_on_cooldown(self):
@@ -138,25 +194,20 @@ class TestBlock(unittest.TestCase):
         self.assertTrue(any("SCREEN OUT" in l for l in pick.log))
 
 
+class TestSeedParsing(unittest.TestCase):
+    """similarity.parse_seed/similarity.seed_key sind picker-kompatibel."""
 
+    def test_parse_first_dash(self):
+        self.assertEqual(similarity.parse_seed("Fleetwood Mac - Dreams"),
+                         ("Fleetwood Mac", "Dreams"))
+        self.assertEqual(similarity.parse_seed("Pink Floyd - One - Two"),
+                         ("Pink Floyd", "One - Two"))
 
-class TestFallbackAll(unittest.TestCase):
-    def test_no_fallback_by_default(self):
-        lib = [{"path": "a", "artist": "X", "title": "Y", "genre": "rock",
-                 "duration_s": 200.0, "year": 1980, "album": ""}]
-        cands, log = picker.candidate_set(lib, {"seeds": ["A - B"]})
-        self.assertEqual(cands, [])
+    def test_seed_key_matches_picker(self):
+        seed = "  Fleetwood Mac -  Dreams "
+        self.assertEqual(similarity.seed_key(seed),
+                         picker.song_key("Fleetwood Mac", "Dreams"))
 
-    def test_fallback_all_takes_whole_library(self):
-        lib = [{"path": "a", "artist": "X", "title": "Y", "genre": "rock",
-                "duration_s": 200.0, "year": 1980, "album": ""},
-               {"path": "b", "artist": "Z", "title": "W", "genre": "pop",
-                "duration_s": 180.0, "year": 1990, "album": ""}]
-        cands, log = picker.candidate_set(lib, {"seeds": ["A - B"],
-                                                "fallback_all": True})
-        self.assertEqual(len(cands), 2)
-        self.assertTrue(all(c["weight"] == 1.0 and not c["core"] for c in cands))
-        self.assertTrue(any("NOTFALL" in l for l in log))
 
 if __name__ == "__main__":
     unittest.main()

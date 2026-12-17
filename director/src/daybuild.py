@@ -16,8 +16,12 @@ Eigenschaften sind bewusst so:
     Sperren rechnen damit taguebergreifend korrekt, auch wenn ein Tag
     im Voraus gebaut wird.
 
-Energie-Filter nach Slot-Position (SPEC 3.2) braucht AudioMuse-Daten
-und kommt mit M1+; das Picker-Interface bleibt identisch.
+Kandidaten kommen aus Seeds + AudioMuse-Similarity (src/similarity.py,
+via sim-Parameter). Es gibt KEINEN NOTFALL aus der Gesamtbibliothek:
+Ein Format ohne Kandidaten bleibt stumm (lieber Luecke als Behelfsmusik,
+Jakobs Entscheidung). Die Fallback-Leiter lockert nur die Spielregeln:
+
+  Stufe 1: Artist-Sperre lockern. Stufe 2: + Song-Coollist.
 
 Fenster ueber Mitternacht (latenight 23-26): Stunden 23, 0, 1 mit
 day_offset 0, 1, 1. Die M3U eines Tages laeuft daher 02:00 bis 02:00
@@ -54,13 +58,15 @@ def _rules_from(station_cfg: dict) -> dict:
 
 
 def build_day(day: date, formats_cfg: dict, station_cfg: dict, songs: list,
-              played: list, state_dir: str) -> tuple:
+              played: list, state_dir: str, sim: dict = None) -> tuple:
     """Baut alle Musikbloecke eines Tages. Rueckgabe: (plan, plays).
 
     plan: Schema v2, Fenster um 'hours' mit Bloecken erweitert und
           zurueckgeschrieben (state/plans/YYYY-MM-DD.json).
     plays: geplante Spiele [{artist, title, ts, fmt}] in Sende-Reihenfolge,
            fuer das Ledger (Airtime-ts).
+    sim:  Similarity-Map {seed_key: [rows]} aus src/similarity.py. None
+          = nur Seeds als Kandidaten (Tests/simulate ohne AudioMuse).
     """
     plan = schedule.load_plan(state_dir, day)
     if not plan:
@@ -88,12 +94,12 @@ def build_day(day: date, formats_cfg: dict, station_cfg: dict, songs: list,
                 rng = random.Random(
                     f"{prefix}-{day.isoformat()}-{win['key']}-{h:02d}-{key}")
                 pick = picker.pick_block(
-                    songs, fmt, target_s, played, start.timestamp(), rng, rules)
+                    songs, fmt, target_s, played, start.timestamp(), rng,
+                    rules, sim=sim)
                 # Fallback-Leiter (SPEC 3.2: Aufrufer entscheidet): Regeln
-                # sind Praeferenzen, tote Zeit ist der einzige harte Fehler.
-                # Stufe 1: Artist-Sperre lockern. Stufe 2: + Song-Coollist.
-                # Stufe 3 (NOTFALL): Format matcht gar nichts -> ganze
-                # Bibliothek, damit niemals Stille sendet.
+                # sind Praeferenzen, tote Zeit ist tolerierbar (bewusst kein
+                # Behelfsmusik). Stufe 1: Artist-Sperre lockern.
+                # Stufe 2: + Song-Coollist.
                 for relaxed, note in (
                     ({**rules, "artist_separation_min": 0},
                      "FALLBACK Stufe 1: Artist-Sperre fuer diesen Block gelockert"),
@@ -103,14 +109,17 @@ def build_day(day: date, formats_cfg: dict, station_cfg: dict, songs: list,
                     if pick.songs:
                         break
                     pick = picker.pick_block(
-                        songs, fmt, target_s, played, start.timestamp(), rng, relaxed)
+                        songs, fmt, target_s, played, start.timestamp(), rng,
+                        relaxed, sim=sim)
                     pick.log.insert(0, note)
                 if not pick.songs:
-                    notfall = {"seeds": [], "music": {}, "fallback_all": True}
-                    pick = picker.pick_block(
-                        songs, notfall, target_s, played, start.timestamp(), rng, relaxed)
-                    pick.log.insert(0, "NOTFALL Stufe 3: Format ohne Kandidaten, "
-                                       "Block aus Gesamtbibliothek (Config justieren!)")
+                    # Bewusst STUMM statt Behelf: Der Director sieht die
+                    # Luecke im Log (und in day_summary), Jakob justiert
+                    # die Formate. Liquidsoap laesst dann den vorherigen
+                    # Block auslaufen bzw. sendet Stille.
+                    pick.log.insert(
+                        0, "LEER: keine Kandidaten (Seeds/Similarity matchen "
+                           "nicht) -> Block bleibt stumm (Formate justieren)")
                 for i, s in enumerate(pick.songs):
                     ts = start.timestamp() + i * 60  # naeherungsweise Position
                     entry = {"artist": s["artist"], "title": s["title"],
@@ -169,12 +178,15 @@ def day_summary(plan: dict) -> str:
     """Menschenlesbare Zusammenfassung fuer directorctl build."""
     from src.picker import _fmt_mmss  # noqa: ökonomisch, Modul-intern
     lines = [f"Musiktag {plan['date']}:"]
-    total_s, n_songs, n_blocks, under = 0.0, 0, 0, 0
+    total_s, n_songs, n_blocks, under, empty = 0.0, 0, 0, 0, 0
     for win in sorted(plan["windows"], key=lambda w: w["start_hour"]):
         win_s, win_n = 0.0, 0
         for hour in win.get("hours", []):
             for block in hour["blocks"]:
                 n_blocks += 1
+                if not block["songs"]:
+                    empty += 1
+                    continue
                 if block["mode"] == "underfilled":
                     under += 1
                 for s in block["songs"]:
@@ -186,5 +198,9 @@ def day_summary(plan: dict) -> str:
                      f"{win['format_name']:<26} {win_n:>3} Songs, "
                      f"{_fmt_mmss(win_s)} Musik")
     lines.append(f"Gesamt: {n_songs} Songs in {n_blocks} Bloecken, "
-                 f"{_fmt_mmss(total_s)} Musik, {under} Bloecke unterfilled")
+                 f"{_fmt_mmss(total_s)} Musik, {under} unterfilled, "
+                 f"{empty} stumm")
+    if empty:
+        lines.append("Stumme Bloecke: Seeds/Similarity matchen nicht -> "
+                     "Formate justieren (diag laufen lassen)")
     return "\n".join(lines)
