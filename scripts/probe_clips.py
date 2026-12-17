@@ -120,9 +120,11 @@ def probe_qwen3(out: str, voice: str) -> list[str]:
 
 
 def probe_llamacpp(out: str, url: str, voices: list[str],
-                   suffix: str = "", speaker_ref: str = None) -> list[str]:
+                   suffix: str = "", speaker_ref: str = None,
+                   model: str = None) -> list[str]:
     from src.engines.llamacpp_engine import make_engine
     os.environ["LLAMACPP_TTS_SPEAKER_REF"] = speaker_ref or ""
+    os.environ["LLAMACPP_TTS_MODEL"] = model or ""
     paths = []
     for voice in voices:
         os.environ["LLAMACPP_TTS_URL"] = url
@@ -160,6 +162,10 @@ def main():
     ap.add_argument("--speed", type=float, default=1.0,
                     help="Kokoro: Sprechgeschwindigkeit (0.8-1.2, 0.95 oft natuerlicher)")
     ap.add_argument("--ref", default=None, help="Chatterbox: Referenz-Audio (5-20 s)")
+    ap.add_argument("--model", default="s2pro",
+                    help="llamacpp: Modell-ID fuer den Variante-A-Router "
+                         "(Alias aus GET /v1/models, z. B. s2pro; leer fuer "
+                         "dedicatede TTS-Server)")
     ap.add_argument("--speaker-ref", default=None,
                     help="llamacpp: Referenz-WAV (5-20 s) fuer Voice-Cloning "
                          "(Fish Audio S2 Pro auf :8083). Clip bekommt den "
@@ -192,7 +198,7 @@ def main():
         suffix = "-custom" if args.text else ""
         paths = probe_llamacpp(out, args.url.rstrip("/"),
                                [v.strip() for v in args.voice.split(",")],
-                               suffix, args.speaker_ref)
+                               suffix, args.speaker_ref, args.model)
 
     print("\nFertig:")
     for p in paths:

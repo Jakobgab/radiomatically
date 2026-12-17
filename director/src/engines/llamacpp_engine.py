@@ -29,6 +29,11 @@ Env:
                               heisst "input", Return: raw WAV - so lief
                               der positive Clone-Test). Fallback bei
                               HTTP-Fehler: JSON /tts mit "speaker_ref_b64".
+    LLAMACPP_TTS_MODEL        Modell-ID fuer den Variante-A-Router (SPEC
+                              4.3, verifiziert 17.12.2026): Alias aus
+                              GET /v1/models, z. B. "s2pro". Leer lassen
+                              nur bei einem DEDICATEDEN TTS-Server (der
+                              hat genau ein Modell geladen).
 """
 
 import base64
@@ -53,6 +58,7 @@ def make_engine(voice_cfg: str):
     speed = os.environ.get("LLAMACPP_TTS_SPEED", "").strip()
     loudness = os.environ.get("LLAMACPP_TTS_LOUDNESS", "").strip()
     speaker_ref = os.environ.get("LLAMACPP_TTS_SPEAKER_REF", "").strip()
+    model = os.environ.get("LLAMACPP_TTS_MODEL", "").strip()
 
     def _read_audio(resp, url: str) -> bytes:
         ctype = resp.headers.get("Content-Type", "")
@@ -115,6 +121,8 @@ def make_engine(voice_cfg: str):
         def _with_speaker_ref(self, text: str) -> bytes:
             """Clone-Stimme: /tts multipart mit speaker_ref, JSON-b64-Rueckfalle."""
             fields = {"input": text}
+            if model:
+                fields["model"] = model
             if speed:
                 fields["speed"] = speed
             if loudness:
@@ -129,6 +137,8 @@ def make_engine(voice_cfg: str):
                 payload = {"input": text,
                            "speaker_ref_b64":
                                base64.b64encode(f.read()).decode()}
+            if model:
+                payload["model"] = model
             if speed:
                 payload["speed"] = float(speed)
             if loudness:
@@ -137,8 +147,11 @@ def make_engine(voice_cfg: str):
 
         def _plain(self, text: str) -> bytes:
             """Ohne Clone-Referenz: OpenAI-Endpoint, Rueckfall nativer /tts."""
-            openai = {"model": "tts", "input": text, "response_format": "wav"}
+            openai = {"model": model or "tts", "input": text,
+                      "response_format": "wav"}
             native = {"input": text}
+            if model:
+                native["model"] = model
             if voice:
                 openai["voice"] = voice
                 native["voice"] = voice

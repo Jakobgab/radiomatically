@@ -59,10 +59,12 @@ class LlamaCppEngineTestCase(unittest.TestCase):
                          for k in ("LLAMACPP_TTS_URL", "LLAMACPP_TTS_VOICE",
                                    "LLAMACPP_TTS_SPEED",
                                    "LLAMACPP_TTS_LOUDNESS",
-                                   "LLAMACPP_TTS_SPEAKER_REF")}
+                                   "LLAMACPP_TTS_SPEAKER_REF",
+                                   "LLAMACPP_TTS_MODEL")}
         os.environ["LLAMACPP_TTS_URL"] = "http://tts.test:8083"
         for k in ("LLAMACPP_TTS_VOICE", "LLAMACPP_TTS_SPEED",
-                  "LLAMACPP_TTS_LOUDNESS", "LLAMACPP_TTS_SPEAKER_REF"):
+                  "LLAMACPP_TTS_LOUDNESS", "LLAMACPP_TTS_SPEAKER_REF",
+                  "LLAMACPP_TTS_MODEL"):
             os.environ.pop(k, None)
         self.ref_wav = os.path.join(self._tmp.name, "host_ref.wav")
         with open(self.ref_wav, "wb") as f:
@@ -133,6 +135,32 @@ class LlamaCppEngineTestCase(unittest.TestCase):
         payload = json.loads(second.data)
         self.assertEqual(payload["input"], "Fallback")
         self.assertEqual(payload["voice"], "default")
+
+    def test_router_model_feld_in_allen_pfaden(self):
+        """Variante A: LLAMACPP_TTS_MODEL muss in multipart, b64-JSON und
+        OpenAI-Payload mitgeschickt werden (Router-Alias, z. B. 's2pro')."""
+        # multipart (mit speaker_ref)
+        os.environ["LLAMACPP_TTS_SPEAKER_REF"] = self.ref_wav
+        os.environ["LLAMACPP_TTS_MODEL"] = "s2pro"
+        rec = _Recorder([_FakeResp()])
+        with mock.patch.object(urllib.request, "urlopen", rec):
+            self._engine().synthesize("Router", self._wav_out())
+        self.assertIn(b'name="model"\r\n\r\ns2pro', rec.calls[0].data)
+
+        # b64-Fallback
+        http_err = urllib.error.HTTPError(
+            "http://tts.test:8083/tts", 500, "boom", None, None)
+        rec = _Recorder([http_err, _FakeResp()])
+        with mock.patch.object(urllib.request, "urlopen", rec):
+            self._engine().synthesize("Router b64", self._wav_out())
+        self.assertEqual(json.loads(rec.calls[1].data)["model"], "s2pro")
+
+    def test_router_model_ohne_ref_im_openai_payload(self):
+        os.environ["LLAMACPP_TTS_MODEL"] = "s2pro"
+        rec = _Recorder([_FakeResp()])
+        with mock.patch.object(urllib.request, "urlopen", rec):
+            self._engine().synthesize("Plain", self._wav_out())
+        self.assertEqual(json.loads(rec.calls[0].data)["model"], "s2pro")
 
     def test_falscher_content_type_wirft(self):
         rec = _Recorder([_FakeResp(ctype="application/json"),
