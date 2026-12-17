@@ -120,15 +120,17 @@ def probe_qwen3(out: str, voice: str) -> list[str]:
 
 
 def probe_llamacpp(out: str, url: str, voices: list[str],
-                   suffix: str = "") -> list[str]:
+                   suffix: str = "", speaker_ref: str = None) -> list[str]:
     from src.engines.llamacpp_engine import make_engine
+    os.environ["LLAMACPP_TTS_SPEAKER_REF"] = speaker_ref or ""
     paths = []
     for voice in voices:
         os.environ["LLAMACPP_TTS_URL"] = url
         os.environ["LLAMACPP_TTS_VOICE"] = voice
         engine = make_engine("")
         name = (voice or "default").replace("/", "_")
-        path = os.path.join(out, f"llamacpp-{name}{suffix}.wav")
+        ref_suffix = "-ref" if speaker_ref else ""
+        path = os.path.join(out, f"llamacpp-{name}{ref_suffix}{suffix}.wav")
         engine.synthesize(PROBE_TEXT, path)
         paths.append(path)
     return paths
@@ -158,6 +160,10 @@ def main():
     ap.add_argument("--speed", type=float, default=1.0,
                     help="Kokoro: Sprechgeschwindigkeit (0.8-1.2, 0.95 oft natuerlicher)")
     ap.add_argument("--ref", default=None, help="Chatterbox: Referenz-Audio (5-20 s)")
+    ap.add_argument("--speaker-ref", default=None,
+                    help="llamacpp: Referenz-WAV (5-20 s) fuer Voice-Cloning "
+                         "(Fish Audio S2 Pro auf :8083). Clip bekommt den "
+                         "Suffix -ref")
     ap.add_argument("--exaggeration", type=float, default=0.5,
                     help="Chatterbox: Emotionalitaet (0.25-2.0)")
     ap.add_argument("--cfg", type=float, default=0.5,
@@ -186,7 +192,7 @@ def main():
         suffix = "-custom" if args.text else ""
         paths = probe_llamacpp(out, args.url.rstrip("/"),
                                [v.strip() for v in args.voice.split(",")],
-                               suffix)
+                               suffix, args.speaker_ref)
 
     print("\nFertig:")
     for p in paths:
