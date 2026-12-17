@@ -9,13 +9,25 @@
 # (similarity.py, Top 50, Overlap in >=2 Seed-Listen = Kern). Kein
 # Genre-Fallback: Ein Format ohne Kandidaten bleibt stumm (Formate justieren).
 #
-# seeds: "Artist - Titel" (exakt wie getaggt in der Bibliothek, case-insensitiv).
-#        Die Seeds definieren den Klang und laufen selbst mit. Sie muessen
-#        auch in AudioMuse aufloesbar sein (gleiche Tags, Analyse fertig).
-# era:   grober Jahreszeitraum-Filter (Tags sind unzuverlaessig, nur Rueckfall).
-# density: Ansage-Dichte des Fensters (high/medium/low/minimal, SPEC 3.1).
-# exceptions: double_shot (Artist-Sperre im Block aufgehoben, SPEC 3.2),
-#             album_flow (Album Hour spielt ganze Alben in Track-Reihenfolge)
+# M0.3.1-Kalibrierung (17.12.2026): Alle Seeds sind datenbasiert gegen die
+# echte Bibliothek (state/library.json, 5340 Songs) gelegt und exakt so
+# getaggt wie in den Dateien (inkl. typografischer Apostrophe ', En-Dash
+# in "Pts. 1-5" und Kanji-Artists wie Masayoshi Takanaka = 高中正義).
+#
+# KEIN Era-Filter mehr: Die year-Tags sind haeufig Reissue-/Remaster-Jahre
+# (Genesis 2025, King Crimson 2014, Pink Floyd 2011, Eagles 2009, Queen
+# 2000 ...), ein Era-Fenster wuerde die eigenen Seeds rausfiltern. Die
+# Auswahl regeln Seeds + AudioMuse-Similarity, nicht der Jahr-Tag.
+#
+# Bekannte Sonderfaelle (simfetch kann trotz Bibliothekstreffer 404 geben,
+# wenn Jellyfin-Metadaten von den Datei-Tags abweichen - der Seed spielt
+# trotzdem als Kern, nur ohne Similarity-Beitrag):
+#   - "Bob Seger & the Silver Bullet Band" (Jellyfin zeigt "Bob Seger")
+#   - "White Wedding, Pt. 1" (Jellyfin zeigt "White Wedding")
+#   - King Crimson "Epitaph (including ...)" / "The Court of the Crimson
+#     King (including ...)" (Jellyfin zeigt die Kurztitel)
+#   - City Pop existiert nur als 高中正義 (Masayoshi Takanaka): Duennem
+#     Format, AudioMuse-Nachbarn tragen es; mehr City Pop = mehr Seeds.
 
 planner:
   seed_prefix: "radiomatically"
@@ -87,206 +99,189 @@ formats:
     seeds:
       - "Fleetwood Mac - Dreams"
       - "Eagles - Take It Easy"
-      - "Doobie Brothers - Listen to the Music"
-      - "Bob Seger - Night Moves"
-      - "Rolling Stones - Start Me Up"
-    music:
-      era: [1970, 1985]
+      - "The Doobie Brothers - China Grove"
+      - "Bob Seger & the Silver Bullet Band - Night Moves"
+      - "The Rolling Stones - Brown Sugar"
     exceptions: []
+
   wake_up_call:
     name: "Wake-Up Call"
     seeds:
       - "Eagles - Hotel California"
       - "Fleetwood Mac - Go Your Own Way"
-      - "Doobie Brothers - Long Train Runnin'"
-      - "America - Sister Golden Hair"
-    music:
-      era: [1970, 1985]
+      - "The Doobie Brothers - What a Fool Believes"
+      - "America - A Horse With No Name"
     exceptions: []
+
   rise_and_rock:
     name: "Rise & Rock"
     seeds:
       - "Led Zeppelin - Rock and Roll"
-      - "The Rolling Stones - Jumpin' Jack Flash"
+      - "The Rolling Stones - Street Fighting Man"
       - "Deep Purple - Smoke on the Water"
-      - "The Who - Baba O'Riley"
-    music:
-      era: [1965, 1985]
+      - "Creedence Clearwater Revival - Fortunate Son"
     exceptions: []
+
   deep_cuts:
     name: "Deep Cuts"
     seeds:
       - "Genesis - Firth of Fifth"
       - "Steely Dan - Aja"
-      - "King Crimson - Epitaph"
-      - "Yes - Roundabout"
-      - "Pink Floyd - Shine On You Crazy Diamond"
-    music:
-      era: [1968, 1982]
+      - "King Crimson - Epitaph (including March for No Reason and Tomorrow and Tomorrow)"
+      - "Pink Floyd - Shine On You Crazy Diamond, Pts. 1–5"
+      - "The Alan Parsons Project - Eye in the Sky"
     exceptions: []
+
   city_pop_brunch:
     name: "City Pop Brunch"
     seeds:
-      - "Tatsuro Yamashita - Sparkle"
-      - "Mariya Takeuchi - Plastic Love"
-      - "Anri - Cat's Eye"
-      - "Miki Matsubara - Mayonaka no Door"
-    music:
-      era: [1978, 1990]
+      - "高中正義 - AN INSATIABLE HIGH"
+      - "高中正義 - MALIBU"
+      - "高中正義 - SUNDROPS"
+      - "高中正義 - E. S. P."
+      - "高中正義 - SEXY DANCE"
+      - "Toto - Georgy Porgy"
     exceptions: []
+
   the_sunday_paper:
     name: "The Sunday Paper"
     seeds:
       - "America - Ventura Highway"
       - "Gerry Rafferty - Baker Street"
       - "Boz Scaggs - Lowdown"
-      - "Steely Dan - Reeling in the Years"
-    music:
-      era: [1970, 1985]
+      - "Steely Dan - Reelin’ In the Years"
     exceptions: []
+
   afternoon_drive:
     name: "The Afternoon Drive"
     seeds:
       - "Billy Idol - Rebel Yell"
-      - "Def Leppard - Pour Some Sugar on Me"
-      - "ZZ Top - Sharp Dressed Man"
-      - "Bon Jovi - You Give Love a Bad Name"
-    music:
-      era: [1975, 1995]
+      - "Def Leppard - Photograph"
+      - "Foo Fighters - Everlong"
+      - "Blue Öyster Cult - Burnin’ for You"
     exceptions: []
+
   eighties_overdrive:
     name: "80s Overdrive"
     seeds:
-      - "Billy Idol - White Wedding"
+      - "Billy Idol - White Wedding, Pt. 1"
       - "Toto - Rosanna"
-      - "Survivor - Eye of the Tiger"
-      - "Def Leppard - Hysteria"
-    music:
-      era: [1980, 1989]
+      - "Def Leppard - Rock of Ages"
+      - "Queen - I Want It All"
+      - "Men at Work - Down Under"
     exceptions: []
+
   guitar_hour:
     name: "Guitar Hour"
     seeds:
-      - "Pearl Jam - Even Flow"
+      - "Pearl Jam - Daughter"
       - "Led Zeppelin - Good Times Bad Times"
-      - "Jimi Hendrix - All Along the Watchtower"
-      - "Stevie Ray Vaughan - Pride and Joy"
-    music:
-      era: [1965, 1995]
+      - "Boston - More Than a Feeling"
+      - "Foo Fighters - My Hero"
     exceptions: []
+
   album_hour:
     name: "The Album Hour"
     seeds:
       - "Pink Floyd - Echoes"
       - "King Crimson - In the Wake of Poseidon"
-      - "Genesis - Supper's Ready"
-    music:
-      era: [1968, 1980]
+      - "Genesis - Supper’s Ready"
     exceptions: [album_flow]
+
   progressive_nights:
     name: "Progressive Nights"
     seeds:
       - "King Crimson - Starless"
       - "Pink Floyd - Astronomy Domine"
-      - "Genesis - The Cinema Show"
-      - "Jethro Tull - Aqualung"
-    music:
-      era: [1968, 1982]
+      - "Genesis - The Cinema Show / Aisle of Plenty"
+      - "King Crimson - The Court of the Crimson King (including The Return of the Fire Witch and The Dance of the Puppets)"
     exceptions: []
+
   songwriters:
     name: "Songwriters"
     seeds:
       - "Steely Dan - Deacon Blues"
-      - "Genesis - Dancing with the Moonlit Knight"
-      - "Elton John - Madman Across the Water"
-      - "Jackson Browne - The Pretender"
-    music:
-      era: [1970, 1985]
+      - "Genesis - Dancing With the Moonlit Knight"
+      - "Gordon Lightfoot - Sundown"
+      - "Tom Petty - Free Fallin’"
     exceptions: []
+
   evening_core:
     name: "Evening Core"
     seeds:
       - "Fleetwood Mac - The Chain"
       - "Eagles - Life in the Fast Lane"
-      - "Rolling Stones - Gimme Shelter"
+      - "The Rolling Stones - Can’t You Hear Me Knocking"
       - "Queen - Somebody to Love"
-    music:
-      era: [1965, 1990]
     exceptions: []
+
   neo_psychedelia_night:
     name: "Neo-Psychedelia Night"
     seeds:
       - "Tame Impala - Let It Happen"
       - "Tame Impala - Elephant"
-      - "Unknown Mortal Orchestra - So Good at Being in Trouble"
-      - "Pond - Sweep Me Off My Feet"
-    music:
-      era: [2010, 2026]
+      - "Tame Impala - Feels Like We Only Go Backwards"
+      - "Empire of the Sun - Walking on a Dream"
     exceptions: []
+
   indie_hour:
     name: "The Indie Hour"
     seeds:
       - "Car Seat Headrest - Sober to Death"
       - "Car Seat Headrest - Drunk Drivers/Killer Whales"
-      - "Mac DeMarco - Ode to Viceroy"
       - "Beach House - Space Song"
-    music:
-      era: [2005, 2026]
+      - "Pixies - Where Is My Mind?"
     exceptions: []
+
   vinyl_classics:
     name: "Vinyl Classics"
     seeds:
-      - "Masayoshi Takanaka - Blue Lagoon"
       - "Fleetwood Mac - Everywhere"
       - "Steely Dan - Do It Again"
-      - "Tatsuro Yamashita - Ride on Time"
-    music:
-      era: [1970, 1990]
+      - "Boz Scaggs - Lido Shuffle"
+      - "Supertramp - Goodbye Stranger"
     exceptions: []
+
   late_night_low:
     name: "Late Night Low"
     seeds:
       - "Radiohead - No Surprises"
       - "The Smashing Pumpkins - 1979"
       - "Fleetwood Mac - Landslide"
-      - "Nick Drake - Pink Moon"
-    music:
-      era: [1968, 2026]
+      - "Dire Straits - Why Worry"
     exceptions: []
+
   the_night_shift:
     name: "The Night Shift"
     seeds:
-      - "Tycho - A Walk"
-      - "Bonobo - Kerala"
-      - "Khruangbin - August 10"
-    music:
-      era: [2000, 2026]
+      - "Empire of the Sun - We Are the People"
+      - "Empire of the Sun - Alive"
+      - "Radiohead - Everything in Its Right Place"
+      - "Tame Impala - Borderline"
     exceptions: []
+
   overnight_flow:
     name: "Overnight Flow"
     seeds:
       - "Pink Floyd - Us and Them"
       - "Dire Straits - Brothers in Arms"
-      - "Tycho - A Walk"
-    music:
-      era: [1970, 2026]
+      - "Slowdive - Souvlaki Space Station"
     exceptions: []
+
   album_marathon:
     name: "Album Marathon"
     seeds:
       - "Pink Floyd - Echoes"
       - "King Crimson - Starless"
-      - "Genesis - Supper's Ready"
-    music:
-      era: [1968, 1980]
+      - "Genesis - Supper’s Ready"
     exceptions: [album_flow]
+
   classic_rock_countdown:
     name: "The Classic Rock Countdown"
     seeds:
       - "Led Zeppelin - Stairway to Heaven"
       - "Queen - Bohemian Rhapsody"
       - "Eagles - Hotel California"
-      - "Rolling Stones - Paint It Black"
-    music:
-      era: [1965, 1990]
+      - "The Rolling Stones - Sympathy for the Devil"
     exceptions: [double_shot]
+

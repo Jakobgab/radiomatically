@@ -12,8 +12,15 @@ jede gespielte Song-Wahl ist im Nachhinein erklaerbar).
      Regeln bewusst auf.
   3. Sequenz-Bau: gewichtete Ziehungen entlang der Ziellaufzeit, kumuliert
      werden echte Datei-Laufen (+Crossfade-Puffer).
-  4. Gummi: Restluecke durch Filler-Song (fade_early) oder unterfilled
+  4. Gummi: Restluecke durch Filler-Song (fade_early) oder underfilled
      (Director fuellt mit Bed/Talk-over).
+
+KEIN Era-Filter mehr (M0.3.1): Die year-Tags in Jakobs Bibliothek sind
+haeufig Reissue-/Remaster-Jahre (Genesis 2025, King Crimson 2014, Pink
+Floyd 2011, Eagles 2009, Queen 2000 ...). Ein Era-Fenster wuerde genau
+die Original-Songs rausfiltern, die es treffen soll. Kandidaten sind
+ausschliesslich Seeds + AudioMuse-Similarity; die Aehnlichkeit regelt
+die Auswahl, nicht der unzuverlaessige Jahr-Tag.
 
 Energiedaten kommen spaeter von AudioMuse in song["energy"] (0..1); bis dahin
 wird der Wert einfach mitgefuehrt, wenn vorhanden.
@@ -54,8 +61,7 @@ def normalize(songs) -> list:
         else:
             d = {"path": getattr(s, "path", ""), "artist": s.artist,
                  "title": s.title, "album": getattr(s, "album", ""),
-                 "genre": getattr(s, "genre", ""),
-                 "duration_s": getattr(s, "duration_s", 0.0),
+                 "genre": getattr(s, "genre", ""), "duration_s": getattr(s, "duration_s", 0.0),
                  "energy": getattr(s, "energy", None)}
         d = dict(d)
         d["_key"] = song_key(d.get("artist", ""), d.get("title", ""))
@@ -83,12 +89,14 @@ def candidate_set(library: list, fmt_cfg: dict, sim: dict = None) -> tuple:
     Gewichtung: Seed in der Bibliothek = 3.0 (Kern). Similarity-Treffer
     = 1.0 je Seed-Liste (gedeckelt), Overlap in >= 2 Listen = Kern
     (SPEC 3.2: Overfall-Zaehlung definiert den Format-Kern).
-    Era-Filter gilt fuer alle Kandidaten. Nichts passt -> leere Liste;
-    der Aufrufer (daybuild) laesst den Block dann bewusst stumm.
+
+    KEIN Era-Filter: year-Tags sind Reissue-Jahre (siehe Modul-Docstring);
+    ein Jahr-Fenster wuerde die eigenen Seeds rausfiltern. Nichts passt
+    -> leere Liste; der Aufrufer (daybuild) laesst den Block dann bewusst
+    stumm.
     """
     songs = normalize(library)
     seeds = {_norm(s) for s in fmt_cfg.get("seeds", [])}
-    era = (fmt_cfg.get("music", {}) or {}).get("era") or None
 
     # Similarity-Union: wie viele Seed-Listen enthalten den Song?
     sim_hits, sim_rows_total = {}, 0
@@ -116,9 +124,6 @@ def candidate_set(library: list, fmt_cfg: dict, sim: dict = None) -> tuple:
                 core = True
         if not weight:
             continue
-        if era and len(era) == 2 and s.get("year"):
-            if not (era[0] <= s["year"] <= era[1]):
-                continue
         if s["_key"] in candidates:
             candidates[s["_key"]]["weight"] = max(candidates[s["_key"]]["weight"], weight)
             candidates[s["_key"]]["core"] = candidates[s["_key"]]["core"] or core
@@ -280,8 +285,7 @@ def pick_block(library: list, fmt_cfg: dict, window_s: float, played: list,
             out.mode = "fade_early"
             out.log.append(
                 f"GUMMI: Restluecke {int(gap)} s -> Laengster Filler, "
-                "letzter Song wird frueher gefadet"
-            )
+                "letzter Song wird frueher gefadet")
             gap = window_s - used_s
         else:
             out.mode = "underfilled"

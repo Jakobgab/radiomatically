@@ -18,7 +18,6 @@ def song(artist, title, genre="classic rock", dur=200.0, album="Album 1",
 FMT = {
     "name": "Test Drive",
     "seeds": ["Fleetwood Mac - Dreams", "Steely Dan - Aja"],
-    "music": {"era": [1970, 1990]},
     "exceptions": [],
 }
 
@@ -77,13 +76,19 @@ class TestCandidates(unittest.TestCase):
         self.assertEqual(len(cands), 1)
         self.assertTrue(any("SIMILARITY" in l for l in log))
 
-    def test_era_filter(self):
-        fmt = {"seeds": ["X - Old", "Y - Fit"], "music": {"era": [1970, 1990]}}
-        lib = [song("X", "Old", year=1965), song("Y", "Fit", year=1980)]
+    def test_no_era_filter_remaster_years_kept(self):
+        # M0.3.1: Era-Filter entfernt. Year-Tags sind in der echten
+        # Bibliothek oft Reissue-/Remaster-Jahre (Dreams=2011, Aja=2023);
+        # ein Filter haette die Original-Songs rausgeworfen. Seeds und
+        # Similarity-Treffer duerfen also KEINES Jahr-Filter unterliegen.
+        lib = [song("X", "Old", year=1965), song("Y", "Fit", year=1980),
+               song("Z", "Remaster", year=2024)]
+        fmt = {"seeds": ["X - Old", "Z - Remaster"], "exceptions": []}
         cands, _log = picker.candidate_set(lib, fmt)
-        self.assertEqual([c["song"]["artist"] for c in cands], ["Y"])
+        self.assertEqual({c["song"]["artist"] for c in cands},
+                         {"X", "Z"})
 
-    def test_era_filter_applies_to_sim_candidates(self):
+    def test_sim_candidates_ignore_year(self):
         lib = [song("Fleetwood Mac", "Dreams", year=1977),
                song("Tom Petty", "Free Fallin'", year=1989),
                song("Nirvana", "Smells Like Teen Spirit", year=1991)]
@@ -92,7 +97,7 @@ class TestCandidates(unittest.TestCase):
         cands, _log = picker.candidate_set(lib, FMT, sim)
         artists = {c["song"]["artist"] for c in cands}
         self.assertIn("Tom Petty", artists)
-        self.assertNotIn("Nirvana", artists)   # 1991 > era-Ende 1990
+        self.assertIn("Nirvana", artists)   # Jahr 1991 wird nicht gefiltert
 
     def test_empty_set_logs(self):
         cands, log = picker.candidate_set(
