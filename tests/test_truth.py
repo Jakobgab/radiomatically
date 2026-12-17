@@ -308,9 +308,10 @@ class TestJump(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_jump_schneidet_und_haelt(self):
-        p, n, s = truth.jump_to_position(dt(12, 0), self.plan, self.state,
-                                        self.onair, 15)
+        p, n, s, skipped = truth.jump_to_position(
+            dt(12, 0), self.plan, self.state, self.onair, 15)
         self.assertEqual(p, 15)
+        self.assertFalse(skipped)
         with open(os.path.join(self.onair, "playlist.m3u"),
                   encoding="utf-8") as f:
             lines = f.read().splitlines()
@@ -323,6 +324,31 @@ class TestJump(unittest.TestCase):
         self.assertTrue(any("Hold" in e for e in ev))
         # und der Sprung zaehlt nicht als Neustart-Schnitt
         self.assertFalse(any("NEUSTART" in e for e in ev))
+
+    def test_jump_mit_skip_schneidet_sofort(self):
+        calls = []
+        p, n, s, skipped = truth.jump_to_position(
+            dt(12, 0), self.plan, self.state, self.onair, 15,
+            skip=True, settle_s=0.0, skip_fn=lambda: calls.append("music.skip"))
+        self.assertTrue(skipped)
+        self.assertEqual(calls, ["music.skip"])
+        # M3U-Schnitt ist VOR dem Skip passiert (Reihenfolge)
+        with open(os.path.join(self.onair, "playlist.m3u"),
+                  encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        self.assertEqual(lines[1], "/music/s16.mp3")
+
+    def test_jump_skip_fehler_heilt_truth_trotzdem(self):
+        def boeser_skip():
+            raise OSError("telnet nicht erreichbar")
+        with self.assertRaises(truth.SkipFailed):
+            truth.jump_to_position(dt(12, 0), self.plan, self.state,
+                                   self.onair, 15, skip=True,
+                                   settle_s=0.0, skip_fn=boeser_skip)
+        # Truth ist trotzdem gesetzt (Sprung wirkt, Song spielt aus)
+        t = truth.load_truth(self.state)
+        self.assertEqual(t["position"], 15)
+        self.assertIn("hold_until", t)
 
     def test_plan_clock_position(self):
         flat = orchestrate._flatten(self.plan)

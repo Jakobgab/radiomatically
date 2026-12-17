@@ -473,12 +473,24 @@ def cmd_truth_jump(args) -> int:
             print(f"Kein Sprung noetig: Truth-Position {cur} liegt schon "
                   f"bei/vor der Plan-Uhr-Position {target}.")
             return 0
-    p, n, s = truthmod.jump_to_position(now, plan, state_dir, onair_dir,
-                                        target)
+    skip = not args.no_skip
+    try:
+        p, n, s, skipped = truthmod.jump_to_position(
+            now, plan, state_dir, onair_dir, target, skip=skip)
+    except OSError as exc:
+        # Schnitt ist durch, nur der Skip kam nicht durch: Der laufende
+        # Song spielt dann eben aus (altes Verhalten), kein Absturz.
+        print(f"Achtung: {exc} - der laufende Song spielt aus, "
+              f"danach geht es korrekt weiter.")
+        return 0
     print(f"Sprung auf Position {p} "
           f"({s.get('artist', '?')} - {s.get('title', '?')})")
     print(f"M3U neu geschnitten: {n} Zeilen ab Position {p + 1}.")
-    print("Der laufende Song spielt aus, danach geht es dort weiter.")
+    if skipped:
+        print("Laufender Song abgeschnitten (music.skip): direkt der "
+              "korrekte Titel.")
+    else:
+        print("Der laufende Song spielt aus, danach geht es dort weiter.")
     return 0
 
 
@@ -513,9 +525,11 @@ def main():
     p_truth.add_argument("--state-dir", help="Default: $STATE_DIR oder state/ im Repo")
 
     p_jump = sub.add_parser("truth-jump",
-                           help="Playout an Plan-Position (oder --position N) vorspulen: M3U-Schnitt")
+                           help="Playout an Plan-Position (oder --position N) vorspulen: M3U-Schnitt + Skip")
     p_jump.add_argument("--position", type=int,
                         help="Explizite Zielposition (Default: Plan-Uhr jetzt)")
+    p_jump.add_argument("--no-skip", action="store_true",
+                        help="Laufenden Song ausspielen lassen statt sofort zu skippen")
     p_jump.add_argument("--onair-dir", help="Default: $ONAIR_DIR oder onair/ im Repo")
     p_jump.add_argument("--date", help=argparse.SUPPRESS)
     p_jump.add_argument("--config-dir", help=argparse.SUPPRESS)

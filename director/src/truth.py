@@ -44,6 +44,10 @@ from src import orchestrate
 log = logging.getLogger("radiomatically.truth")
 TZ = ZoneInfo("Europe/Vienna")
 
+
+class SkipFailed(OSError):
+    """music.skip kam nicht durch (Truth ist trotzdem schon gesetzt)."""
+
 TRUTH_FILE = "truth.json"
 LOOKAHEAD = 12        # Match-Fenster vorwaerts (Normallfall: +1; Toleranz
                       # fuer ungepaarte Titel/Metadaten-Schweinereien)
@@ -360,15 +364,42 @@ def plan_clock_position(plan: dict, now: datetime) -> int:
 
 
 def jump_to_position(now: datetime, plan: dict, state_dir: str,
-                     onair_dir: str, pos: int) -> tuple:
+                     onair_dir: str, pos: int, skip: bool = False,
+                     settle_s: float = 1.5, skip_fn=None) -> tuple:
     """Manueller Sprung (directorctl truth-jump): M3U hinter `pos`
-    schneiden, Truth auf pos setzen. Der laufende Song spielt aus,
-    dann geht es mit songs[pos+1] weiter. Hold schuetzt die Folgepolls
-    davor, den Sprung als Neustart zu misszuverstehen."""
+    schneiden, Truth auf pos setzen.
+
+    skip=False: der laufende (falsche) Song spielt aus, dann geht es
+    mit songs[pos+1] weiter. skip=True: nach dem Schnitt settle_s
+    Sekunden warten (bis Liquidsoaps watch-Reload die neue Liste
+    gezogen hat) und dann music.skip senden - der falsche Song wird
+    sofort abgeschnitten und direkt der korrekte kommt. skip_fn ist
+    nur fuer Tests (sonst src/queue.skip_source).
+
+    Hold schuetzt die Folgepolls davor, den Sprung als Neustart zu
+    misszuverstehen."""
+    import time
     now = orchestrate._vienna(now)
     flat = orchestrate._flatten(plan)
     pos = max(0, min(int(pos), len(flat) - 1))
     n = cut_playlist_after(flat, pos, onair_dir)
+    skipped = False
+    skip_error = None
+    if skip:
+        if settle_s:
+            time.sleep(settle_s)
+        try:
+            if skip_fn is not None:
+                skip_fn()
+            else:
+                from src import queue
+                queue.skip_source("music")
+            skipped = True
+        except OSError as exc:
+            # Schnitt ist durch, nur der Skip kam nicht durch: Truth
+            # trotzdem sauber setzen, der laufende Song spielt dann eben
+            # aus (die Folgepolls tracken die neue Realitaet von selbst).
+            skip_error = exc
     truth = load_truth(state_dir)
     truth.update({
         "day": orchestrate.sende_day(now).isoformat(),
@@ -380,4 +411,6 @@ def jump_to_position(now: datetime, plan: dict, state_dir: str,
         "hold_until": (now + timedelta(minutes=HOLD_MIN)).isoformat(),
     })
     save_truth(state_dir, truth)
-    return pos, n, flat[pos][2]
+    if skip_error is not None:
+        raise SkipFailed(f"Skip nicht moeglich: {skip_error}") from skip_error
+    return pos, n, flat[pos][2], skipped

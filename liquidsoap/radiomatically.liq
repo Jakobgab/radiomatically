@@ -44,7 +44,12 @@ end
 # ---------------------------------------------------------------- Musik
 # reload_mode="watch": Director ueberschreibt die Datei, Liquidsoap laedt neu.
 # mode="normal": Reihenfolge wie in der M3U (der Director sequenziert den Sende-Tag).
-music = playlist(mode="normal", reload_mode="watch", "/onair/playlist.m3u")
+# id="music": registriert Telnet-Kommandos auf der Quelle (register_server_
+# commands ist per Default an, src/libs/playlist.liq im Savonet-Repo v2.4.7):
+#   music.skip    laufenden Track sofort abschneiden (truth-jump)
+#   music.next    die bis zu 10 naechsten URIs anzeigen (Debug)
+#   music.reload  Playlist neu laden
+music = playlist(id="music", mode="normal", reload_mode="watch", "/onair/playlist.m3u")
 # mksafe: bei leerer/fehlerhafter Playlist stille Sicherheit statt Absturz
 music = mksafe(music)
 
