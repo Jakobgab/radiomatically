@@ -6,9 +6,15 @@ RUN apt-get update \
 
 COPY icecast.xml.template /etc/icecast2/icecast.xml.template
 COPY entrypoint.sh /entrypoint.sh
+
+# Das Debian-Paket icecast2 legt Gruppe (und je nach Version User) "icecast"
+# selbst an: useradd darf dann nur noch den User in die BESTEHENDE Gruppe
+# legen - eine neue Gruppe icecast gibt es naemlich schon (exit 9).
 RUN chmod +x /entrypoint.sh \
-    && useradd -r -s /usr/sbin/nologin icecast \
-    && mkdir -p /var/log/icecast2 && chown -R icecast:icecast /var/log/icecast2 /etc/icecast2
+    && id icecast >/dev/null 2>&1 \
+       || useradd -r -s /usr/sbin/nologin -g icecast icecast \
+    && mkdir -p /var/log/icecast2 \
+    && chown -R icecast:icecast /var/log/icecast2 /etc/icecast2
 
 USER icecast
 EXPOSE 8000
