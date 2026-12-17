@@ -28,7 +28,7 @@ def chat(system: str, user: str, max_tokens: int = 300) -> str:
         payload["model"] = S.LLAMA_MODEL
     try:
         r = requests.post(f"{S.LLAMA_BASE_URL}/chat/completions",
-                          json=payload, timeout=120)
+                          json=payload, timeout=S.LLAMA_TIMEOUT_S)
         r.raise_for_status()
         content = r.json()["choices"][0]["message"]["content"].strip()
     except Exception as e:

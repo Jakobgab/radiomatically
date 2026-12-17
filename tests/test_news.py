@@ -457,6 +457,21 @@ class TestGemmasLeereAntwort(unittest.TestCase):
                                create=True):
             self.assertEqual(hostlines.chat("s", "u"), "text")
 
+    def test_chat_timeout_aus_config(self):
+        """LLM-Timeout ist konfigurierbar (LLAMA_TIMEOUT_S, Default 240
+        statt hartkodiert 120: Kaltswap + Reasoning passen rein)."""
+        captured = {}
+
+        def fake_post(url, json=None, timeout=None):
+            captured["timeout"] = timeout
+            return self._Resp("text")
+
+        with mock.patch.object(hostlines.requests, "post",
+                               side_effect=fake_post, create=True):
+            hostlines.chat("s", "u")
+        self.assertEqual(captured["timeout"], hostlines.S.LLAMA_TIMEOUT_S)
+        self.assertGreaterEqual(captured["timeout"], 240)
+
     def test_generate_news_budget_4096(self):
         captured = {}
 

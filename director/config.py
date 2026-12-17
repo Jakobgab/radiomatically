@@ -21,6 +21,11 @@ class Settings:
     LLAMA_BASE_URL = _get("LLAMA_BASE_URL", "http://10.0.0.50:8080/v1").rstrip("/")
     LLAMA_MODEL = _get("LLAMA_MODEL", "")
     LLAMA_TEMPERATURE = float(_get("LLAMA_TEMPERATURE", "0.9"))
+    # Gemma-Kaltswap (~66 s Router) + Reasoning-Generierung (bis ~140 s
+    # bei 4096 Token): 120 s waren zu knapp (Probe 18.12.: Read timed
+    # out). Konfigurierbar, Default bewusst grosszuegig - der Director
+    # rendert eh sequentiell.
+    LLAMA_TIMEOUT_S = int(_get("LLAMA_TIMEOUT_S", "240"))
 
     # TTS
     TTS_ENGINE = _get("TTS_ENGINE", "piper")
