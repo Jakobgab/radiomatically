@@ -91,7 +91,9 @@ def build_day(day: date, formats_cfg: dict, station_cfg: dict, songs: list,
                     songs, fmt, target_s, played, start.timestamp(), rng, rules)
                 # Fallback-Leiter (SPEC 3.2: Aufrufer entscheidet): Regeln
                 # sind Praeferenzen, tote Zeit ist der einzige harte Fehler.
-                # Erst Artist-Sperre lockern, dann Song-Coollist.
+                # Stufe 1: Artist-Sperre lockern. Stufe 2: + Song-Coollist.
+                # Stufe 3 (NOTFALL): Format matcht gar nichts -> ganze
+                # Bibliothek, damit niemals Stille sendet.
                 for relaxed, note in (
                     ({**rules, "artist_separation_min": 0},
                      "FALLBACK Stufe 1: Artist-Sperre fuer diesen Block gelockert"),
@@ -103,6 +105,12 @@ def build_day(day: date, formats_cfg: dict, station_cfg: dict, songs: list,
                     pick = picker.pick_block(
                         songs, fmt, target_s, played, start.timestamp(), rng, relaxed)
                     pick.log.insert(0, note)
+                if not pick.songs:
+                    notfall = {"seeds": [], "music": {}, "fallback_all": True}
+                    pick = picker.pick_block(
+                        songs, notfall, target_s, played, start.timestamp(), rng, relaxed)
+                    pick.log.insert(0, "NOTFALL Stufe 3: Format ohne Kandidaten, "
+                                       "Block aus Gesamtbibliothek (Config justieren!)")
                 for i, s in enumerate(pick.songs):
                     ts = start.timestamp() + i * 60  # naeherungsweise Position
                     entry = {"artist": s["artist"], "title": s["title"],

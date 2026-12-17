@@ -138,5 +138,25 @@ class TestBlock(unittest.TestCase):
         self.assertTrue(any("SCREEN OUT" in l for l in pick.log))
 
 
+
+
+class TestFallbackAll(unittest.TestCase):
+    def test_no_fallback_by_default(self):
+        lib = [{"path": "a", "artist": "X", "title": "Y", "genre": "rock",
+                 "duration_s": 200.0, "year": 1980, "album": ""}]
+        cands, log = picker.candidate_set(lib, {"seeds": ["A - B"]})
+        self.assertEqual(cands, [])
+
+    def test_fallback_all_takes_whole_library(self):
+        lib = [{"path": "a", "artist": "X", "title": "Y", "genre": "rock",
+                "duration_s": 200.0, "year": 1980, "album": ""},
+               {"path": "b", "artist": "Z", "title": "W", "genre": "pop",
+                "duration_s": 180.0, "year": 1990, "album": ""}]
+        cands, log = picker.candidate_set(lib, {"seeds": ["A - B"],
+                                                "fallback_all": True})
+        self.assertEqual(len(cands), 2)
+        self.assertTrue(all(c["weight"] == 1.0 and not c["core"] for c in cands))
+        self.assertTrue(any("NOTFALL" in l for l in log))
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@
   plan      Tagesplan fuer ein Datum erzeugen (braucht config/ + state/)
   build     Tagesplan + echte Musikbloecke + Playlist (Tier-A-Musikbau)
   scan      Musikbibliothek scannen -> state/library.json (mutagen, VM)
+  diag      Formate gegen die Bibliothek diagnostizieren (Seed-/Genre-Matches)
   simulate  Komplettdurchlauf mit Fake-Bibliothek: kein Infrastrukturbedarf
   show      gespeicherten Tagesplan anzeigen
   selftest  Testsuite (tests/) ausfuehren
@@ -240,12 +241,14 @@ def cmd_build(args) -> int:
             return 1
 
     ledger = Ledger(os.path.join(state_dir, "ledger.json"))
-    played = ledger.recent_plays()
+    plan_date = day.isoformat()
+    played = ledger.recent_plays(exclude_plan=plan_date)
 
     plan, plays = daybuild.build_day(day, formats, station, lib,
                                       played, state_dir)
-    if plays:
-        ledger.add_songs(plays)
+    for p in plays:
+        p["plan_date"] = plan_date
+    ledger.replace_day_plays(plan_date, plays)
 
     m3u = args.m3u or os.path.join(state_dir, f"playlist-{day.isoformat()}.m3u")
     n = daybuild.write_m3u(plan, m3u)
@@ -254,7 +257,60 @@ def cmd_build(args) -> int:
     print(daybuild.day_summary(plan))
     print(f"\nPlaylist: {n} Titel -> {m3u}")
     print("Plan:", schedule.plan_path(state_dir, day))
-    print(f"Ledger: {len(plays)} geplante Spiele eingetragen (Airtime-ts)")
+    print(f"Ledger: {len(plays)} Spiele eingetragen "
+          f"(Plantag {plan_date} ersetzt, Airtime-ts)")
+    return 0
+
+
+def cmd_diag(args) -> int:
+    """Format-Diagnose gegen die echte Bibliothek (Seed-/Genre-Matches).
+
+    Zeigt pro Format: Kandidatenzahl, Seed-Treffer (Fehltreffer mit Liste),
+    Genre-Keyword-Match-Zahlen. Grundlage zum Justieren von formats.yaml.
+    """
+    from src import picker
+
+    config_dir, state_dir = _paths(args)
+    conf = cfg.load_configs(config_dir)
+    fmts = conf["formats"]["formats"]
+
+    if args.fake_library:
+        lib = fake_library()
+    else:
+        music_dir = args.music_dir or os.environ.get("MUSIC_DIR", "/music")
+        lib = musiclib.scan(music_dir, musiclib.cache_path_for(state_dir))
+    if not lib:
+        print("Leere Bibliothek: erst 'scan' ausfuehren oder --fake-library.")
+        return 1
+
+    norm = picker.normalize(lib)
+    keys = {s["_key"] for s in norm}
+    print(f"Format-Diagnose gegen {len(lib)} Songs:\n")
+    empty = 0
+    for fkey, fmt in fmts.items():
+        seeds = fmt.get("seeds", [])
+        misses = [s for s in seeds if picker._norm(s) not in keys]
+        music = fmt.get("music") or {}
+        kw_counts = {}
+        for k in music.get("genre_keywords", []):
+            klow = picker._norm(k)
+            kw_counts[k] = sum(1 for s in norm if klow and klow in picker._norm(s.get("genre", "")))
+        cands, _log = picker.candidate_set(lib, fmt)
+        n_core = sum(1 for c in cands if c.get("core"))
+        flag = ""
+        if not cands:
+            flag = "  <-- LEER! (lauft in den NOTFALL: Formate justieren)"
+            empty += 1
+        print(f"{fkey} ({fmt.get('name', fkey)}): {len(cands)} Kandidaten, "
+              f"{n_core} Kern | Seeds {len(seeds) - len(misses)}/{len(seeds)}{flag}")
+        if kw_counts:
+            print("    Genre:", ", ".join(f"{k}={v}" for k, v in kw_counts.items()))
+        if misses:
+            print("    Seeds ohne Treffer:", " | ".join(misses))
+    if empty:
+        print(f"\n{empty} Format(e) ohne Kandidaten: Diese Fenster laufen in den NOTFALL.")
+    print("\nHinweis: Seeds muessen 'Artist - Titel' exakt wie getaggt sein "
+          "(case-insensitiv); Genre-Keywords sind Substring-Matches.")
     return 0
 
 
@@ -318,11 +374,17 @@ def main():
     p_scan.add_argument("--state-dir", help="Default: state/ im Repo")
     p_scan.add_argument("--config-dir", help=argparse.SUPPRESS)
 
+    p_diag = sub.add_parser("diag", help="Formate gegen Bibliothek diagnostizieren (Seed-/Genre-Matches)")
+    p_diag.add_argument("--music-dir", help="Default: $MUSIC_DIR oder /music")
+    p_diag.add_argument("--fake-library", action="store_true", help="Fake-Bibliothek statt echtem Scan")
+    p_diag.add_argument("--state-dir", help="Default: state/ im Repo")
+    p_diag.add_argument("--config-dir", help="Default: config/ im Repo")
+
     sub.add_parser("selftest", help="Testsuite ausfuehren")
 
     args = ap.parse_args()
     fn = {"simulate": cmd_simulate, "plan": cmd_plan, "build": cmd_build,
-          "scan": cmd_scan, "show": cmd_show,
+          "scan": cmd_scan, "diag": cmd_diag, "show": cmd_show,
           "selftest": cmd_selftest}[args.cmd]
     sys.exit(fn(args))
 

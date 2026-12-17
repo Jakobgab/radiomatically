@@ -57,20 +57,41 @@ class Ledger:
     def add_songs(self, entries: list):
         """Bulk-Variante von add_song, ein einziger Schreibvorgang.
 
-        entries: [{artist, title, ts, fmt}, ...] in Sende-Reihenfolge.
+        entries: [{artist, title, ts, fmt, plan_date}, ...] in Sende-Reihenfolge.
+        plan_date = Plantag (ISO-Datum); geplante Latenight-Stunden nach
+        Mitternacht zaehlen weiterhin zum Plantag (day_offset 1).
         """
         rows = [{"t": float(e.get("ts", time.time())),
                  "artist": e["artist"], "title": e["title"],
-                 "fmt": e.get("fmt", "")} for e in entries]
+                 "fmt": e.get("fmt", ""), "plan_date": e.get("plan_date", "")}
+                for e in entries]
         self.data["recent_songs"] = rows[::-1] + self.data["recent_songs"]
         del self.data["recent_songs"][MAX_SONGS:]
         self._save()
 
-    def recent_plays(self, window_h: float = 36.0) -> list:
-        """Spiele-Historie als Picker-Played-Liste [{artist,title,ts}]."""
+    def replace_day_plays(self, plan_date: str, entries: list):
+        """Ersetzt alle Plays eines Plantags (idempotenter Rebuild).
+
+        Der zweite Build desselben Tages darf nicht die alten Eintraege
+        behalten (Duplikate) und auch nicht selbstgesperrt sein: alte
+        Eintraege raus, neue rein, ein Schreibvorgang.
+        """
+        kept = [s for s in self.data["recent_songs"]
+                if s.get("plan_date") != plan_date]
+        self.data["recent_songs"] = kept
+        self.add_songs(entries)
+
+    def recent_plays(self, window_h: float = 36.0, exclude_plan: str = "") -> list:
+        """Spiele-Historie als Picker-Played-Liste [{artist,title,ts}].
+
+        exclude_plan: Plays dieses Plantags weglassen (Rebuild desselben
+        Tages, sonst sperrt der Tag sich selbst).
+        """
         cutoff = time.time() - window_h * 3600
         return [{"artist": s["artist"], "title": s["title"], "ts": s["t"]}
-                for s in self.data["recent_songs"] if s["t"] >= cutoff]
+                for s in self.data["recent_songs"]
+                if s["t"] >= cutoff
+                and not (exclude_plan and s.get("plan_date") == exclude_plan)]
 
     def digest(self, n_lines: int = 12, window_h: float = 36.0) -> str:
         """Kompakter Digest fuer den LLM-Prompt."""

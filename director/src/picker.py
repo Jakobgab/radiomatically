@@ -105,7 +105,15 @@ def candidate_set(library: list, fmt_cfg: dict) -> tuple:
             candidates[s["_key"]] = {"song": s, "weight": weight, "core": core}
 
     if not candidates:
-        log.append("KANDIDATEN: leer (Seeds/Genre matchen nicht in der Bibliothek)")
+        if fmt_cfg.get("fallback_all"):
+            # NOTFALL (daybuild Stufe 3): Format matcht nichts in der
+            # Bibliothek -> ganze Bibliothek, Gewicht 1, keine Era-Filter.
+            for s in songs:
+                candidates[s["_key"]] = {"song": s, "weight": 1.0, "core": False}
+            log.append(f"NOTFALL: Kandidatenset leer -> ganze Bibliothek "
+                       f"({len(candidates)} Songs, Gewicht 1.0)")
+        else:
+            log.append("KANDIDATEN: leer (Seeds/Genre matchen nicht in der Bibliothek)")
     else:
         n_core = sum(1 for c in candidates.values() if c["core"])
         log.append(f"KANDIDATEN: {len(candidates)} Songs ({n_core} Seed-Treffer)")
@@ -193,9 +201,6 @@ def pick_block(library: list, fmt_cfg: dict, window_s: float, played: list,
     pool = list(cands)
     used_s = 0.0
 
-    def weight_of(c):
-        return max(c["weight"], 0.1)
-
     def take(c):
         nonlocal used_s, pool
         pool.remove(c)
@@ -229,7 +234,18 @@ def pick_block(library: list, fmt_cfg: dict, window_s: float, played: list,
             eligible.append(c)
         if not eligible:
             break
-        weights = [weight_of(c) for c in eligible]
+        remaining = window_s - used_s
+        weights = []
+        for c in eligible:
+            d = max(float(c["song"]["duration_s"]), 30.0) + xf
+            w = max(c["weight"], 0.1)
+            if remaining < 20 * 60:
+                # Laengen-Bias am Blockende (Duration-Matching): je naeher die
+                # Kandidatenlaenge an der Restluecke liegt, desto hoeher das
+                # Gewicht. Ohne den Bias bleiben Bloecke mit langen Tracks
+                # systematisch unterfilled (Rest passt in keinen Track mehr).
+                w *= 1.0 / (1.0 + abs(d - remaining) / 60.0)
+            weights.append(w)
         take(rng.choices(eligible, weights=weights, k=1)[0])
 
     # Schritt 4: Gummi
