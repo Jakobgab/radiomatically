@@ -477,6 +477,71 @@ class TestVoiceTick(unittest.TestCase):
                         self.ledger)
         self.assertEqual(len(self.rendered), 1)
 
+    def test_tick_show_policy(self):
+        # M0.5.2d: drive-Show erlaubt nur outro -> intro 15:03 wird
+        # im Lead-Fenster gar nicht erst gerendert, outro 15:57 normal
+        self._patch()
+        conf = {"voice": {}}
+        fmts = {"formats": {"drive": {"breaks": ["outro"]}}}
+        voice.voice_tick(dt(14, 59), conf, self.state, self.onair,
+                         self.ledger, formats_cfg=fmts)
+        self.assertEqual(self.rendered, [])
+        voice.voice_tick(dt(15, 51), conf, self.state, self.onair,
+                         self.ledger, formats_cfg=fmts)
+        self.assertEqual([b for b, _ in self.rendered], ["outro"])
+        voice.voice_tick(dt(15, 57), conf, self.state, self.onair,
+                         self.ledger, formats_cfg=fmts)
+        self.assertEqual(self.pushed, ["outro"])
+
+    def test_tick_album_deferral_epic(self):
+        # M0.5.2d Album-Disziplin im Tick: 'Echoes' (1380 s) laeuft um
+        # 14:51 noch 1280 s - das Outro 14:57 wird NICHT auf minutenalten
+        # Kontext gerendert, sondern am Song-Rand nachgezogen. Dasselbe
+        # trifft das Intro 15:03. Nachziehen duerfen die Clips einzeln
+        # in die Queue: Der zweite haelt am Stacking-Guard, bis der
+        # Song wirklich endet.
+        self._patch()
+        conf = {"voice": {}}
+        os.makedirs(schedule.plans_dir(self.state), exist_ok=True)
+        with open(schedule.plan_path(self.state, DAY), "w",
+                  encoding="utf-8") as f:
+            json.dump(epic_plan(), f)
+
+        def set_truth(pos, pos_at):
+            with open(os.path.join(self.state, "truth.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump({"position": pos,
+                           "pos_at": pos_at.isoformat()}, f)
+
+        # Echoes (Position 1, 1380 s) startet 14:49:20
+        set_truth(1, dt(14, 49, 20))
+        # 14:51: Lead-Fenster von outro 14:57, Rest 1280 s -> defer
+        voice.voice_tick(dt(14, 51), conf, self.state, self.onair,
+                         self.ledger)
+        self.assertEqual(self.rendered, [])
+        # 15:09: Rest 200 s - beide Slots nachziehen (frischer
+        # Kontext am Song-Rand), intro sofort in die Queue, outro
+        # haelt am Stacking-Guard (derselbe Song laeuft noch)
+        voice.voice_tick(dt(15, 9), conf, self.state, self.onair,
+                         self.ledger)
+        self.assertEqual(self.rendered, [("intro", dt(15, 3)),
+                                         ("outro", dt(14, 57))])
+        self.assertEqual(self.pushed, ["intro"])
+        m = voice.read_marker(self.state, "outro", dt(14, 57))
+        self.assertFalse(m["pushed"])
+        self.assertTrue(m["deferred"])
+        # 15:10: Guard haelt weiter (Echoes laeuft noch)
+        voice.voice_tick(dt(15, 10), conf, self.state, self.onair,
+                         self.ledger)
+        self.assertEqual(self.pushed, ["intro"])
+        # Song endet (Position 2): outro kommt hinter dem intro-Clip
+        set_truth(2, dt(15, 10, 30))
+        voice.voice_tick(dt(15, 11), conf, self.state, self.onair,
+                         self.ledger)
+        self.assertEqual(self.pushed, ["intro", "outro"])
+        m = voice.read_marker(self.state, "outro", dt(14, 57))
+        self.assertTrue(m["pushed"])
+
     def test_tick_no_plan_no_crash(self):
         self._patch()
         # 02:00-Grenze: 01:xx liegt auf dem Vortag-Plan -> keiner da
@@ -484,6 +549,162 @@ class TestVoiceTick(unittest.TestCase):
                                   tzinfo=TZ), {"voice": {}}, self.state,
                          self.onair, self.ledger)
         self.assertEqual(self.rendered, [])
+
+
+
+def epic_plan():
+    """M0.5.2d: Fenster 14-16, Stunde 15 startet mit 'Echoes' (1380 s)
+    - der Album-Fall fuer die Deferral-Disziplin."""
+    hours = [
+        {"hour": 14, "day_offset": 0, "blocks": [
+            {"start": "14:00", "songs": [
+                song("Fleetwood Mac", "Dreams", 180.0),
+            ]}]},
+        {"hour": 15, "day_offset": 0, "blocks": [
+            {"start": "15:00", "songs": [
+                song("Pink Floyd", "Echoes", 1380.0),
+                song("AC/DC", "Highway to Hell", 200.0),
+                song("Tame Impala", "The Less I Know The Better", 220.0),
+            ]}]},
+    ]
+    return {
+        "date": DAY.isoformat(),
+        "windows": [{
+            "key": "afternoon", "format": "prog",
+            "format_name": "The Album Hour", "mood": "epic",
+            "start_hour": 14, "end_hour": 16, "hours": hours,
+        }],
+    }
+
+
+class TestShowPolicy(unittest.TestCase):
+    """M0.5.2d: Die SHOW entscheidet ueber Break-Typen, nicht die Uhr."""
+
+    def setUp(self):
+        self.conf = voice.voice_conf(None)
+        self.plan = fake_plan()          # Fenster 14-18, Format 'drive'
+
+    def test_voice_conf_show_policy_felder(self):
+        # Defaults: alle drei Typen, Nachzieh-Fenster 30 min
+        conf = voice.voice_conf(None)
+        self.assertEqual(conf["default_breaks"],
+                         {"intro", "backannounce", "outro"})
+        self.assertEqual(conf["max_defer_min"], 30)
+        # Override aus station.yaml
+        conf = voice.voice_conf({"voice": {
+            "default_breaks": ["intro", "outro"], "max_defer_min": 45}})
+        self.assertEqual(conf["default_breaks"], {"intro", "outro"})
+        self.assertEqual(conf["max_defer_min"], 45)
+
+    def test_show_override_gilt(self):
+        fmts = {"formats": {"drive": {"breaks": ["outro"]}}}
+        self.assertEqual(
+            voice.allowed_break_types(fmts, self.plan, None,
+                                      dt(15, 3), dt(15, 0), self.conf),
+            {"outro"})
+
+    def test_breaks_leer_autopilot(self):
+        fmts = {"formats": {"drive": {"breaks": []}}}
+        self.assertEqual(
+            voice.allowed_break_types(fmts, self.plan, None,
+                                      dt(15, 3), dt(15, 0), self.conf),
+            set())
+
+    def test_ohne_flag_default_alle(self):
+        fmts = {"formats": {"drive": {}}}
+        self.assertEqual(
+            voice.allowed_break_types(fmts, self.plan, None,
+                                      dt(15, 3), dt(15, 0), self.conf),
+            {"intro", "backannounce", "outro"})
+
+    def test_unbekannte_typen_gefiltert(self):
+        fmts = {"formats": {"drive": {"breaks": ["outro", "sponsored"]}}}
+        self.assertEqual(
+            voice.allowed_break_types(fmts, self.plan, None,
+                                      dt(15, 3), dt(15, 0), self.conf),
+            {"outro"})
+
+    def test_quiet_fallback_nur_ohne_show(self):
+        # Kein Plan -> keine Show -> alte Uhr-Regel als Fallback
+        # (quiet 23/0/1: nur outro), mit Plan davor gilt die Show
+        self.assertEqual(
+            voice.allowed_break_types(None, {}, None,
+                                      dt(0, 3), dt(0, 0), self.conf),
+            {"outro"})
+        self.assertEqual(
+            voice.allowed_break_types(None, {}, None,
+                                      dt(3, 3), dt(3, 0), self.conf),
+            {"intro", "backannounce", "outro"})
+        # 00:03 MIT Plan: die Show entscheidet (Default: alle)
+        self.assertEqual(
+            voice.allowed_break_types(None, self.plan, None,
+                                      dt(15, 3), dt(15, 0), self.conf),
+            {"intro", "backannounce", "outro"})
+
+
+class TestLongTrackDefer(unittest.TestCase):
+    """M0.5.2d Album-Disziplin in due_render: langer Track verschiebt
+    den Render an den Song-Rand, das Nachzieh-Fenster holt ihn nach -
+    aber nur mit Legitimitaetsbeweis (Track lief durchs komplette
+    Lead-Fenster, sonst hatte das Lead-Fenster seine Chance)."""
+
+    def setUp(self):
+        self.conf = voice.voice_conf(None)   # lead 6, max_defer 30
+
+    def test_lead_fenster_deferriert_langen_track(self):
+        # 15:00: intro 15:03 im Lead-Fenster, aber der laufende Track
+        # hat noch 500 s Rest -> Render zurueckgestellt (Song-Rand ist
+        # frischer Kontext als ein minutenalter Clip)
+        self.assertEqual(
+            voice.due_render(dt(15, 0), self.conf, lambda b, s: False,
+                             remaining_fn=lambda: 500.0),
+            [])
+        # ohne Restlaufzeit (kein Truth): alte Semantik - Render faellig
+        self.assertEqual(
+            voice.due_render(dt(15, 0), self.conf, lambda b, s: False,
+                             remaining_fn=lambda: None),
+            [("intro", dt(15, 3))])
+
+    def test_nachzug_mit_deferral_beweis(self):
+        # 15:09: Rest 100 s - intro 15:03 (6 min her) und outro 14:57
+        # (12 min her) sind beide legitim deferred und werden jetzt am
+        # nahen Song-Rand nachgezogen
+        self.assertEqual(
+            voice.due_render(dt(15, 9), self.conf, lambda b, s: False,
+                             remaining_fn=lambda: 100.0),
+            [("intro", dt(15, 3)), ("outro", dt(14, 57))])
+
+    def test_kein_nachzug_ohne_beweis(self):
+        # 15:05, Rest 100 s: das Lead-Fenster von intro 15:03 hatte
+        # seine Chance (Track haette frueher enden muessen) -> KEIN
+        # Nachzug fuer intro. outro 14:57 dagegen ist legitim
+        # (Track lief durchs komplette Lead-Fenster 14:51-14:57).
+        due = voice.due_render(dt(15, 5), self.conf, lambda b, s: False,
+                               remaining_fn=lambda: 100.0)
+        self.assertNotIn(("intro", dt(15, 3)), due)
+        self.assertIn(("outro", dt(14, 57)), due)
+
+    def test_nachzug_fenster_begrenzt(self):
+        # 15:40: intro-Slot liegt 37 min zurueck (max 30) - und der
+        # laufende Track ist mit 500 s auch noch zu weit weg
+        self.assertEqual(
+            voice.due_render(dt(15, 40), self.conf, lambda b, s: False,
+                             remaining_fn=lambda: 500.0),
+            [])
+
+    def test_nachzug_respektiert_quiet_und_politik(self):
+        # 23:09: intro-Slot 23:03 in Quiet-Hour -> kein Nachzug;
+        # outro bleibt exempt (Stunden-Wrapup darf immer)
+        due = voice.due_render(dt(23, 9), self.conf, lambda b, s: False,
+                               remaining_fn=lambda: 100.0)
+        self.assertNotIn(("intro", dt(23, 3)), due)
+        self.assertIn(("outro", dt(22, 57)), due)
+        # Show-Politik schliesst den Typ auch im Nachzug aus
+        self.assertEqual(
+            voice.due_render(dt(15, 9), self.conf, lambda b, s: False,
+                             allowed=lambda b, s: False,
+                             remaining_fn=lambda: 100.0),
+            [])
 
 
 def restore(module):

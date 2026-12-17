@@ -5,13 +5,14 @@ Render/Push-Pipeline (Gemma/TTS/ffmpeg/Telnet) werden gemockt, der
 Tick laeuft mit echten Markern + echtem Ledger gegen ein Temp-State.
 """
 
+import json
 import os
 import sys
 import tempfile
 import types
 import unittest
 import wave
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -26,7 +27,7 @@ except ImportError:
 
 from src import hostlines  # noqa: E402
 from src import ledger as ledgermod  # noqa: E402
-from src import news, persona, voice  # noqa: E402
+from src import news, persona, schedule, voice  # noqa: E402
 
 # NEWS_FEEDS hat KEINEN Code-Default mehr (Jakobs Regel: .env ist die
 # einzige Quelle). Die Tests setzen die Feeds deshalb explizit - genau
@@ -324,13 +325,14 @@ class TestNewsTick(unittest.TestCase):
     def _fetch(self, urls, num_items):
         return self.feeds
 
-    def _tick(self, now, bulletin=BULLETIN, fetch=None):
+    def _tick(self, now, bulletin=BULLETIN, fetch=None,
+              formats_cfg=None):
         with mock.patch.object(news, "fetch_headlines",
                                side_effect=fetch or self._fetch):
             c, p, t, g = self._patches(bulletin)
             with c, p, t, g:
                 news.news_tick(now, {}, self.state, self.onair,
-                               self.ledger)
+                               self.ledger, formats_cfg=formats_cfg)
 
     def test_render_dann_push(self):
         # :50 -> Bulletin fuer den 15:00-Slot wird gerendert
@@ -411,6 +413,45 @@ class TestNewsTick(unittest.TestCase):
         self._tick(dt(15, 1))
         m = voice.read_marker(self.state, "news", dt(15, 0))
         self.assertTrue(m["pushed"])
+
+    def test_album_defer_news_am_songrand(self):
+        # M0.5.2d: Echoes laeuft um 15:00 noch 260 s -> News gehen in
+        # die breaks-Queue (track_sensitive) und laufen am Song-Rand,
+        # statt den Epik exakt zur vollen Stunde anzuschneiden
+        os.makedirs(schedule.plans_dir(self.state), exist_ok=True)
+        with open(schedule.plan_path(self.state, DAY), "w",
+                  encoding="utf-8") as f:
+            json.dump(album_news_plan(), f)
+        pos_at = dt(15, 0) - timedelta(seconds=500 - 260)
+        with open(os.path.join(self.state, "truth.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump({"position": 0,
+                       "pos_at": pos_at.isoformat()}, f)
+        self._tick(dt(14, 50), formats_cfg=DEFEER_FMTS)
+        m = voice.read_marker(self.state, "news", dt(15, 0))
+        self.assertEqual(m["status"], "rendered")
+        self._tick(dt(15, 0), formats_cfg=DEFEER_FMTS)
+        self.assertEqual(self.pushed, [(m["clip"], "breaks")])
+        m = voice.read_marker(self.state, "news", dt(15, 0))
+        self.assertTrue(m["pushed"])
+        self.assertEqual(m["deferred_queue"], "breaks")
+
+    def test_album_skip_stunde_ohne_news(self):
+        # M0.5.2d: Track laeuft um 15:00 noch 500 s (mehr als der
+        # Song-Rand erlaubt) -> diese Stunde KEINE News, Marker skip
+        os.makedirs(schedule.plans_dir(self.state), exist_ok=True)
+        with open(schedule.plan_path(self.state, DAY), "w",
+                  encoding="utf-8") as f:
+            json.dump(album_news_plan(), f)
+        with open(os.path.join(self.state, "truth.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump({"position": 0,
+                       "pos_at": dt(15, 0).isoformat()}, f)
+        self._tick(dt(14, 50), formats_cfg=DEFEER_FMTS)
+        self._tick(dt(15, 0), formats_cfg=DEFEER_FMTS)
+        self.assertEqual(self.pushed, [])
+        m = voice.read_marker(self.state, "news", dt(15, 0))
+        self.assertEqual(m["status"], "skipped")
 
     def test_nachts_kein_news(self):
         self._tick(dt(2, 50))
@@ -668,3 +709,113 @@ class TestSendernameSPEC0(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def album_news_plan():
+    """M0.5.2d: Fenster 15-16 Uhr, Format album_hour, Stunde startet
+    mit 'Echoes' (500 s) - der Album-Fall fuer die News-Schonung."""
+    return {
+        "date": DAY.isoformat(),
+        "windows": [{
+            "key": "afternoon", "format": "album_hour",
+            "format_name": "The Album Hour", "mood": "epic",
+            "start_hour": 15, "end_hour": 16,
+            "hours": [{"hour": 15, "day_offset": 0, "blocks": [
+                {"start": "15:00", "songs": [
+                    {"artist": "Pink Floyd", "title": "Echoes",
+                     "duration_s": 500.0},
+                    {"artist": "AC/DC", "title": "Highway to Hell",
+                     "duration_s": 200.0},
+                    {"artist": "Steely Dan", "title": "Deacon Blues",
+                     "duration_s": 300.0},
+                ]}]}],
+        }],
+    }
+
+
+DEFEER_FMTS = {"formats": {"album_hour": {"news_defer": True}}}
+
+
+class TestAlbumNewsProtection(unittest.TestCase):
+    """news_track_protection (M0.5.2d): exakt / Song-Rand / Skip.
+
+    Nur Shows mit news_defer: true und nur mit bekannter Restlaufzeit:
+    <= 45 s Rest = exakt (SPEC 1.1), <= 300 s = Song-Rand (breaks-
+    Queue), laenger = Stunde ohne News statt Epik anschnitzen."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.tmp.name, "state")
+        os.makedirs(self.state)
+        self.conf = news.news_conf({})   # album_defer_max_s: 300
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_album_state(self, remaining):
+        """Plan + Truth: Echoes (500 s) laeuft um 15:00 noch `remaining` s."""
+        os.makedirs(schedule.plans_dir(self.state), exist_ok=True)
+        with open(schedule.plan_path(self.state, DAY), "w",
+                  encoding="utf-8") as f:
+            json.dump(album_news_plan(), f)
+        pos_at = dt(15, 0) - timedelta(seconds=500 - remaining)
+        with open(os.path.join(self.state, "truth.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump({"position": 0,
+                       "pos_at": pos_at.isoformat()}, f)
+
+    def test_grenzen_exact_defer_skip(self):
+        now = dt(15, 0)
+        # Rest 45 s (Epsilon): exakt - News treffen die volle Stunde
+        self._write_album_state(45)
+        self.assertEqual(
+            news.news_track_protection(now, DEFEER_FMTS, self.state,
+                                       self.conf),
+            ("exact", 0.0))
+        # Rest 260 s: Song-Rand (am Track-Ende, nicht mitten drin)
+        self._write_album_state(260)
+        self.assertEqual(
+            news.news_track_protection(now, DEFEER_FMTS, self.state,
+                                       self.conf),
+            ("defer", 260.0))
+        # Rest 300 s: obere Grenze des Song-Rands
+        self._write_album_state(300)
+        self.assertEqual(
+            news.news_track_protection(now, DEFEER_FMTS, self.state,
+                                       self.conf)[0],
+            "defer")
+        # Rest 500 s: lieber Stunde ohne News als Epik schneiden
+        self._write_album_state(500)
+        self.assertEqual(
+            news.news_track_protection(now, DEFEER_FMTS, self.state,
+                                       self.conf),
+            ("skip", 500.0))
+
+    def test_ohne_flag_ohne_truth_ohne_plan_immer_exact(self):
+        self._write_album_state(500)
+        now = dt(15, 0)
+        # Show OHNE news_defer-Flag: SPEC 1.1, exakt schneiden
+        noflag = {"formats": {"album_hour": {}}}
+        self.assertEqual(
+            news.news_track_protection(now, noflag, self.state,
+                                       self.conf),
+            ("exact", 0.0))
+        # keine formats_cfg
+        self.assertEqual(
+            news.news_track_protection(now, None, self.state, self.conf),
+            ("exact", 0.0))
+        # keine Truth (Position unbekannt)
+        with open(os.path.join(self.state, "truth.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump({"position": None}, f)
+        self.assertEqual(
+            news.news_track_protection(now, DEFEER_FMTS, self.state,
+                                       self.conf),
+            ("exact", 0.0))
+        # kein Plan
+        state2 = os.path.join(self.tmp.name, "state2")
+        os.makedirs(state2)
+        self.assertEqual(
+            news.news_track_protection(now, DEFEER_FMTS, state2,
+                                       self.conf),
+            ("exact", 0.0))
+

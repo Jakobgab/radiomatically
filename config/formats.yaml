@@ -29,6 +29,18 @@
 #   - City Pop existiert nur als 高中正義 (Masayoshi Takanaka): Duennem
 #     Format, AudioMuse-Nachbarn tragen es; mehr City Pop = mehr Seeds.
 
+#
+# SHOW-POLITIK (M0.5.2d): Jede Show kriegt grundsaetzlich ALLE Host-Breaks
+# (intro/backannounce/outro, station.yaml voice.default_breaks). Nur die
+# Show selbst nimmt sich heraus, was sie nicht will:
+#   breaks: []          kompletter Autopilot, kein Host (Overnight)
+#   breaks: [outro]     nur Stunden-Wrapup (Late Night)
+# news_defer: true      Album-Schonung fuer die News: laeuft zur vollen
+#                       Stunde ein langer Track, warten die News am
+#                       Song-Rand (max news.album_defer_max_s) statt den
+#                       Track anzuschneiden; laengerer Track = Stunde ohne
+#                       News. Ohne Flag unterbrechen News exakt (SPEC 1.1).
+
 planner:
   seed_prefix: "radiomatically"
   min_per_week: 1
@@ -182,6 +194,7 @@ formats:
 
   album_hour:
     name: "The Album Hour"
+    news_defer: true         # M0.5.2d: News schneiden keinen Epik
     seeds:
       - "Pink Floyd - Echoes"
       - "King Crimson - In the Wake of Poseidon"
@@ -190,6 +203,7 @@ formats:
 
   progressive_nights:
     name: "Progressive Nights"
+    news_defer: true         # M0.5.2d: News schneiden keinen Epik
     seeds:
       - "King Crimson - Starless"
       - "Pink Floyd - Astronomy Domine"
@@ -244,6 +258,7 @@ formats:
 
   late_night_low:
     name: "Late Night Low"
+    breaks: [outro]          # M0.5.2d: Late-Night nur Stunden-Wrapup
     seeds:
       - "Radiohead - No Surprises"
       - "The Smashing Pumpkins - 1979"
@@ -253,6 +268,7 @@ formats:
 
   the_night_shift:
     name: "The Night Shift"
+    breaks: [outro]          # M0.5.2d: Late-Night nur Stunden-Wrapup
     seeds:
       - "Empire of the Sun - We Are the People"
       - "Empire of the Sun - Alive"
@@ -262,6 +278,8 @@ formats:
 
   overnight_flow:
     name: "Overnight Flow"
+    breaks: []                # M0.5.2d: Autopilot 02-06, kein Host
+                               # (mood_grid: "almost unmoderated")
     seeds:
       - "Pink Floyd - Us and Them"
       - "Dire Straits - Brothers in Arms"
@@ -270,6 +288,7 @@ formats:
 
   album_marathon:
     name: "Album Marathon"
+    news_defer: true         # M0.5.2d: News schneiden keinen Epik
     seeds:
       - "Pink Floyd - Echoes"
       - "King Crimson - Starless"

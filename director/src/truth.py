@@ -198,6 +198,8 @@ def poll(now: datetime, plan: dict, icy: dict, state_dir: str,
         truth = {"day": day.isoformat(), "position": None, "title": None,
                  "pending": [], "synced_at": None, "updated": None}
         events.append("neuer Sende-Tag: Truth zurueckgesetzt")
+    # M0.5.2d: pos_at nur bei echtem Positionswechsel setzen (siehe unten)
+    prev_pos = truth.get("position")
     truth["updated"] = now.isoformat()
     if (icy or {}).get("listeners") is not None:
         truth["listeners"] = icy.get("listeners")
@@ -308,6 +310,10 @@ def poll(now: datetime, plan: dict, icy: dict, state_dir: str,
     # Plan-Uhr-Soll-Position (M0.5.2c3): wo waeren wir planmaessig?
     if truth.get("position") is not None:
         truth["plan_position"] = plan_clock_position(plan, now)
+    # M0.5.2d: Track-Startzeit merken - remaining_s() daraus ist die
+    # Grundlage der Album-Disziplin (Break/News-Timing am Song-Rand).
+    if truth.get("position") != prev_pos:
+        truth["pos_at"] = now.isoformat()
     truth["title"] = title
     hist = [title] + [h for h in (truth.get("history") or [])
                       if h != title]
@@ -401,6 +407,30 @@ def advance_estimate(flat: list, pos: int, seconds: float) -> int:
     return i
 
 
+def remaining_s(flat: list, truth: dict | None,
+                now: datetime) -> float | None:
+    """Restlaufzeit des REAL laufenden Tracks in Sekunden (M0.5.2d).
+
+    None = unbekannt: keine Truth-Position, kein pos_at (alte truth.
+    json vor M0.5.2d) oder keine Trackdauer im Plan. pos_at setzt
+    poll() bei jedem Positionswechsel (ICY-Takt <= 15 s, die Schaetzung
+    ist fuer grobe Schwellen genau genug). Negative Werte (Poll-Lag)
+    clampen auf 0.
+    """
+    pos = (truth or {}).get("position")
+    if pos is None or not (0 <= pos < len(flat)):
+        return None
+    try:
+        started = datetime.fromisoformat((truth or {}).get("pos_at"))
+    except (TypeError, ValueError):
+        return None
+    dur = float(flat[pos][2].get("duration_s") or 0)
+    if dur <= 0:
+        return None
+    elapsed = (orchestrate._vienna(now) - started).total_seconds()
+    return max(dur - elapsed, 0.0)
+
+
 # ---------------------------------------------------------------- Sprung (Handbetrieb)
 
 def plan_clock_position(plan: dict, now: datetime) -> int:
@@ -457,6 +487,7 @@ def jump_to_position(now: datetime, plan: dict, state_dir: str,
     truth.update({
         "day": orchestrate.sende_day(now).isoformat(),
         "position": pos,
+        "pos_at": now.isoformat(),
         "title": None,
         "pending": [],
         "synced_at": now.isoformat(),

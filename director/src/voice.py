@@ -40,6 +40,7 @@ DEFAULT_LEAD_MIN = 6
 DEFAULT_GRACE_MIN = 3
 DEFAULT_QUIET_HOURS = (23, 0, 1)
 DEFAULT_MAX_CHARS = 320
+DEFAULT_MAX_DEFER_MIN = 30   # Nachzieh-Fenster der Album-Deferrals (Min.)
 MIN_CHARS = 40
 CLIP_MIN_S = 2.0
 CLIP_MAX_S = 45.0
@@ -48,18 +49,88 @@ CLIP_MAX_S = 45.0
 # ---------------------------------------------------------------- Config
 
 def voice_conf(station_cfg: dict | None) -> dict:
-    """Voice-Einstellungen aus station.yaml mit Defaults (SPEC 4.7)."""
+    """Voice-Einstellungen aus station.yaml mit Defaults (SPEC 4.7).
+
+    M0.5.2d: default_breaks gilt fuer Shows OHNE eigene breaks-Liste in
+    formats.yaml (Standard: alle drei - jede Tageszeit bekommt
+    grundsaezlich Host-Ansagen, nur die Show selbst kann Ausnahmen
+    definieren). quiet_hours ist nur noch der Fallback, wenn zum Slot
+    keine Show aufgeloest werden kann (kein Plan/Truth). max_defer_min
+    ist das Nachzieh-Fenster fuer Breaks, die wegen eines langen Tracks
+    (Album-Disziplin) hinter ihrem Slot rendern/pushen.
+    """
     cfg = (station_cfg or {}).get("voice") or {}
     breaks = cfg.get("breaks") or DEFAULT_BREAK_MINUTES
+    default_breaks = cfg.get("default_breaks") or list(BREAK_TYPES)
     return {
         "breaks": {t: int(breaks.get(t, m))
                    for t, m in DEFAULT_BREAK_MINUTES.items()},
+        "default_breaks": {t for t in BREAK_TYPES if t in default_breaks},
         "lead": int(cfg.get("render_lead_min", DEFAULT_LEAD_MIN)),
         "grace": int(cfg.get("push_grace_min", DEFAULT_GRACE_MIN)),
         "quiet": set(int(h) for h in (cfg.get("quiet_hours")
                                       or DEFAULT_QUIET_HOURS)),
         "max_chars": int(cfg.get("max_chars", DEFAULT_MAX_CHARS)),
+        "max_defer_min": int(cfg.get("max_defer_min", DEFAULT_MAX_DEFER_MIN)),
     }
+
+
+# ------------------------------------------------- Show-Politik (M0.5.2d)
+
+def _slot_window(plan: dict, truth_state: dict | None, at: datetime,
+                 now: datetime) -> dict:
+    """Fenster, in dem ein Clip zur Zeit `at` WIRKLICH laeuft.
+
+    Truth-Pfad: reale Playout-Position, mit advance_estimate auf `at`
+    hochgerechnet (der Clip laeuft am Song-Rand, nicht auf die Minute).
+    Ohne Truth: Plan-Uhr-Fenster (orchestrate._show_for, auch in
+    Blockluecken). Rueckgabe {'key': ..., 'format': ...}.
+    """
+    if not plan:
+        return {"key": "", "format": ""}
+    flat = orchestrate._flatten(plan)
+    pos = (truth_state or {}).get("position")
+    if pos is not None and 0 <= pos < len(flat):
+        from src import truth as truthmod
+        seconds = max((orchestrate._vienna(at)
+                       - orchestrate._vienna(now)).total_seconds(), 0.0)
+        w = truthmod.advance_estimate(flat, pos, seconds)
+        if 0 <= w < len(flat):
+            win = flat[w][3] or {}
+            return {"key": win.get("key", ""),
+                    "format": win.get("format", "")}
+    show = orchestrate._show_for(plan, at)
+    return {"key": show.get("window", ""), "format": show.get("format", "")}
+
+
+def allowed_break_types(formats_cfg: dict | None, plan: dict,
+                        truth_state: dict | None, slot: datetime,
+                        now: datetime, conf: dict) -> set:
+    """Break-Typen, die die Show am Slot erlaubt (M0.5.2d).
+
+    Kaskade (Jakobs Regel: grundsaezlich ALLE Typen, ausgenommen nur,
+    was die Show explizit anders sagt):
+      1. format.breaks in formats.yaml (breaks: [] = komplett
+         unmoderiert, breaks: [outro] = nur Stunden-Wrapup)
+      2. sonst station default_breaks (Standard: alle drei)
+      3. ohne aufloesbare Show: alte Quiet-Hours-Uhrregel als Fallback
+    """
+    win = _slot_window(plan, truth_state, slot, now)
+    fkey = win.get("format") or ""
+    fmt = ((formats_cfg or {}).get("formats") or {}).get(fkey) or {}
+    breaks = fmt.get("breaks")
+    if breaks is not None:
+        out = {t for t in BREAK_TYPES if t in breaks}
+        if len(out) != len(breaks):
+            log.warning("Show %s: unbekannte Break-Typen in breaks (%s), "
+                        "erlaubt bleiben %s", fkey, breaks, sorted(out))
+        return out
+    if not fkey:
+        # Keine Show aufgeloest (Luecke/alt): Uhr-Fallback
+        if slot.hour in conf["quiet"]:
+            return {"outro"}
+        return set(conf["default_breaks"])
+    return set(conf["default_breaks"])
 
 
 # ---------------------------------------------------------------- Slots
@@ -71,41 +142,83 @@ def _next_slot(now: datetime, minute: int) -> datetime:
     return (now + timedelta(minutes=delta)).replace(second=0, microsecond=0)
 
 
-def due_render(now: datetime, conf: dict,
-               has_marker) -> list[tuple[str, datetime]]:
-    """Slots, deren Clip JETZT gerendert werden muss (Lead-Fenster).
+def due_render(now: datetime, conf: dict, has_marker,
+               allowed=None,
+               remaining_fn=None) -> list[tuple[str, datetime]]:
+    """Slots, deren Clip JETZT gerendert werden muss.
 
     has_marker(btype, slot_dt) -> True = schon gerendert/gescheitert.
-    Late-Night-Quiet: in quiet_hours nur outro.
+    allowed(btype, slot_dt) -> False = Show-Politik schliesst den Typ
+    aus (M0.5.2d); ohne Callback bleibt die alte Uhr-Logik.
+    remaining_fn() -> Restlaufzeit des REAL laufenden Tracks (s) oder
+    None.
+
+    ALBUM-DISZIPLIN (M0.5.2d): Ein Break-Clip laeuft ohnehin erst am
+    Song-Rand (breaks-Queue, track_sensitive). Laeuft ein langer
+    Track, wird der Render ZURUECKGESTELLT, bis sein Ende in den Lead
+    rueckt - der Kontext (Teaser, gesprochene Zeit) bleibt dann frisch
+    zum echten Air-Moment statt minutenalt. Der Slot bleibt faellig:
+    Das Nachzieh-Fenster (max_defer_min) holt ihn nach, sobald der
+    Song-Rand nah ist. Nachweis der Legitimitaet im Nachzieh-Fenster:
+    Der Track muss durchs GESAMTE Lead-Fenster gelaufen sein
+    (Restlaufzeit am Slot > Lead), sonst hatte das Lead-Fenster seine
+    Chance und der Slot bleibt verworfen (alte Semantik).
     """
     out = []
     for btype, minute in conf["breaks"].items():
-        slot = _next_slot(now, minute)
+        rem = remaining_fn() if remaining_fn else None
+        # 1) Lead-Fenster vor dem Slot (Normalfall)
         future = (minute - now.minute) % 60
-        if not (0 < future <= conf["lead"]):
-            continue
-        if slot.hour in conf["quiet"] and btype != "outro":
-            continue
-        if has_marker(btype, slot):
-            continue
-        out.append((btype, slot))
+        if 0 < future <= conf["lead"]:
+            slot = _next_slot(now, minute)
+            if (not has_marker(btype, slot)
+                    and not (slot.hour in conf["quiet"]
+                             and btype != "outro")
+                    and (allowed is None or allowed(btype, slot))
+                    and not (rem is not None
+                             and rem > conf["lead"] * 60)):
+                out.append((btype, slot))
+        # 2) Nachzieh-Fenster: Slot vorbei, aber wegen Album-Deferral
+        #    nie gerendert
+        past = (now.minute - minute) % 60
+        if 0 <= past <= conf["max_defer_min"]:
+            slot = (now - timedelta(minutes=past)).replace(
+                second=0, microsecond=0)
+            if has_marker(btype, slot):
+                continue
+            if rem is None:
+                continue                     # kein Truth: alte Semantik
+            if rem + past * 60 <= conf["lead"] * 60:
+                continue   # war KEIN Deferral: Lead-Fenster hatte Chance
+            if rem > conf["lead"] * 60:
+                continue   # Song-Rand noch zu weit weg
+            if slot.hour in conf["quiet"] and btype != "outro":
+                continue
+            if allowed is not None and not allowed(btype, slot):
+                continue
+            out.append((btype, slot))
     return out
 
 
 def due_push(now: datetime, conf: dict,
              get_marker) -> list[tuple[str, datetime, dict]]:
     """Gerenderte Clips, die JETZT in die Break-Queue gehoeren (Slot-Treffer
-    plus Grace-Fenster fuer versetzte Ticks)."""
+    plus Grace-Fenster fuer versetzte Ticks). Album-Deferrals (M0.5.2d,
+    Marker-Flag deferred) duerfen bis max_defer_min nachschieben - der
+    Clip laeuft ja erst am Song-Rand, der hinter dem Slot liegt."""
     out = []
     for btype, minute in conf["breaks"].items():
         past = (now.minute - minute) % 60
-        if past > conf["grace"]:
+        if past > conf["max_defer_min"]:
             continue
         slot = (now - timedelta(minutes=past)).replace(second=0, microsecond=0)
         marker = get_marker(btype, slot)
-        if marker and marker.get("status") == "rendered" and not marker.get(
-                "pushed"):
-            out.append((btype, slot, marker))
+        if not (marker and marker.get("status") == "rendered"
+                and not marker.get("pushed")):
+            continue
+        if past > conf["grace"] and not marker.get("deferred"):
+            continue
+        out.append((btype, slot, marker))
     return out
 
 
@@ -395,8 +508,49 @@ def push_break(marker: dict) -> None:
 
 # ---------------------------------------------------------------- Tick
 
+def _push_break_now(btype: str, slot: datetime, marker: dict,
+                    state_dir: str, truth_state: dict | None,
+                    now: datetime | None = None) -> bool:
+    """Guard-beruecksichtigter Push eines Break-Clips (M0.5.2d).
+
+    Fuehrt den M0.5.2c6-Stacking-Guard und die Push-Buchhaltung an
+    EINEM Ort zusammen: Der normale Slot-Push und der sofortige Push
+    nach einem Album-Deferral-Nachzug laufen identisch. Rueckgabe
+    False = zurueckgehalten oder fehlgeschlagen (der Aufrufer entscheidet
+    ueber Retry und Verfall).
+
+    Guard-Obergrenze ist max(slot, now): Beim Album-Nachzug liegen die
+    Slots NICHT in Push-Reihenfolge (outro 14:57 wird nach intro 15:03
+    gepusht) - mit slot als Obergrenze wuerde der Guard den frischen
+    Intro-Push uebersehen und beide Clips stapeln lassen.
+    """
+    pos_now = (truth_state or {}).get("position")
+    last = last_pushed_break(state_dir,
+                             max(slot, now) if now is not None else slot)
+    if (pos_now is not None and last is not None
+            and last.get("pos_at_push") == pos_now):
+        log.info("Push %s %s zurueckgehalten: Break-Clip %s (%s) haengt "
+                 "noch in der Queue (Position %d spielt noch)",
+                 btype, slot, last.get("type"), last.get("slot"), pos_now)
+        return False
+    try:
+        push_break(marker)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Push %s %s fehlgeschlagen (%s), retry naechster "
+                    "Tick", btype, slot, exc)
+        return False
+    marker["pushed"] = True
+    marker["pushed_at"] = orchestrate._vienna(datetime.now()).isoformat()
+    marker["pos_at_push"] = pos_now
+    write_marker(state_dir, btype, slot, marker)
+    log.info("Host-Break %s %s on air via Queue (%.1f s)", btype, slot,
+             marker.get("duration_s", 0.0))
+    return True
+
+
 def voice_tick(now: datetime, station_cfg: dict, state_dir: str,
-               onair_dir: str, ledger) -> None:
+               onair_dir: str, ledger,
+               formats_cfg: dict | None = None) -> None:
     """Minuten-Job fuer main.py: faellige Pushes und Renders abarbeiten.
 
     M0.5.2c5: PUSHES ZUERST. On air (17.12. 20:57) blockierte das
@@ -413,6 +567,14 @@ def voice_tick(now: datetime, station_cfg: dict, state_dir: str,
     daran, dass die Truth-Position seit seinem Push unveraendert ist =
     derselbe Song laeuft noch). Sonst spielen beide Clips beim Song-
     Ende hintereinander weg.
+
+    M0.5.2d: SHOW-POLITIK + ALBUM-DISZIPLIN. Die erlaubten Break-Typen
+    kommen aus der SHOW (formats.yaml, format.breaks), nicht mehr aus
+    der Uhr: Jede Tageszeit bekommt grundsaetzlich alle Break-Typen,
+    nur Shows koennen selbst ausnehmen (overnight_flow: [], Late-Night:
+    [outro]). Lange Tracks verschieben Renders an den Song-Rand
+    (frischer Kontext zum echten Air-Moment), verfallene Clips werden
+    explizit markiert statt still fallengelassen.
     """
     from src import schedule
     from src import truth as truthmod
@@ -420,40 +582,28 @@ def voice_tick(now: datetime, station_cfg: dict, state_dir: str,
     conf = voice_conf(station_cfg)
     truth_state = truthmod.load_truth(state_dir)
 
-    # 1) Pushes im Slot/Grace-Fenster (dringend: JETZT faellig)
+    # 1) Pushes im Slot/Grace-Fenster (dringend: JETZT faellig).
+    #    Stacking-Guard (M0.5.2c6) sitzt in _push_break_now: Laeuft noch
+    #    derselbe Song wie beim Push des letzten Clips (Truth-Position
+    #    unveraendert), haengt jener Clip noch in der Queue - der neue
+    #    bleibt zurueck, bis das Push-Fenster ablaeuft. Dann verfaellt
+    #    er seit M0.5.2d EXPLIZIT (Marker skipped + Log statt still):
+    #    Der letzte Clip hat den Stoff ohnehin angesagt.
     for btype, slot, marker in due_push(
             now, conf, lambda t, s: read_marker(state_dir, t, s)):
-        # Stacking-Guard (M0.5.2c6): Laeuft noch derselbe Song wie beim
-        # Push des letzten Clips (Truth-Position unveraendert), haengt
-        # jener Clip noch in der Queue und war noch nicht on air. Ein
-        # weiterer Push wuerde beide Clips direkt hintereinander weg-
-        # spielen, sobald der Song endet (on air 17.12.: Outro 20:58 +
-        # Intro 21:03 hinter einem 13-Minuten-Song). Zurueckhalten =
-        # Marker unangetastet, der naechste Tick probiert es erneut,
-        # bis das Grace-Fenster ablaeuft (dann faellt der Clip still,
-        # der letzte Clip hat den Stoff ohnehin angesagt).
-        pos_now = (truth_state or {}).get("position")
-        last = last_pushed_break(state_dir, slot)
-        if (pos_now is not None and last is not None
-                and last.get("pos_at_push") == pos_now):
-            log.info("Push %s %s zurueckgehalten: Break-Clip %s (%s) haengt "
-                     "noch in der Queue (Position %d spielt noch)",
-                     btype, slot, last.get("type"), last.get("slot"),
-                     pos_now)
+        past = (now - slot).total_seconds() / 60.0
+        window = (conf["max_defer_min"] if marker.get("deferred")
+                  else conf["grace"])
+        if _push_break_now(btype, slot, marker, state_dir, truth_state,
+                           now=now):
             continue
-        try:
-            push_break(marker)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Push %s %s fehlgeschlagen (%s), retry naechster "
-                        "Tick", btype, slot, exc)
-            continue
-        marker["pushed"] = True
-        marker["pushed_at"] = orchestrate._vienna(
-            datetime.now()).isoformat()
-        marker["pos_at_push"] = pos_now
-        write_marker(state_dir, btype, slot, marker)
-        log.info("Host-Break %s %s on air via Queue (%.1f s)", btype, slot,
-                 marker.get("duration_s", 0.0))
+        if past >= window:
+            marker["status"] = "skipped"
+            write_marker(state_dir, btype, slot, marker)
+            log.info("Break %s %s verfallen: Push-Fenster (%d min) "
+                     "abgelaufen, Clip kam nicht mehr on air",
+                     btype, slot, window)
+        continue
 
     # 2) Renders im Lead-Fenster (Plan des laufenden Sende-Tags)
     day = orchestrate.sende_day(now)
@@ -463,9 +613,46 @@ def voice_tick(now: datetime, station_cfg: dict, state_dir: str,
         return
     recent = ledger.recent_lines(12) if hasattr(ledger, "recent_lines") else []
     digest = ledger.digest()
+
+    def allowed(btype: str, slot: datetime) -> bool:
+        """Show-Politik (M0.5.2d): format.breaks in formats.yaml
+        entscheidet, nicht die Uhr."""
+        types = allowed_break_types(formats_cfg, plan, truth_state,
+                                    slot, now, conf)
+        if btype in types:
+            return True
+        fut = (slot.minute - now.minute) % 60
+        if fut == conf["lead"]:        # erster faelliger Tick: einmal INFO
+            log.info("Break %s %s von der Show-Politik ausgeschlossen "
+                     "(Show: %s)", btype, slot,
+                     _slot_window(plan, truth_state, slot, now).get("format")
+                     or "?")
+        else:
+            log.debug("Break %s %s von der Show-Politik ausgeschlossen",
+                       btype, slot)
+        return False
+
+    flat = orchestrate._flatten(plan)
+
+    def remaining_fn() -> float | None:
+        return truthmod.remaining_s(flat, truth_state, now)
+
     for btype, slot in due_render(now, conf,
-                                  lambda t, s: read_marker(state_dir, t, s)):
-        ctx = context_for_break(plan, slot, btype, digest,
+                                  lambda t, s: read_marker(state_dir, t, s),
+                                  allowed=allowed,
+                                  remaining_fn=remaining_fn):
+        late = now > slot
+        rem = remaining_fn()
+        if late:
+            log.info("Album-Deferral: Break %s %s am Song-Rand nachgezogen",
+                     btype, slot)
+        # Kontext-Zeitpunkt: Beim nachgezogenen Clip der echte Air-Moment
+        # (Song-Rand = now + Restlaufzeit), sonst der Slot selbst. So
+        # sagt der Clip Uhrzeit/Teaser des Moments, in dem er WIRKLICH
+        # laeuft, statt der Slot-Zeit von vor zehn Minuten.
+        at = (now + timedelta(seconds=rem)) if (late and rem is not None) \
+            else slot
+        ctx = context_for_break(plan, at, btype, digest,
                                 truth_state=truth_state, now=now)
         ctx["station_name"] = persona.speakable_station_name(station_cfg)
         try:
@@ -479,6 +666,14 @@ def voice_tick(now: datetime, station_cfg: dict, state_dir: str,
             write_marker(state_dir, btype, slot,
                          {"status": "failed", "type": btype,
                           "slot": slot.isoformat(), "pushed": False})
-        else:
-            write_marker(state_dir, btype, slot, marker)
-            recent.insert(0, marker["text"])
+            continue
+        write_marker(state_dir, btype, slot, marker)
+        recent.insert(0, marker["text"])
+        if late:
+            # Nachgezogener Clip: sofort in die Queue (mit Guard). Haelt
+            # der Guard oder schlaegt der Push fehl, uebernimmt due_push
+            # im Nachzieh-Fenster (Marker-Flag deferred).
+            marker["deferred"] = True
+            if not _push_break_now(btype, slot, marker, state_dir,
+                                   truth_state, now=now):
+                write_marker(state_dir, btype, slot, marker)

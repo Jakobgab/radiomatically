@@ -162,14 +162,19 @@ def voice_job():
     """Jede Minute: faellige Host-Breaks rendern/pushen (M0.5.2, SPEC 1.1).
 
     3 Breaks pro Stunde (intro/backannounce/outro), Lead-Fenster rendert
-    vor dem Slot, Push im Slot + Grace. Fehler = Logs, Musik laeuft
-    weiter. Tier B gegen vm-intelligence ist teuer (~70 s Gemma-Swap +
-    ~30-60 s TTS), deshalb sequentiell im Tick, nie parallel.
+    vor dem Slot, Push im Slot + Grace. Show-Politik + Album-Disziplin
+    (M0.5.2d): Die erlaubten Typen kommen aus format.breaks (formats.
+    yaml), lange Tracks verschieben Renders an den Song-Rand. Fehler =
+    Logs, Musik laeuft weiter. Tier B gegen vm-intelligence ist teuer
+    (~70 s Gemma-Swap + ~30-60 s TTS), deshalb sequentiell im Tick, nie
+    parallel.
     """
     from src import voice
     try:
-        voice.voice_tick(datetime.now(TZ), _conf()["station"],
-                         S.STATE_DIR, S.ONAIR_DIR, _ledger())
+        conf = _conf()
+        voice.voice_tick(datetime.now(TZ), conf["station"],
+                         S.STATE_DIR, S.ONAIR_DIR, _ledger(),
+                         formats_cfg=conf["formats"])
     except Exception as exc:  # noqa: BLE001 - Musik laeuft weiter
         log.warning("Voice-Tick fehlerhaft: %s", exc)
 
@@ -187,8 +192,10 @@ def news_job():
     """
     from src import news
     try:
-        news.news_tick(datetime.now(TZ), _conf()["station"],
-                        S.STATE_DIR, S.ONAIR_DIR, _ledger())
+        conf = _conf()
+        news.news_tick(datetime.now(TZ), conf["station"],
+                        S.STATE_DIR, S.ONAIR_DIR, _ledger(),
+                        formats_cfg=conf["formats"])
     except Exception as exc:  # noqa: BLE001 - Musik laeuft weiter
         log.warning("News-Tick fehlerhaft: %s", exc)
 

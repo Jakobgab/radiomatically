@@ -419,3 +419,66 @@ class TestJump(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPosAtAndRemainingS(unittest.TestCase):
+    """M0.5.2d: pos_at bei echtem Positionswechsel + remaining_s als
+    Grundlage der Album-Disziplin (Break/News-Timing am Song-Rand)."""
+
+    def test_pos_at_bei_positionswechsel(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        state = os.path.join(tmp.name, "state")
+        os.makedirs(state)
+        plan = fake_plan()
+
+        def poll(icy_dict, now):
+            return truth.poll(now, plan, icy_dict, state,
+                              os.path.join(tmp.name, "onair"),
+                              settle_s=0.0, skip_fn=lambda: None)
+
+        # Erst-Sync: Position 0 startet (aus Sicht des Polls) jetzt
+        t, _ = poll(icy(0), dt(12, 0))
+        self.assertEqual(t["position"], 0)
+        self.assertEqual(t["pos_at"], dt(12, 0).isoformat())
+        # Wechsel auf Position 1: neue Startzeit
+        t, _ = poll(icy(1), dt(12, 1))
+        self.assertEqual(t["position"], 1)
+        self.assertEqual(t["pos_at"], dt(12, 1).isoformat())
+        # Gleicher Titel nochmal (Poll-Takt): KEIN Positionswechsel,
+        # pos_at bleibt die echte Track-Startzeit
+        t, _ = poll(icy(1), dt(12, 2))
+        self.assertEqual(t["pos_at"], dt(12, 1).isoformat())
+        # remaining_s daraus: Song ist 100 s, 30 s nach Start
+        flat = orchestrate._flatten(plan)
+        self.assertEqual(truth.remaining_s(flat, t, dt(12, 1, 30)),
+                         70.0)
+
+    def test_remaining_s_rest_und_clamp(self):
+        flat = orchestrate._flatten(fake_plan())   # Songs 100 s
+        t = {"position": 0, "pos_at": dt(12, 0).isoformat()}
+        self.assertEqual(truth.remaining_s(flat, t, dt(12, 0, 30)),
+                         70.0)
+        # Poll-Lag (Startzeit aelter als die Dauer): clamp auf 0
+        self.assertEqual(truth.remaining_s(flat, t, dt(12, 5)), 0.0)
+
+    def test_remaining_s_none_faelle(self):
+        flat = orchestrate._flatten(fake_plan())
+        at = dt(12, 0)
+        # keine Position
+        self.assertIsNone(truth.remaining_s(
+            flat, {"pos_at": at.isoformat()}, at))
+        # Position ausserhalb des Plans
+        self.assertIsNone(truth.remaining_s(
+            flat, {"position": 99, "pos_at": at.isoformat()}, at))
+        # kein pos_at (truth.json von vor M0.5.2d)
+        self.assertIsNone(truth.remaining_s(flat, {"position": 0}, at))
+        # kaputtes pos_at
+        self.assertIsNone(truth.remaining_s(
+            flat, {"position": 0, "pos_at": "kein-datum"}, at))
+        # keine Trackdauer im Plan
+        duer = [(at, at, {"duration_s": 0}, {})]
+        self.assertIsNone(truth.remaining_s(
+            duer, {"position": 0, "pos_at": at.isoformat()}, at))
+        # None statt Truth
+        self.assertIsNone(truth.remaining_s(flat, None, at))

@@ -46,6 +46,7 @@ NEWS_MIN_CHARS = 150       # Zeit-Check + 3-4 Kurzmeldungen
 NEWS_MAX_CHARS = 900       # ~42-50 s Sprache (SPEC 4.4)
 NEWS_CLIP_MIN_S = 15.0
 NEWS_CLIP_MAX_S = 75.0
+NEWS_BOUNDARY_EPS_S = 45   # Restlaufzeit darunter: exakter Push (SPEC 1.1)
 FEED_TIMEOUT_S = 15
 FEED_UA = ("radiomatically/0.5 (+homelab radio; "
            "github.com/Jakobgab/radiomatically)")
@@ -78,6 +79,9 @@ def news_conf(station_cfg: dict | None) -> dict:
         "hours": set(range(min(first, last), max(first, last) + 1)),
         "max_chars": int(news.get("max_chars", NEWS_MAX_CHARS)),
         "num_items": int(news.get("num_items") or S.NEWS_NUM_ITEMS),
+        # M0.5.2d: Album-Schonung - nur Shows mit news_defer: true
+        # (formats.yaml). Restlaufzeit des Tracks entscheidet am Push.
+        "album_defer_max_s": int(news.get("album_defer_max_s", 300)),
     }
 
 
@@ -326,21 +330,71 @@ def render_news(slot: datetime, ctx: dict, recent_lines: list[str],
             "duration_s": round(dur, 1), "pushed": False}
 
 
-def push_news(marker: dict) -> None:
-    """Clip in die News-Queue (track_sensitive=false: unterbricht exakt)."""
+def push_news(marker: dict, queue_id: str = "news") -> None:
+    """Clip in eine Voice-Queue (news = unterbricht exakt; M0.5.2d:
+    queue_id="breaks" fuer die Album-Schonung - track_sensitive, die
+    News laufen dann am Song-Rand statt mitten in den Epik)."""
     from src import queue
-    queue.push_clip(marker["clip"], queue_id="news")
+    queue.push_clip(marker["clip"], queue_id=queue_id)
+
+
+def news_track_protection(now: datetime, formats_cfg: dict | None,
+                          state_dir: str, conf: dict) -> tuple[str, float]:
+    """Album-Schonung fuer den News-Push (M0.5.2d).
+
+    Nur Shows mit news_defer: true in formats.yaml (Album-/Progshows)
+    und nur mit bekannter Restlaufzeit des laufenden Tracks:
+      "exact"  Restlaufzeit <= 45 s oder keine Truth: exakter Push
+               (SPEC 1.1 - News treffen die volle Stunde)
+      "defer"  Rest <= album_defer_max_s: Push in die BREAKS-Queue
+               (track_sensitive) - die News laufen am Song-Rand,
+               maximal album_defer_max_s spaeter, OHNE den Epik
+               anzuschneiden
+      "skip"   Rest laenger: diese Stunde ohne News (SPEC 0: Fehler =
+               Musik laeuft weiter - lieber keine News als 15 Minuten
+               mitten in "Echoes" schneiden)
+    Standard-Verhalten ohne Flag/Truth/Plan bleibt exakt.
+    """
+    if not formats_cfg:
+        return "exact", 0.0
+    from src import orchestrate, schedule, voice as voicemod
+    from src import truth as truthmod
+    day = orchestrate.sende_day(now)
+    plan = schedule.load_plan(state_dir, day)
+    if not plan:
+        return "exact", 0.0
+    truth_state = truthmod.load_truth(state_dir)
+    flat = orchestrate._flatten(plan)
+    remaining = truthmod.remaining_s(flat, truth_state, now)
+    if remaining is None:
+        return "exact", 0.0
+    win = voicemod._slot_window(plan, truth_state, now, now)
+    fmt = ((formats_cfg.get("formats") or {}).get(win.get("format"))
+           or {})
+    if not fmt.get("news_defer"):
+        return "exact", 0.0
+    if remaining <= NEWS_BOUNDARY_EPS_S:
+        return "exact", 0.0
+    if remaining <= conf["album_defer_max_s"]:
+        return "defer", remaining
+    return "skip", remaining
 
 
 # ---------------------------------------------------------------- Tick
 
 def news_tick(now: datetime, station_cfg: dict, state_dir: str,
-              onair_dir: str, ledger, fetcher=None) -> None:
+              onair_dir: str, ledger, fetcher=None,
+              formats_cfg: dict | None = None) -> None:
     """Minuten-Job fuer main.py: faellige Pushes und Renders abarbeiten.
 
     PUSHES ZUERST (M0.5.2c5-Lektion): Der Push kostet Millisekunden und
     darf nie hinter einen teuren Render ruecken. Renders brauchen keine
     Plan-Datei - News laufen auch ohne gebauten Musiktag.
+
+    M0.5.2d: ALBUM-SCHONUNG. Shows mit news_defer: true (formats.yaml)
+    muessen die vollen Stunden nicht mitten in einen langen Track
+    schneiden: news_track_protection() entscheidet am Push zwischen
+    exakt (Standard, SPEC 1.1), Song-Rand (breaks-Queue) und Skip.
     """
     now = orchestrate._vienna(now)
     conf = news_conf(station_cfg)
@@ -349,8 +403,18 @@ def news_tick(now: datetime, station_cfg: dict, state_dir: str,
     # 1) Push im Slot/Grace-Fenster (dringend: JETZT faellig)
     for slot, marker in due_news_push(
             now, conf, lambda s: voice.read_marker(state_dir, NEWS_TYPE, s)):
+        mode, rem = news_track_protection(now, formats_cfg, state_dir, conf)
+        if mode == "skip":
+            # M0.5.2d: Der Epik laeuft noch zu lang - diese Stunde ohne
+            # News, statt 15 Minuten mitten in den Track zu schneiden.
+            log.info("News %s uebersprungen (Album-Schonung): Track "
+                     "laeuft noch %.0f s", slot, rem)
+            marker["status"] = "skipped"
+            voice.write_marker(state_dir, NEWS_TYPE, slot, marker)
+            continue
+        queue_id = "breaks" if mode == "defer" else "news"
         try:
-            push_news(marker)
+            push_news(marker, queue_id=queue_id)
         except Exception as exc:  # noqa: BLE001 - retry naechster Tick
             log.warning("News-Push %s fehlgeschlagen (%s), retry naechster "
                         "Tick", slot, exc)
@@ -358,9 +422,16 @@ def news_tick(now: datetime, station_cfg: dict, state_dir: str,
         marker["pushed"] = True
         marker["pushed_at"] = orchestrate._vienna(
             datetime.now()).isoformat()
-        voice.write_marker(state_dir, NEWS_TYPE, slot, marker)
-        log.info("News %s on air via Queue (%.1f s)", slot,
-                 marker.get("duration_s", 0.0))
+        if mode == "defer":
+            marker["deferred_queue"] = queue_id
+            voice.write_marker(state_dir, NEWS_TYPE, slot, marker)
+            log.info("News %s auf den Album-Rand verschoben (Track laeuft "
+                     "noch %.0f s, breaks-Queue, am Song-Rand on air)",
+                     slot, rem)
+        else:
+            voice.write_marker(state_dir, NEWS_TYPE, slot, marker)
+            log.info("News %s on air via Queue (%.1f s)", slot,
+                     marker.get("duration_s", 0.0))
 
     # 2) Render im Lead-Fenster (RSS holen, Gemma schreiben, S2 sprechen)
     for slot in due_news_render(

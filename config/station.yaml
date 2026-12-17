@@ -20,13 +20,21 @@ news:                      # Nachrichten (M0.5.3); Slot = hour_anchors.news_at
   last_hour: 23            # (quiet_hours der Breaks betreffen News nicht)
   push_grace_min: 3        # Push-Nachholfenster, falls der Tick rueckt
   max_chars: 900           # ~42-50 s Sprache (SPEC 4.4)
+  album_defer_max_s: 300   # M0.5.2d: Album-Schonung - NUR Shows mit news_defer
+                           # in formats.yaml: laeuft der Track noch laenger als
+                           # dieser Wert, entfaellt die Stunde (Skip); laeuft er
+                           # noch <= 300 s, warten die News am Song-Rand
 
 
 voice:                    # Host-Breaks (SPEC 1.1, M0.5.2)
   breaks: {intro: 3, backannounce: 25, outro: 57}   # Minute je Typ
+  default_breaks: [intro, backannounce, outro]  # M0.5.2d: fuer Shows ohne eigene breaks-Liste
+                           # in formats.yaml - grundsaetzlich ALLE Typen, nur Shows nehmen aus
   render_lead_min: 6      # vor dem Slot rendern (Gemma ~25 s + S2 + ffmpeg)
   push_grace_min: 3       # Push-Nachholfenster, falls der Minute-Tick rutscht
-  quiet_hours: [23, 0, 1] # nur outro (Late-Night-Autopilot)
+  max_defer_min: 30        # M0.5.2d: Nachzieh-Fenster fuer Album-Deferrals (langer Track
+                           # schiebt Render/Push an den Song-Rand, spaetestens hier endet es)
+  quiet_hours: [23, 0, 1] # NUR noch Fallback (M0.5.2d), wenn zum Slot keine Show aufloesbar
   max_chars: 320          # Validierungsobergrenze je Zeile
 
 rules:
