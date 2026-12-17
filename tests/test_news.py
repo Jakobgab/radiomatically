@@ -28,6 +28,16 @@ from src import hostlines  # noqa: E402
 from src import ledger as ledgermod  # noqa: E402
 from src import news, persona, voice  # noqa: E402
 
+# NEWS_FEEDS hat KEINEN Code-Default mehr (Jakobs Regel: .env ist die
+# einzige Quelle). Die Tests setzen die Feeds deshalb explizit - genau
+# wie es in Produktion die .env tut.
+TEST_FEEDS = [
+    "https://rss.orf.at/oesterreich.xml",
+    "https://www.tagesschau.de/ausland/europa/index~rss2.xml",
+    "https://www.tagesschau.de/ausland/index~rss2.xml",
+]
+news.S.NEWS_FEEDS = TEST_FEEDS
+
 TZ = ZoneInfo("Europe/Vienna")
 DAY = date(2027, 1, 15)
 
@@ -476,6 +486,37 @@ class TestGemmasLeereAntwort(unittest.TestCase):
                                        "leere LLM-Antwort")):
                 news.news_tick(dt(14, 50), {}, state, onair, ledger)
             self.assertIsNone(voice.read_marker(state, "news", dt(15, 0)))
+
+
+class TestOhneFeedsKonfiguriert(unittest.TestCase):
+    """Jakobs Regel (18.12.): NEWS_FEEDS in .env ist die EINZIGE Quelle,
+    kein Code-Default - ohne Eintrag gibt es keine News."""
+
+    def test_tick_ohne_feeds_kein_marker_kein_fetch(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = os.path.join(d, "state")
+            onair = os.path.join(d, "onair")
+            os.makedirs(state)
+            os.makedirs(onair)
+            ledger = ledgermod.Ledger(os.path.join(state, "ledger.json"))
+            calls = []
+
+            def spy_fetch(urls, n):
+                calls.append(urls)
+                return [("AUSTRIA", "rss.orf.at", ["A"])]
+
+            with mock.patch.object(news.S, "NEWS_FEEDS", []):
+                news.news_tick(dt(14, 50), {}, state, onair, ledger,
+                               fetcher=spy_fetch)
+            # Fetch wird gar nicht erst versucht, kein Marker, kein Push
+            self.assertEqual(calls, [])
+            self.assertIsNone(voice.read_marker(state, "news", dt(15, 0)))
+
+    def test_probe_ohne_feeds_klare_meldung(self):
+        with mock.patch.object(news.S, "NEWS_FEEDS", []):
+            with self.assertRaises(RuntimeError) as cm:
+                news.render_probe({}, now=dt(15, 0))
+        self.assertIn("nicht konfiguriert", str(cm.exception))
 
 
 if __name__ == "__main__":

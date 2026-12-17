@@ -340,6 +340,14 @@ def news_tick(now: datetime, station_cfg: dict, state_dir: str,
     # 2) Render im Lead-Fenster (RSS holen, Gemma schreiben, S2 sprechen)
     for slot in due_news_render(
             now, conf, lambda s: voice.read_marker(state_dir, NEWS_TYPE, s)):
+        if not S.NEWS_FEEDS:
+            # Jakobs Regel (18.12.): NEWS_FEEDS in .env ist die EINZIGE
+            # Quelle, es gibt keinen Code-Default - ohne Eintrag gibt es
+            # keine News. Ein Warn-Log je faelligem Slot reicht (kein
+            # Minuten-Spam, kein Marker, nichts zu pushen).
+            log.warning("News %s uebersprungen: NEWS_FEEDS nicht "
+                        "konfiguriert (.env)", slot)
+            return
         try:
             feed_titles = fetch(S.NEWS_FEEDS, conf["num_items"])
         except Exception as exc:  # noqa: BLE001 - unmarkiert: Retry
@@ -388,6 +396,9 @@ def render_probe(station_cfg: dict | None = None,
     Rueckgabe: (bulletin_text, mp3_pfad).
     """
     from src import audio, tts
+    if not S.NEWS_FEEDS:
+        raise RuntimeError("NEWS_FEEDS nicht konfiguriert (.env) - "
+                           "News sind deaktiviert")
     now = orchestrate._vienna(now or datetime.now())
     conf = news_conf(station_cfg)
     fetch = fetcher or fetch_headlines
