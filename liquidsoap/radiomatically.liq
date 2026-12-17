@@ -9,9 +9,10 @@
 #            Push per Telnet:  breaks.push /onair/<clip>.mp3
 #     news    Nachrichten (M0.5.3). track_sensitive=false: unterbricht
 #            exakt zur vollen Stunde. Push:  news.push /onair/<clip>.mp3
-# - Uebergangsstrategie: Voice vor Musik (fallback). Upgrade-Pfad auf
-#   Ducking (Stimme ueber Musik) weiter unten, sobald die eingesetzte
-#   2.4-Version duck() verifiziert ist.
+# - Uebergangsstrategie: Voice vor Musik (fallback), Break-Segues per
+#   fallback-transitions (M0.5.2b, siehe unten). Talk-over-Bett
+#   (Stimme ueber laufender Musik) waere Stufe 2; duck() existiert in
+#   2.4.x nicht.
 #
 # 2.4-Migration (M0.4.4): crossfade kennt start_next/default/
 # transition_in/transition_out NICHT mehr - der Operator waehlt die
@@ -67,19 +68,42 @@ music = crossfade(
 news   = request.queue(id="news")
 breaks = request.queue(id="breaks")
 
+# Break-Segues (M0.5.2b): Voice blendet kurz ein, das Lied nach der
+# Zeile kommt weich hochgezogen - kein hartes An-/Abschnappen mehr.
+# duck() existiert in 2.4.x NICHT (1.x-Operator, im 2.x-Rewrite
+# gestrichen; gegen Tag v2.4.7 verifiziert). Stattdessen fallback-
+# transitions: die Uebergangsquelle laeuft max. transition_length
+# (Default 5 s), danach uebernimmt sequence-Mechanik den Ziel-Source
+# und laeuft nahtlos weiter (src/libs/switches.liq, operators/switch.ml).
+# Der fade.in-Wrapper wirkt dadurch NUR auf den ersten Track des
+# Uebergangs (die Host-Zeile bzw. das erste Lied danach), nicht auf
+# jeden Song.
+def to_breaks(_, new) =
+  # Host-Zeile sanft einschleifen
+  fade.in(type="sin", duration=0.3, new)
+end
+
+def to_music(_, new) =
+  # Nach der Zeile: Lied weich hochziehen (Radio-Segue)
+  fade.in(type="sin", duration=3., new)
+end
+
 # --------------------------------------------------------- Zusammenschnitt
 # News zuerst (unterbrechen exakt), dann Breaks (wartet den Song ab),
 # dann Musik. Der innere fallback ist track_sensitive=true: waehrend
 # ein Song laeuft, wandert der Break nicht vor ihn, sondern dahinter.
 radio = mksafe(fallback(track_sensitive=false, [
   news,
-  fallback(track_sensitive=true, [breaks, music])
+  fallback(track_sensitive=true,
+           transitions=[to_breaks, to_music],
+           [breaks, music])
 ]))
 
-# Variante B (Upgrade auf Ducking, Radio-Feel: Stimme ueber angespielter
-# Musik). duck() in 2.4: Reihenfolge und Labels beim Aktivieren gegen die
-# Doku pruefen:
-#   radio = duck(sensitivity=0.02, range=0.9, attack=0.2, release=2., breaks, music)
+# Stufe 2 (Talk-over-Bett, Radio-Feel: Stimme ueber angespielter Musik):
+# duck() existiert in 2.4.x NICHT (1.x-Operator, im 2.x-Rewrite gestrichen,
+# gegen Tag v2.4.7 verifiziert). Realisierung waere ein add()-Bett mit per
+# Getter gerampertem amplify auf die Musik + on_track/on_end-Duck am
+# Voice-Clip; erst angehen, wenn Stufe 1 (Segues) on air beurteilt ist.
 
 # ---------------------------------------------------------------- Output
 output.icecast(

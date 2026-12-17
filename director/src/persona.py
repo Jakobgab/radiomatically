@@ -58,12 +58,14 @@ Write ONE short radio line for the next host break.
 
 Time on air: {context['time']}
 Show: {context['show']} ({context['daypart']})
-Coming up next in this show: {_songs(context['upcoming'])}
-The NEXT show after this one: {context['next_show'] or 'the night continues'}
+Opening the NEXT show: {_songs(context['upcoming'])}
+The next show: {context['next_show'] or 'the night continues'}
 
 This is an outro break near the end of the hour: give a quick time \
-check, wrap up the current hour and tease the next show or the next \
-songs.
+check and wrap up the current hour. Then hand over to the next show \
+by name and tease its first songs. The songs listed above ARE the \
+opening songs of that next show - present them as its start, NOT as \
+songs before it.
 
 {context['ledger_digest']}
 
