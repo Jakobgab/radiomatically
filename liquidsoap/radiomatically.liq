@@ -28,7 +28,7 @@ settings.server.telnet.port := 1234
 # ---------------------------------------------------------------- Env
 
 def getenv_or(key, default) =
-  v = getenv(default, key)
+  v = environment.get(default=default, key)
   if v == "" then
     default
   else
@@ -37,8 +37,9 @@ def getenv_or(key, default) =
 end
 
 # ---------------------------------------------------------------- Musik
-# mode="watch": Director ueberschreibt die Datei, Liquidsoap laedt neu.
-music = playlist(mode="watch", "/onair/playlist.m3u")
+# reload_mode="watch": Director ueberschreibt die Datei, Liquidsoap laedt neu.
+# mode="normal": Reihenfolge wie in der M3U (der Director sequenziert den Sende-Tag).
+music = playlist(mode="normal", reload_mode="watch", "/onair/playlist.m3u")
 # mksafe: bei leerer/fehlerhafter Playlist stille Sicherheit statt Absturz
 music = mksafe(music)
 
@@ -58,7 +59,10 @@ voice = request.queue(id="voice")
 
 # --------------------------------------------------------- Zusammenschnitt
 # Variante A (aktiv, garantiert kompatibel): Voice unterbricht die Musik.
-radio = fallback(track_sensitive=false, [voice, music])
+# request.queue ist in 2.4 fallible (leere Queue = keine Quelle), damit ist der
+# ganze fallback fallible - output.icecast verlangt aber infallible. mksafe drumrum
+# ist reine Typ-Absicherung: music ist schon mksafe'd, der fallback ist nie down.
+radio = mksafe(fallback(track_sensitive=false, [voice, music]))
 
 # Variante B (Upgrade auf Ducking, Radio-Feel: Stimme ueber angespielter
 # Musik). duck() in 2.4: Reihenfolge und Labels beim Aktivieren gegen die
