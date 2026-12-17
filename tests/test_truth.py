@@ -113,13 +113,18 @@ class TestPoll(unittest.TestCase):
         os.makedirs(self.onair, exist_ok=True)
         self.plan = fake_plan()
         self.now = dt(12, 0)
+        self.skips = []
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def _poll(self, icy_dict, now=None, plan=None):
         return truth.poll(now or self.now, plan or self.plan, icy_dict,
-                          self.state, self.onair)
+                          self.state, self.onair, settle_s=0.0,
+                          skip_fn=self._skip)
+
+    def _skip(self):
+        self.skips.append("music.skip")
 
     def _advance_to(self, pos, now=None):
         """Position 0..pos durchpollen (Erst-Sync + Vorwaerts)."""
@@ -157,38 +162,61 @@ class TestPoll(unittest.TestCase):
         t, ev = self._poll({"title": None, "error": "kein Mount"})
         self.assertEqual(t["position"], 2)
 
-    def test_neustart_erkannt_m3u_geschnitten(self):
+    def test_neustart_snappt_an_die_plan_uhr(self):
         self._advance_to(9)
-        # Liquidsoap-Neustart: Titel von Position 0, Truth frisch
+        # Liquidsoap-Neustart: Titel von Position 0. Plan-Uhr sagt um
+        # 12:00: Position 29 (Block 11:27). Sprung dorthin + Skip.
         t, ev = self._poll(icy(0))
         self.assertTrue(any("NEUSTART" in e for e in ev))
-        self.assertEqual(t["position"], 9)   # bleibt, kein Ruecksprung
+        self.assertTrue(any("Plan-Uhr-Position 29" in e for e in ev))
+        self.assertEqual(self.skips, ["music.skip"])
+        self.assertEqual(t["position"], 28)   # Sprung-Ziel - 1
         self.assertIn("hold_until", t)
         with open(os.path.join(self.onair, "playlist.m3u"),
                   encoding="utf-8") as f:
             lines = f.read().splitlines()
         self.assertEqual(lines[0], "#EXTM3U")
-        self.assertEqual(lines[1], "/music/s10.mp3")   # ab Position 10
-        self.assertEqual(len(lines), 1 + 30)          # Songs 10..39
-        # Hold: weiterer Ruecksprung wird ignoriert
+        self.assertEqual(lines[1], "/music/s29.mp3")   # ab Plan-Position 29
+        self.assertEqual(len(lines), 1 + 11)          # Songs 29..39
+        # Hold: weiterer Ruecksprung wird ignoriert (kein 2. Schnitt)
         t, ev = self._poll(icy(1))
-        self.assertEqual(t["position"], 9)
-        # Fortsetzung: Songs[10] matcht vorwaerts
-        t, ev = self._poll(icy(10))
-        self.assertEqual(t["position"], 10)
+        self.assertEqual(t["position"], 28)
+        self.assertTrue(any("Hold" in e for e in ev))
+        # Fortsetzung: der Plan-Song laeuft und matcht vorwaerts
+        t, ev = self._poll(icy(29))
+        self.assertEqual(t["position"], 29)
 
-    def test_veraltete_truth_resync_ohne_schnitt(self):
+    def test_plan_position_wird_gespeichert(self):
+        self._advance_to(9)
+        t, ev = self._poll(icy(10))
+        # Plan-Uhr um 12:00 = Position 29, Ist 10 -> 19 voraus
+        self.assertEqual(t["plan_position"], 29)
+
+    def test_ruecksprung_tagesende_ohne_schnitt(self):
+        self._advance_to(38)
+        m3u = os.path.join(self.onair, "playlist.m3u")
+        with open(m3u, "w", encoding="utf-8") as f:
+            f.write("#EXTM3U\n/altes-lied.mp3\n")
+        # Loop am Tagesende: Treffer weit zurueck, aber hinter Plan-Uhr-
+        # Position 39 (13:55) bleibt nur 1 Song -> Guard, kein Schnitt
+        t, ev = self._poll(icy(0), now=dt(13, 55))
+        self.assertEqual(t["position"], 0)   # folgt der Realitaet
+        self.assertTrue(any("ohne Schnitt" in e for e in ev))
+        with open(m3u, encoding="utf-8") as f:
+            self.assertIn("altes-lied", f.read())   # NICHT geschnitten
+
+    def test_ruecksprung_voraus_ohne_schnitt(self):
         self._advance_to(9)
         m3u = os.path.join(self.onair, "playlist.m3u")
         with open(m3u, "w", encoding="utf-8") as f:
             f.write("#EXTM3U\n/altes-lied.mp3\n")
-        t = truth.load_truth(self.state)
-        t["updated"] = dt(10, 0).isoformat()   # vor 2 h
-        truth.save_truth(self.state, t)
-        t, ev = self._poll(icy(0), now=dt(12, 0))
-        self.assertEqual(t["position"], 0)      # Realitaet angenommen
+        # Replay-Treffer liegt VOR der Plan-Uhr-Position (06:06 ->
+        # Plan 0): kein rueckwaerts-Sprung noetig, Realitaet folgen
+        t, ev = self._poll(icy(0), now=dt(6, 6))
+        self.assertEqual(t["position"], 0)
+        self.assertTrue(any("ohne Schnitt" in e for e in ev))
         with open(m3u, encoding="utf-8") as f:
-            self.assertIn("altes-lied", f.read())   # NICHT geschnitten
+            self.assertIn("altes-lied", f.read())
 
     def test_tagwechsel_resettet(self):
         self._advance_to(5)

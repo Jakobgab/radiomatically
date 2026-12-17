@@ -444,6 +444,13 @@ def cmd_truth(args) -> int:
         print("ICY zuletzt:", t["title"])
     if t.get("updated"):
         print("Stand:", t["updated"])
+    if t.get("plan_position") is not None:
+        delta = (pos - t["plan_position"]) if pos is not None else None
+        lag = ("auf der Uhr" if delta == 0 else
+               f"{delta} Songs voraus" if (delta or 0) > 0 else
+               f"{-delta} Songs dahinter")
+        print(f"Plan-Uhr: Position {t['plan_position']}"
+              + (f" (Ist: {lag})" if delta is not None else ""))
     if pos is not None and flat and 0 <= pos < len(flat):
         for k, (_t0, _t1, s, _w) in enumerate(flat[pos:pos + 4]):
             mark = "laeuft" if k == 0 else f"next +{k}"

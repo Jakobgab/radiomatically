@@ -14,10 +14,21 @@ Loesung: Liquidsoap sagt via Icecast-ICY, was WIRKLICH laeuft. Der
 Director pollt den Titel (wie die WebUI, src/webui.py), matchet ihn
 gegen die flache Tages-Sequenz (= M3U-Reihenfolge, orchestrate._flatten)
 und trackt so die reale Position. Daraus: Next-up, Show und Break-
-Kontext. Und: Ein Ruecksprung der Position = Liquidsoap-Neustart ->
-die M3U wird hinter der letzten bekannten Position neu geschnitten,
-der watch-Reload zieht sie, der unterbrochene Tag laeuft ab dort
-weiter (statt wieder von vorne).
+Kontext.
+
+M0.5.2c3 (Plan-Uhr-Disziplin): Zu jeder Zeit wird ZUSAETZLIE die
+Plan-Uhr-Position berechnet (truth.plan_position): der Index, an dem
+das Playout waere, wenn der Tag seit 02:00 planmaessig liefe - "die
+Position, an der man aktuell waere, wenn das Programm bis zur aktuellen
+Stelle der Stunde planmaessig abgespielt haette". Ein Ruecksprung der
+realen Position (Liquidsoap-Neustart, Replay, Tagesende-Loop) heilt
+jetzt nicht mehr nur "hinter der letzten Position weiter", sondern
+springt direkt an die Plan-Uhr-Position JETZT (M3U-Schnitt hinter dem
+Plan-Song + music.skip): Der Sender steht wieder auf der Uhr, der
+lauffende Fehl-Song wird sofort abgeschnitten. Vorauslaufende Drift
+(Crossfade-Überlappungen + unterfuellte Bloecke lassen das Playout
+minutenweise vorauslaufen) kann niemand zurueckspulen - sie wird nur
+gemessen (delta in truth.json / directorctl truth).
 
 Eigenschaften, die man wissen sollte:
 
@@ -27,8 +38,8 @@ Eigenschaften, die man wissen sollte:
   - Gleichnamige Songs im Tagesplan sind ok: Erst-Sync braucht einen
     eindeutigen Treffer ODER zwei aufeinanderfolgende Titel (Paar-
     Alignment), laufender Betrieb matcht nur im Fenster vorwaerts.
-  - Veraltete Truth (Director lange down) schneidet NICHT, sondern
-    synct neu auf die Realitaet.
+  - Snap nur, wenn nach dem Schnitt noch MIN_TAIL Songs Rest bleiben
+    (Tagesende-Loop: kein Schnitt, Position folgt der Realitaet).
   - Alles reine Datenverarbeitung: poll() nimmt das ICY-Dict als
     Argument (Quelle: webui.icecast_now_playing), sandbox-testbar.
 """
@@ -53,8 +64,8 @@ LOOKAHEAD = 12        # Match-Fenster vorwaerts (Normallfall: +1; Toleranz
                       # fuer ungepaarte Titel/Metadaten-Schweinereien)
 REPEAT_WINDOW = 5     # Treffer in diesem Abstand = Nahdritt-Anpassung
 HOLD_MIN = 20         # nach Recovery/Sprung: so lange keine erneute
-FRESH_MIN = 30        # Truth gilt nur so lange als frisch (sonst neu
-                      # syncen statt schneiden)
+MIN_TAIL = 3          # Snap/Schnitt nur, wenn mindestens so viele Songs
+                      # hinter der Zielposition liegen (Tagesende-Schutz)
 HISTORY_MAX = 8       # ICY-Historie (Debug/Sync)
 
 
@@ -113,14 +124,6 @@ def candidates(flat: list, artist: str, title: str) -> list:
             if song_matches(s, artist, title)]
 
 
-def _fresh(truth: dict, now: datetime) -> bool:
-    try:
-        upd = datetime.fromisoformat(truth.get("updated"))
-        return (now - upd) <= timedelta(minutes=FRESH_MIN)
-    except (TypeError, ValueError):
-        return False
-
-
 def _in_hold(truth: dict, now: datetime) -> bool:
     try:
         hold = datetime.fromisoformat(truth.get("hold_until"))
@@ -172,13 +175,13 @@ def _try_sync(flat: list, pending: list) -> int | None:
 # ---------------------------------------------------------------- Poll
 
 def poll(now: datetime, plan: dict, icy: dict, state_dir: str,
-         onair_dir: str) -> tuple:
+         onair_dir: str, settle_s: float = 1.5, skip_fn=None) -> tuple:
     """Ein ICY-Poll-Schritt. Rueckgabe (truth, events); events nur fuer
-    Log/Tests (lesbare Strings)."""
+    Log/Tests (lesbare Strings). settle_s/skip_fn: Skip-Injektion fuer
+    Tests (sonst src/queue.skip_source, siehe jump_to_position)."""
     now = orchestrate._vienna(now)
     truth = load_truth(state_dir)
     events = []
-    was_fresh = _fresh(truth, now)   # VOR dem Update-Stamp gueltig?
 
     day = orchestrate.sende_day(now)
     if truth.get("day") != day.isoformat():
@@ -191,6 +194,11 @@ def poll(now: datetime, plan: dict, icy: dict, state_dir: str,
 
     title = (icy or {}).get("title")
     if not title or title == truth.get("title"):
+        # Auch ohne Titelwechsel: Plan-Uhr-Position auffrischen
+        if plan:
+            flat0 = orchestrate._flatten(plan)
+            if flat0 and truth.get("position") is not None:
+                truth["plan_position"] = plan_clock_position(plan, now)
         save_truth(state_dir, truth)
         return truth, events
 
@@ -228,20 +236,43 @@ def poll(now: datetime, plan: dict, icy: dict, state_dir: str,
                 if _in_hold(truth, now):
                     events.append(
                         f"Ruecksprung ignoriert (Hold): {title}")
-                elif was_fresh:
-                    # Liquidsoap-Neustart: M3U hinter der letzten Position
-                    # neu schneiden, der Tag laeuft ab dort weiter.
-                    n = cut_playlist_after(flat, pos, onair_dir)
-                    truth["hold_until"] = (
-                        now + timedelta(minutes=HOLD_MIN)).isoformat()
-                    events.append(
-                        f"NEUSTART ERKANNT: Position {pos}, M3U auf {n} "
-                        f"Zeilen ab Position {pos + 1} geschnitten")
                 else:
-                    truth["position"] = min(back)
-                    truth["synced_at"] = now.isoformat()
-                    events.append(
-                        f"Truth veraltet: resync auf {min(back)} ({title})")
+                    # Neustart/Replay/Loop erkannt: direkt an die Plan-Uhr
+                    # Position JETZT springen (Schnitt + Skip), nicht nur
+                    # "hinter der letzten Position" weiterlaufen. Guards:
+                    # Ziel liegt vor dem Treffer (sonst folgt die Realitaet
+                    # schon der Uhr) und hinter dem Ziel bleiben noch
+                    # MIN_TAIL Songs (Tagesende-Schutz).
+                    k = min(back)
+                    target = plan_clock_position(plan, now)
+                    if (k < target and target >= 1
+                            and len(flat) - target >= MIN_TAIL):
+                        try:
+                            p2, n, s, skipped = jump_to_position(
+                                now, plan, state_dir, onair_dir,
+                                target - 1, skip=True, settle_s=settle_s,
+                                skip_fn=skip_fn)
+                            truth = load_truth(state_dir)  # Sprung schrieb
+                            events.append(
+                                f"NEUSTART/REPLAY ERKANNT (Position {pos}, "
+                                f"Treffer {k}): Sprung an die Plan-Uhr-"
+                                f"Position {target}, M3U auf {n} Zeilen "
+                                f"geschnitten"
+                                + (", laufender Song geskippt"
+                                   if skipped else
+                                   ", Skip fehlgeschlagen"))
+                        except SkipFailed as exc:
+                            truth = load_truth(state_dir)
+                            events.append(
+                                f"NEUSTART/REPLAY ERKANNT (Position {pos}): "
+                                f"Sprung an Plan-Uhr-Position {target}, "
+                                f"{exc}")
+                    else:
+                        truth["position"] = k
+                        truth["synced_at"] = now.isoformat()
+                        events.append(
+                            f"Ruecksprung ohne Schnitt (Tagesende/voraus): "
+                            f"Position folgt Realitaet {k} ({title})")
             else:
                 near = [i for i in cands
                         if abs(i - pos) <= REPEAT_WINDOW]
@@ -259,6 +290,9 @@ def poll(now: datetime, plan: dict, icy: dict, state_dir: str,
                         f"kein Treffer (Voice-Clip/Metadaten), "
                         f"Position {pos} haelt: {title[:40]}")
 
+    # Plan-Uhr-Soll-Position (M0.5.2c3): wo waeren wir planmaessig?
+    if truth.get("position") is not None:
+        truth["plan_position"] = plan_clock_position(plan, now)
     truth["title"] = title
     hist = [title] + [h for h in (truth.get("history") or [])
                       if h != title]
@@ -297,6 +331,10 @@ def now_playing_from_truth(plan: dict, truth: dict, now: datetime,
         "date": plan.get("date"),
         "source": "truth",
         "position": pos,
+        "plan_position": (truth or {}).get("plan_position"),
+        "delta_songs": (pos - truth["plan_position"]
+                        if (truth or {}).get("plan_position") is not None
+                        else None),
         "show": {"window": win.get("key", ""),
                  "format": win.get("format", ""),
                  "show": win.get("format_name", ""),
