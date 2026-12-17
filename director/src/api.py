@@ -1,11 +1,18 @@
-"""Kleine HTTP-API: Now-Playing / Schedule / Health (fuer WebUI & Apps)."""
+"""Kleine HTTP-API: Now-Playing / Schedule / Health (fuer WebUI & Apps).
+
+M0.4.7: Route "/" serviert die Now-Playing-Seite (src/webui.py), deren
+Tab-Titel live den echten Song zeigt; "/live" proxyst das ICY-Metadata
+vom Icecast (gleicher Ursprung, kein CORS noetig).
+"""
 
 import json
 import os
 
 from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
 
 from config import S
+from src import webui
 
 app = FastAPI(title="Radiomatically Director API")
 
@@ -16,6 +23,18 @@ def _read_state(name: str):
         return {"error": f"{name} noch nicht vorhanden"}
     with open(path, encoding="utf-8") as f:
         return json.load(f)
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    """Now-Playing-Seite: Browser-Tab zeigt live den aktuellen Song."""
+    return webui.PAGE
+
+
+@app.get("/live")
+def live():
+    """Echtes ICY-Metadata vom Icecast (was gerade wirklich laeuft)."""
+    return webui.icecast_now_playing()
 
 
 @app.get("/health")
