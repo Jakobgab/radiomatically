@@ -212,6 +212,16 @@ class TestValidateLine(unittest.TestCase):
         ok, _why = voice.validate_line(line, ctx(), [])
         self.assertFalse(ok)
 
+    def test_projektname_nie_on_air(self):
+        """SPEC 0: Radiomatically ist der Projektname, NIE der
+        Sendername - eine Zeile, die ihn nennt, wird verworfen."""
+        line = ("It's the top of the hour, and the afternoon drive rolls "
+                "on with Highway to Hell from AC/DC, here on "
+                "Radiomatically.")
+        ok, why = voice.validate_line(line, ctx(), [])
+        self.assertFalse(ok)
+        self.assertIn("SPEC 0", why)
+
     def test_intro_without_reference_rejected(self):
         line = ("Thanks for being here with me this afternoon, it is going "
                 "to be a good one around the station.")
@@ -366,6 +376,29 @@ class TestVoiceTick(unittest.TestCase):
         # aber pushed verhindert Doppelpush)
         voice.voice_tick(dt(15, 4), conf, self.state, self.onair, self.ledger)
         self.assertEqual(self.pushed, ["intro"])
+
+    def test_tick_injiziert_station_name(self):
+        """SPEC 0: Der Sendername kommt aus station.yaml (ctx[
+        station_name]); TBD/leer = leerer String = kein Name im Prompt."""
+        seen = {}
+
+        def fake_render(btype, slot, c, recent, ledger, state_dir,
+                        onair_dir):
+            seen[btype] = c.get("station_name")
+            return None                      # failed-Marker reicht hier
+
+        orig = voice.render_break
+        voice.render_break = fake_render
+        self.addCleanup(lambda: setattr(voice, "render_break", orig))
+        voice.voice_tick(dt(14, 59),
+                         {"voice": {}, "station_name": "Radio Aurora"},
+                         self.state, self.onair, self.ledger)
+        self.assertEqual(seen.get("intro"), "Radio Aurora")
+        # 15:52 -> outro-Slot 15:57 im Lead-Fenster; TBD = kein Name
+        voice.voice_tick(dt(15, 52),
+                         {"voice": {}, "station_name": "STATION_NAME_TBD"},
+                         self.state, self.onair, self.ledger)
+        self.assertEqual(seen.get("outro"), "")
 
     def test_tick_stacking_guard(self):
         # M0.5.2c6: Kein zweiter Push, solange der letzte gepushte

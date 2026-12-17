@@ -29,7 +29,7 @@ import os
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from src import orchestrate
+from src import orchestrate, persona
 
 log = logging.getLogger("radiomatically.voice")
 TZ = ZoneInfo("Europe/Vienna")
@@ -263,6 +263,10 @@ def validate_line(line: str, ctx: dict, recent_lines: list[str],
                                    "https://", "www.")):
         return False, "Markdown/URL-Reste"
     low = text.lower()
+    if persona.PROJECT_NAME.lower() in low:
+        # SPEC 0: Der Projektname ist NIE der Sendername - gehoert nicht
+        # on air, egal wie der Host heisst.
+        return False, "Projektname on air (SPEC 0)"
 
     def mentions(s: str) -> bool:
         # Treffer = Titel oder Artist (casefold, anfaengliche Artikel egal)
@@ -463,6 +467,7 @@ def voice_tick(now: datetime, station_cfg: dict, state_dir: str,
                                   lambda t, s: read_marker(state_dir, t, s)):
         ctx = context_for_break(plan, slot, btype, digest,
                                 truth_state=truth_state, now=now)
+        ctx["station_name"] = persona.speakable_station_name(station_cfg)
         try:
             marker = render_break(btype, slot, ctx, recent, ledger,
                                   state_dir, onair_dir)

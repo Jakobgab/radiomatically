@@ -235,8 +235,9 @@ def generate_news(ctx: dict) -> str:
     ins Leere (content leer, Budget im reasoning aufgebraucht).
     """
     from src import hostlines
-    text = hostlines.chat(persona.NEWS_SYSTEM_PROMPT,
-                          persona.news_user_prompt(ctx), max_tokens=4096)
+    text = hostlines.chat(
+        persona.news_system_prompt(ctx.get("station_name", "")),
+        persona.news_user_prompt(ctx), max_tokens=4096)
     log.info("News-Bulletin (%d Uhr): %s", ctx.get("hour"), text[:80])
     return text
 
@@ -256,6 +257,10 @@ def validate_news(text: str, recent_lines: list[str],
     if any(tok in text for tok in ("*", "#", "[", "]", "http://",
                                    "https://", "www.")):
         return False, "Markdown/URL-Reste"
+    if persona.PROJECT_NAME.lower() in text.lower():
+        # SPEC 0: Der Projektname ist NIE der Sendername - ein Bulletin,
+        # das ihn nennt, ist FALSCH, egal wie der Sender heissen wird.
+        return False, "Projektname on air (SPEC 0)"
     if text.lower() in [r.lower() for r in recent_lines]:
         return False, "exakte Wiederholung"
     if recent_lines and voice._has_repeat_ngram(text, recent_lines):
@@ -361,6 +366,7 @@ def news_tick(now: datetime, station_cfg: dict, state_dir: str,
         recent = (ledger.recent_lines(12)
                   if hasattr(ledger, "recent_lines") else [])
         ctx = context_for_news(slot, feed_titles)
+        ctx["station_name"] = persona.speakable_station_name(station_cfg)
         try:
             marker = render_news(slot, ctx, recent, ledger,
                                  state_dir, onair_dir,
@@ -407,6 +413,7 @@ def render_probe(station_cfg: dict | None = None,
         raise RuntimeError("keine Schlagzeilen aus den Feeds "
                            "(alle tot oder leer)")
     ctx = context_for_news(now, feed_titles)
+    ctx["station_name"] = persona.speakable_station_name(station_cfg)
     text = generate_news(ctx)
     ok, why = validate_news(text, [])
     if not ok:

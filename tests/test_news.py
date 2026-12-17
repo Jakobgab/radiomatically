@@ -243,7 +243,7 @@ class TestFeeds(unittest.TestCase):
     def test_news_prompt_drei_bloecke(self):
         """Der System-Prompt pinnt das Drei-Block-Format (SPEC 4.4)."""
         for block in ("AUSTRIA", "EUROPE", "WORLD"):
-            self.assertIn(block, persona.NEWS_SYSTEM_PROMPT)
+            self.assertIn(block, persona.news_system_prompt(""))
 
 
 class TestValidateNews(unittest.TestCase):
@@ -532,6 +532,82 @@ class TestOhneFeedsKonfiguriert(unittest.TestCase):
             with self.assertRaises(RuntimeError) as cm:
                 news.render_probe({}, now=dt(15, 0))
         self.assertIn("nicht konfiguriert", str(cm.exception))
+
+
+class TestSendernameSPEC0(unittest.TestCase):
+    """SPEC 0: Radiomatically ist NUR der Projektname - on air darf er
+    NIE fallen. Der Sendername kommt aus station.yaml; solange er dort
+    STATION_NAME_TBD/leer ist, wird gar kein Name gesprochen."""
+
+    def test_speakable_station_name(self):
+        self.assertEqual(persona.speakable_station_name(
+            {"station_name": "STATION_NAME_TBD"}), "")
+        self.assertEqual(persona.speakable_station_name({}), "")
+        self.assertEqual(persona.speakable_station_name(
+            {"station_name": "  Radio Aurora  "}), "Radio Aurora")
+
+    def test_prompts_ohne_projektnamen(self):
+        for prompt in (persona.host_system_prompt(""),
+                       persona.news_system_prompt("")):
+            self.assertNotIn(persona.PROJECT_NAME, prompt)
+        self.assertIn("never mention any station name",
+                      persona.host_system_prompt(""))
+        self.assertIn("never mention any station name",
+                      persona.news_system_prompt(""))
+        self.assertIn("More music right after this",
+                      persona.news_system_prompt(""))
+
+    def test_prompts_mit_sendernamen(self):
+        self.assertIn("Radio Aurora", persona.host_system_prompt(
+            "Radio Aurora"))
+        self.assertIn("Radio Aurora", persona.news_system_prompt(
+            "Radio Aurora"))
+        self.assertNotIn(persona.PROJECT_NAME,
+                         persona.news_system_prompt("Radio Aurora"))
+
+    def test_validate_verwirft_projektnamen(self):
+        bad = BULLETIN + " Right here on Radiomatically."
+        ok, why = news.validate_news(bad, [])
+        self.assertFalse(ok)
+        self.assertIn("SPEC 0", why)
+
+    def test_tick_injiziert_station_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = os.path.join(d, "state")
+            onair = os.path.join(d, "onair")
+            os.makedirs(state)
+            os.makedirs(onair)
+            ledger = ledgermod.Ledger(os.path.join(state, "ledger.json"))
+            seen = {}
+
+            def fake_gen(ctx):
+                seen["station_name"] = ctx.get("station_name")
+                return BULLETIN
+
+            feeds = [("AUSTRIA", "rss.orf.at", ["A"])]
+            with mock.patch.object(news, "fetch_headlines",
+                                  side_effect=lambda u, n: feeds), \
+                 mock.patch.object(news, "generate_news",
+                                   side_effect=fake_gen), \
+                 mock.patch("src.tts.synthesize", side_effect=_fake_tts), \
+                 mock.patch("src.audio.voice_chain",
+                            side_effect=lambda i, o: o):
+                news.news_tick(dt(14, 50),
+                               {"station_name": "Radio Aurora"},
+                               state, onair, ledger)
+            self.assertEqual(seen["station_name"], "Radio Aurora")
+            # TBD -> leer: kein Name im Kontext
+            with mock.patch.object(news, "fetch_headlines",
+                                  side_effect=lambda u, n: feeds), \
+                 mock.patch.object(news, "generate_news",
+                                   side_effect=fake_gen), \
+                 mock.patch("src.tts.synthesize", side_effect=_fake_tts), \
+                 mock.patch("src.audio.voice_chain",
+                            side_effect=lambda i, o: o):
+                news.news_tick(dt(15, 50),
+                               {"station_name": "STATION_NAME_TBD"},
+                               state, onair, ledger)
+            self.assertEqual(seen["station_name"], "")
 
 
 if __name__ == "__main__":

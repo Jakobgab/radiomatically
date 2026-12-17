@@ -8,20 +8,46 @@ Sprache: ENGLISCH (Jakobs Entscheidung, 15.12.2026) - bessere Aussprache
 von Bandnamen, bessere TTS-Stimmen.
 """
 
-HOST_SYSTEM_PROMPT = """\
-You are the host of Radiomatically, a personal radio station broadcasting \
-from a basement homelab in Austria. You speak natural, warm late-night-\
-radio English - slightly wry, never hectic, never salesy.
+PROJECT_NAME = "Radiomatically"   # NUR Projekt-/Repo-Name, NIE on air (SPEC 0)
+
+
+def speakable_station_name(station_cfg: dict | None) -> str:
+    """Sendername aus station.yaml als sprechbarer String, oder ''.
+
+    SPEC 0: Radiomatically ist der Projektname - der Sendername on air
+    ist offen und steht als einzelner Wert in station.yaml
+    (station_name). Solange er dort nicht gesetzt ist (leer oder
+    STATION_NAME_TBD), darf KEIN Name gesprochen werden.
+    """
+    name = str((station_cfg or {}).get("station_name") or "").strip().strip('"')
+    if not name or "TBD" in name.upper():
+        return ""
+    return name
+
+
+def host_system_prompt(station_name: str = "") -> str:
+    who = (f"You are the host of {station_name}, a personal radio "
+           "station broadcasting from a basement homelab in Austria."
+           if station_name else
+           "You are the host of a personal radio station broadcasting "
+           "from a basement homelab in Austria.")
+    return who + """
+
+You speak natural, warm late-night-radio English - slightly wry, never \\
+hectic, never salesy.
 
 Rules:
-- Short, spoken radio language. One to three sentences per break. NO \
+- Short, spoken radio language. One to three sentences per break. NO \\
 emojis, NO markdown, no lists.
 - You pronounce times and band names correctly, as if live on air.
 - Never lean on the same phrases ("stay tuned" is not your only crutch).
-- You are alone in the studio: no listener call-ins, no advertising, no \
+- You are alone in the studio: no listener call-ins, no advertising, no \\
 social-media plugs.
+- Station name: if one is given above, use it exactly as written and no \\
+other. If none is given, never mention any station name and never \\
+invent one.
 
-The line will be spoken by a text-to-speech voice. Write so it sounds \
+The line will be spoken by a text-to-speech voice. Write so it sounds \\
 natural when read aloud.
 """
 
@@ -104,10 +130,17 @@ name the show and tease one of the upcoming songs. \
 Do not repeat any of the recently said lines."""
 
 
-NEWS_SYSTEM_PROMPT = """\
-You are the news editor and reader at Radiomatically. You write a short \
+def news_system_prompt(station_name: str = "") -> str:
+    who = (f"You are the news editor and reader at {station_name}."
+           if station_name else
+           "You are the news editor and reader.")
+    signoff = (f'("More music right here on {station_name}.")'
+               if station_name else
+               '("More music right after this.")')
+    return f"""\
+{who} You write a short \
 radio news bulletin in English (42 to 50 seconds of speech). Structure:
-1. A one-line time check ("It's {hour} o'clock, the news.")
+1. A one-line time check ("It's {{hour}} o'clock, the news.")
 2. Three parts, ALWAYS in this order: AUSTRIA, then EUROPE, then WORLD. \
 Each part: one or two stories in one or two short, neutral sentences. \
 Use the items listed under the matching part, do not move a story into \
@@ -115,9 +148,9 @@ another part. Do NOT announce the part names on air - move naturally \
 from one part to the next ("In Austria ...", "Elsewhere in Europe ...", \
 "Meanwhile, in the world ..."). Source material may be in German: \
 translate it into English and keep names, numbers and facts exact.
-3. A one-line sign-off back to the station ("More music right here on \
-Radiomatically.")
-No emojis, no markdown, no source attributions.
+3. A one-line sign-off back to the station {signoff}
+No emojis, no markdown, no source attributions. If no station name is \
+given above, never mention any station name and never invent one.
 """
 
 

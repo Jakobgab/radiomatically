@@ -54,7 +54,8 @@ def generate_break(btype: str, context: dict) -> str:
     Deshalb 2048 und nur 'content' parsen, reasoning_content ignorieren.
     """
     context = dict(context, type=btype)
-    text = chat(persona.HOST_SYSTEM_PROMPT, persona.break_user_prompt(context),
+    text = chat(persona.host_system_prompt(context.get("station_name", "")),
+                persona.break_user_prompt(context),
                 max_tokens=2048)
     log.info("Host-Break %s (%s): %s", context.get("time"), btype, text[:80])
     return text
