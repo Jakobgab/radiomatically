@@ -8,6 +8,7 @@ Tick laeuft mit echten Markern + echtem Ledger gegen ein Temp-State.
 import os
 import sys
 import tempfile
+import types
 import unittest
 import wave
 from datetime import date, datetime
@@ -16,7 +17,15 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "director"))
 
-from src import ledger as ledgermod
+# Sandbox hat evtl. kein requests (Director-Image hat es): Stub reicht,
+# hostlines.chat wird in den Tests ohnehin gemonmockt.
+try:
+    import requests  # noqa: F401
+except ImportError:
+    sys.modules["requests"] = types.ModuleType("requests")
+
+from src import hostlines  # noqa: E402
+from src import ledger as ledgermod  # noqa: E402
 from src import news, persona, voice  # noqa: E402
 
 TZ = ZoneInfo("Europe/Vienna")
@@ -361,6 +370,65 @@ class TestRenderProbe(unittest.TestCase):
             # Probe verwirft NICHT: auch "zu kurz" wird angehoerbar
             self.assertEqual(text, "zu kurz")
             self.assertEqual(path, out)
+
+
+class TestGemmasLeereAntwort(unittest.TestCase):
+    """M0.5.3b: Leere LLM-Antwort (reasoning-Budget ausgeschöpft) ist
+    ein KLARER Fehler statt stummer TTS-400er-Kaskade (Probe 18.12.:
+    content leer -> S2 /tts HTTP 400)."""
+
+    class _Resp:
+        def __init__(self, content):
+            self._content = content
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": self._content}}]}
+
+    def test_chat_leer_raise(self):
+        with mock.patch.object(hostlines.requests, "post",
+                               return_value=self._Resp(""),
+                               create=True):
+            with self.assertRaises(hostlines.LLMError):
+                hostlines.chat("system", "user", max_tokens=4096)
+
+    def test_chat_ok(self):
+        with mock.patch.object(hostlines.requests, "post",
+                               return_value=self._Resp("  text  "),
+                               create=True):
+            self.assertEqual(hostlines.chat("s", "u"), "text")
+
+    def test_generate_news_budget_4096(self):
+        captured = {}
+
+        def fake_chat(system, user, max_tokens=300):
+            captured["max_tokens"] = max_tokens
+            return BULLETIN
+
+        with mock.patch.object(hostlines, "chat", side_effect=fake_chat):
+            text = news.generate_news({"hour": 3, "items": "- a"})
+        self.assertEqual(text, BULLETIN)
+        self.assertEqual(captured["max_tokens"], 4096)
+
+    def test_leere_antwort_im_tick_unmarkiert(self):
+        # Live-Pfad: LLMError aus generate_news -> Render-Exception ->
+        # KEIN Marker, der naechste Tick probiert erneut (wie Feed-tot).
+        with tempfile.TemporaryDirectory() as d:
+            state = os.path.join(d, "state")
+            onair = os.path.join(d, "onair")
+            os.makedirs(state)
+            os.makedirs(onair)
+            ledger = ledgermod.Ledger(os.path.join(state, "ledger.json"))
+            feeds = [("rss.orf.at", ["Schlagzeile A"])]
+            with mock.patch.object(news, "fetch_headlines",
+                                  side_effect=lambda u, n: feeds), \
+                 mock.patch.object(hostlines, "chat",
+                                   side_effect=hostlines.LLMError(
+                                       "leere LLM-Antwort")):
+                news.news_tick(dt(14, 50), {}, state, onair, ledger)
+            self.assertIsNone(voice.read_marker(state, "news", dt(15, 0)))
 
 
 if __name__ == "__main__":

@@ -30,9 +30,20 @@ def chat(system: str, user: str, max_tokens: int = 300) -> str:
         r = requests.post(f"{S.LLAMA_BASE_URL}/chat/completions",
                           json=payload, timeout=120)
         r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"].strip()
+        content = r.json()["choices"][0]["message"]["content"].strip()
     except Exception as e:
         raise LLMError(f"llama.cpp nicht erreichbar/fehlerhaft: {e}") from e
+    # M0.5.3b: Gemma 4 ist ein Reasoning-Modell: laeuft das Token-Budget
+    # im Nachdenken aus, bleibt content LEER (die Antwort steckt in
+    # reasoning_content). Das ist KEIN gueltiger Text: Frueher kaskadierte
+    # die leere Zeile stumm in TTS-400er (Probe 18.12.: "multipart /tts
+    # ... HTTP Error 400"). Klarer Fehler -> Aufrufer behandelt ihn wie
+    # jeden Render-Fehler (Live: unmarkiert = Retry; Probe: Meldung).
+    if not content:
+        raise LLMError(
+            "leere LLM-Antwort (reasoning_content ausgeschöpft? "
+            "max_tokens erhoehen oder Task kuerzen)")
+    return content
 
 
 def generate_break(btype: str, context: dict) -> str:

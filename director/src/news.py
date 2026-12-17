@@ -188,10 +188,15 @@ def context_for_news(slot: datetime, feed_titles: list[tuple]) -> dict:
 
 
 def generate_news(ctx: dict) -> str:
-    """Bulletin-Text via Gemma (Reasoning: max_tokens hoch, nur content)."""
+    """Bulletin-Text via Gemma (Reasoning: max_tokens hoch, nur content).
+
+    4096 statt der Break-2048: Der News-Task (mehrere Meldungen
+    uebersetzen + ordnen) denkt laenger; mit 2048 lief die Probe 18.12.
+    ins Leere (content leer, Budget im reasoning aufgebraucht).
+    """
     from src import hostlines
     text = hostlines.chat(persona.NEWS_SYSTEM_PROMPT,
-                          persona.news_user_prompt(ctx), max_tokens=2048)
+                          persona.news_user_prompt(ctx), max_tokens=4096)
     log.info("News-Bulletin (%d Uhr): %s", ctx.get("hour"), text[:80])
     return text
 
