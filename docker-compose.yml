@@ -46,7 +46,7 @@ services:
       ICECAST_HOST: icecast
       ICECAST_PORT: "8000"
       ICECAST_SOURCE_PASSWORD: ${ICECAST_SOURCE_PASSWORD:?set in .env}
-      MOUNT: radiomatically.mp3
+      MOUNT: thebside.mp3
     volumes:
       - ./liquidsoap:/config:ro
       - ${MUSIC_DIR:?set in .env}:/music:ro

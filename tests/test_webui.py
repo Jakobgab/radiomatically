@@ -14,7 +14,7 @@ class TestExtractSource(unittest.TestCase):
     def test_liste_mehrere_mounts_treffer_per_listenurl(self):
         stats = {"icestats": {"source": [
             {"listenurl": "http://x:8000/other.mp3", "title": "A - a"},
-            {"listenurl": "http://x:8000/RADIOMATICALLY.mp3",
+            {"listenurl": "http://x:8000/THEBSIDE.mp3",
              "title": "B - b", "listeners": 3},
         ]}}
         src = webui.extract_source(stats)
@@ -23,7 +23,7 @@ class TestExtractSource(unittest.TestCase):
 
     def test_ein_mount_als_dict(self):
         stats = {"icestats": {"source": {
-            "listenurl": "http://x/radiomatically.mp3", "title": "C - c"}}}
+            "listenurl": "http://x/thebside.mp3", "title": "C - c"}}}
         self.assertEqual(webui.extract_source(stats)["title"], "C - c")
 
     def test_kein_treffer_faelgt_auf_ersten_mount(self):
@@ -37,7 +37,7 @@ class TestExtractSource(unittest.TestCase):
 
     def test_icy_title_ohne_artist(self):
         stats = {"icestats": {"source": {
-            "listenurl": "http://x/radiomatically.mp3", "title": "NurEinTitel"}}}
+            "listenurl": "http://x/thebside.mp3", "title": "NurEinTitel"}}}
         self.assertEqual(webui.extract_source(stats)["title"], "NurEinTitel")
 
 
@@ -58,7 +58,7 @@ class TestIcecastNowPlaying(unittest.TestCase):
         # Referenzen (on air 17.12.: "&#39640;..." statt 高中正義):
         # icecast_now_playing liefert die echten Zeichen.
         body = json.dumps({"icestats": {"source": {
-            "listenurl": "http://x/radiomatically.mp3",
+            "listenurl": "http://x/thebside.mp3",
             "title": "&#39640;&#20013;&#27491;&#32681; - "
                      "&#12405;&#12358;&#12426;&#12435;",
             "listeners": 5}}}).encode("utf-8")
@@ -98,7 +98,7 @@ class TestPage(unittest.TestCase):
         self.assertIn("plan.now", webui.PAGE)
 
     def test_title_tag_vorhanden(self):
-        self.assertIn("<title>Radiomatically</title>", webui.PAGE)
+        self.assertIn("<title>The B-Side</title>", webui.PAGE)
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ import json
 import os
 import urllib.request
 
-MOUNT_HINT = os.environ.get("MOUNT_NAME", "radiomatically")
+MOUNT_HINT = os.environ.get("MOUNT_NAME", "thebside")
 _ICECAST_URL = "http://{}:{}/status-json.xsl".format(
     os.environ.get("ICECAST_HOST", "icecast"),
     os.environ.get("ICECAST_PORT", "8000"))
@@ -67,7 +67,7 @@ PAGE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Radiomatically</title>
+<title>The B-Side</title>
 <style>
   :root { color-scheme: dark; }
   body { margin:0; min-height:100vh; display:flex; flex-direction:column;
@@ -89,7 +89,7 @@ PAGE = """<!doctype html>
 </style>
 </head>
 <body>
-  <div class="live"><span class="dot"></span><span id="show">Radiomatically</span></div>
+  <div class="live"><span class="dot"></span><span id="show">The B-Side</span></div>
   <h1 id="title">&#8942;</h1>
   <p class="sub" id="artist">&nbsp;</p>
   <div class="next" id="next"></div>
@@ -113,11 +113,11 @@ PAGE = """<!doctype html>
       sub = plan.now.artist;
       tab = plan.now.artist + " - " + plan.now.title;
     }
-    document.title = tab ? "\\u266A " + tab : "Radiomatically";
-    $("title").textContent = big || "Radiomatically";
+    document.title = tab ? "\\u266A " + tab : "The B-Side";
+    $("title").textContent = big || "The B-Side";
     $("artist").textContent = sub || " ";
     const showName = (plan && plan.show && plan.show.show) ? plan.show.show
-                                                           : "Radiomatically";
+                                                           : "The B-Side";
     $("show").textContent = showName + ((live && live.title) ? "  \\u00B7  live" : "");
     if (plan && Array.isArray(plan.next) && plan.next.length) {
       $("next").innerHTML = "Next up:<br>" + plan.next.map((s) =>

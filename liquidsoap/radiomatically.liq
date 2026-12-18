@@ -116,8 +116,8 @@ output.icecast(
   host     = getenv_or("ICECAST_HOST", "icecast"),
   port     = int_of_string(getenv_or("ICECAST_PORT", "8000")),
   password = getenv_or("ICECAST_SOURCE_PASSWORD", ""),
-  mount    = getenv_or("MOUNT", "radiomatically.mp3"),
-  name     = "Radiomatically",
+  mount    = getenv_or("MOUNT", "thebside.mp3"),
+  name     = "The B-Side",
   genre    = "Eclectic",
   description = "24/7 aus dem Homelab - nur im Tailnet",
   radio

@@ -1,6 +1,6 @@
 # Radiomatically
 
-24/7-Radiosender fürs Homelab: ein KI-Host, der zwischen den Songs dazwischenquatscht, Musik aus der eigenen Bibliothek, News zur vollen Stunde. Läuft als Docker-Compose-Stack auf `vm-services`, Empfang über den Icecast-Stream im LAN/Tailnet. Nicht öffentlich (GEMA). **Stationsprache: Englisch** (Entscheidung 15.12.2026).
+24/7-Radiosender fürs Homelab: ein KI-Host, der zwischen den Songs dazwischenquatscht, Musik aus der eigenen Bibliothek, News zur vollen Stunde. Läuft als Docker-Compose-Stack auf `vm-services`, Empfang über den Icecast-Stream im LAN/Tailnet. Nicht öffentlich (GEMA). **Stationsprache: Englisch** (Entscheidung 15.12.2026). **On air heißt der Sender The B-Side** (Entscheidung 18.12.2026); *Radiomatically* ist nur der Projektname (SPEC 0) und wird nie gesagt.
 
 ## Architektur
 
@@ -10,13 +10,13 @@
   llama.cpp API │   director (Python)         liquidsoap          icecast     │
   (vm-intell.,  │   - Programmpläne (Clock)   - Playlist (watch)  - :8000     │
   10.0.0.50) ◄──┤   - Host-Lines (LLM)        - Voice-Queue       Mount:     │
-                │   - TTS + ffmpeg-Post        - Telnet :1234       /radio-    │
-   Musik (NFS) ─┴─► - News (RSS + LLM)      ◄─┘                    matically  │
-                                                    │                .mp3     │
+                │   - TTS + ffmpeg-Post        - Telnet :1234     /thebside    │
+   Musik (NFS) ─┴─► - News (RSS + LLM)      ◄─┘                    .mp3       │
+                                                    │                         │
                                                     └── ducking/fallback       │
                 │                                                             │
                 └────────────────────┬────────────────────────────────────────┘
-                                     │  http://10.0.0.30:8000/radiomatically.mp3
+                                     │  http://10.0.0.30:8000/thebside.mp3
                           Tailnet/LAN: jede Radio-App, VLC, Browser
 ```
 
@@ -24,7 +24,7 @@ Drei Container, bewusst getrennt, damit der Stream weiterläuft, während am Dir
 
 | Container | Rolle | Prinzip |
 |---|---|---|
-| `icecast` | Stream-Endpoint :8000, Mount `/radiomatically.mp3` | boring, nie anfassen |
+| `icecast` | Stream-Endpoint :8000, Mount `/thebside.mp3` | boring, nie anfassen |
 | `liquidsoap` | Playout: Musik-Playlist (watch-mode), Voice-Queue per Telnet, Crossfade | boring, stabil |
 | `director` | Python: Programmpläne, Host-Lines (LLM), TTS, News, ffmpeg-Post-Processing | hier wird iteriert |
 
@@ -39,7 +39,7 @@ docker compose build
 docker compose up -d
 ```
 
-- Stream: `http://10.0.0.30:8000/radiomatically.mp3` (im Tailnet/LAN, z. B. VLC)
+- Stream: `http://10.0.0.30:8000/thebside.mp3` (im Tailnet/LAN, z. B. VLC)
 - Status: `http://10.0.0.30:8000/` (Icecast-WebUI)
 - Director-API: `http://10.0.0.30:8010/now-playing`
 

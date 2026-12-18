@@ -1,8 +1,9 @@
 # Stations-Grundwerte (SPEC 4.7)
-# Der Sendername ist offen (Radiomatically ist nur der Projektname, SPEC 0):
-# ein einzelner Wert, geaendert wird er genau hier.
+# Sendername on air: The B-Side (Jakobs Entscheidung, 18.12.2026).
+# Radiomatically bleibt NUR Projekt-/Repo-Name (SPEC 0, never-on-air-Guard
+# in persona.py); geaendert wird der Sendername genau hier.
 
-station_name: "STATION_NAME_TBD"
+station_name: "The B-Side"
 language: "en"
 persona_style: "american"
 

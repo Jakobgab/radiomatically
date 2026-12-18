@@ -4,13 +4,13 @@
 
 ## 0. Fixierte Entscheidungen
 
-- **Nomenklatur:** *Radiomatically* ist der Projekt-/Repo-Name (Programm, Director, Stack). Der **Sendername on air ist noch offen** (Jakob entscheidet); in Config und Code ist er ein einzelner Wert (`STATION_NAME` in `station.yaml`), bis zur Entscheidung ein Placeholder. Vor M3 (Imaging-Produktion) muss er stehen, für den Build M0 ist er irrelevant.
+- **Nomenklatur:** *Radiomatically* ist der Projekt-/Repo-Name (Programm, Director, Stack) und wird NIE on air gesagt (Validierungs-Guard in persona.py wirft Zeilen mit ihm zurueck). Der **Sendername on air ist The B-Side** (Jakobs Entscheidung, 18.12.2026): als einzelner Wert `station_name` in `station.yaml` gesetzt. Host- und News-Prompts sprechen ihn, Icecast-Metadaten und WebUI tragen ihn, der Mount heisst `thebside.mp3`.
 
 - Stack: **Liquidsoap + Icecast** auf vm-services, **Director** (Python) als Sendeleitung, Musik via NFS von tank.
 - LLM: Gemma-4-12B (llama.cpp) auf vm-intelligence:8080. TTS: **S2 Pro** auf :8083, Host-Stimme = Jakobs Clone-Referenz, per Request (`/tts` + `speaker_ref`).
 - Stationsprache durchgängig **Englisch**, Persona-Stil **amerikanisch**.
 - **News-Voice:** eine feste, eigene Stimme (eigene Referenz), immer dieselbe, distinkt vom Host.
-- **Imaging-Stimme (Promo-Voice):** vorgefertigte Audio-Lines für Sendungsnamen („Radiomatically Album Hour"), produziert und abgemischt von Jakob (Effekte/Post sind seine Domäne, Support bei Bedarf). Der Director spielt nur Dateien.
+- **Imaging-Stimme (Promo-Voice):** vorgefertigte Audio-Lines für Sendungsnamen („The B-Side Album Hour"), produziert und abgemischt von Jakob (Effekte/Post sind seine Domäne, Support bei Bedarf). Der Director spielt nur Dateien.
 - **VRAM:** sequenzielles Rendering, nie parallel (Abschnitt 4.3).
 - **Keine Redundanz-Maschinerie:** fällt was aus, fallen Ansagen aus; Musik läuft weiter. Der Sender ist privat, Verfügbarkeit ist unkritisch.
 - Betrieb nur LAN/Tailnet. AudioMuse-AI auf vm-intelligence:8000 liefert Sonic-Embeddings.
@@ -217,14 +217,14 @@ Open-Meteo (keyless, DSGVO-sauber) für Rohrbach/Wien. Zeitpunkte: Morning Drive
 
 | Datei | Inhalt |
 |---|---|
-| `config/station.yaml` | Stationsname (Placeholder bis entschieden), Sprache, LUFS, Pfade, Stunden-Anker (News-Slot), Sonderregeln |
+| `config/station.yaml` | Stationsname (The B-Side), Sprache, LUFS, Pfade, Stunden-Anker (News-Slot), Sonderregeln |
 | `config/persona.md` | Der komplette Host-Prompt als Markdown: Charakter, Stil (amerikanisch), harte Regeln (keine Erfindungen, Tag-Dosierung), Beispiele |
 | `config/formats.yaml` | Mood-Grid + Format-Pool: pro Format Name, Imaging-Line, Seed-Songs, Ansage-Dichte, Musikprofil, Regelausnahmen (Double Shots etc.) |
 | `config/news.yaml` | RSS-Feeds, Blockzuordnung (Austria/Europe/World), Meldungsanzahl |
 | `config/podcasts.yaml` | Abos (RSS-URLs), Fenster-Häufigkeit |
 | `config/albums.yaml` | Blacklist, `include_discs`-Flags, fakultative Fakten-Overrides |
 
-**Erweiterung = Config-Edit:** Neuer Programmpunkt = ein neuer Eintrag in `formats.yaml` (Name, Seeds, Dichte, Imaging-Line-Zuordnung) — ab der nächsten nächtlichen Planung ist er im Zufallspool. Neuer Feed, neues Podcast-Abo, neues Album-Veto: je eine Zeile. Die Formatnamen mit Stationspräfix („Radiomatically Album Hour") heißen nach der Namensentscheidung neu; Imaging-Lines referenzieren den Config-Wert.
+**Erweiterung = Config-Edit:** Neuer Programmpunkt = ein neuer Eintrag in `formats.yaml` (Name, Seeds, Dichte, Imaging-Line-Zuordnung) — ab der nächsten nächtlichen Planung ist er im Zufallspool. Neuer Feed, neues Podcast-Abo, neues Album-Veto: je eine Zeile. Die Formatnamen mit Stationspräfix („The B-Side Album Hour") heißen nach der Namensentscheidung neu; Imaging-Lines referenzieren den Config-Wert.
 
 **Betrieb:** kleines CLI (`directorctl status | plan | override | …`) für Diagnose und manuelle Tagesplan-Overrides; keine UI-Zwangsjacke. Eine schlanke Weboberfläche (Jetzt läuft, Tagesplan einsehen, Overrides setzen, Blacklist verwalten) ist als optionale Erweiterung nach M3 vorgesehen, bewusst nicht früher: erst wenn der Sender läuft und die Bedürfnisse klar sind.
 
