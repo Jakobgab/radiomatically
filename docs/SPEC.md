@@ -42,6 +42,19 @@ Planminuten gibt es ab v2.1 KEINE mehr: Der TATSACHLICHE Zeitpunkt ist
 immer eine Songgrenze auf der Playout-Uhr (Slot-Logik v2.1, Abschnitt
 1.5).
 
+- **Musikdichte (M0.5.9g, On-Air-Fund 18.12.2026):** Die M3U spielt
+  lueckenlos durch - Stundenuhr-Luecken existieren im Playout nie, News/
+  Intros sind Insertions OBENDRAUF. 50 min Musik je Stunde liessen die
+  verkettete Uhr deshalb real ~7 min/h gegen die Wanduhr gewinnen
+  (Late-Night-Fenster startete 21:44 statt 23:00, die M3U war ~23:35
+  erschöpft = Stille bis 02:00). daybuild baut seither 57 min Musik je
+  Stunde (Bloecke :00-:28 / :28-:57, gegen den Picker-Ueberschuss
+  ~ +5-7 % und die Crossfade-Ersparnis ~ -2 % kalibriert) und haengt
+  der letzten Stunde einen Auffuell-Schwanz (Block C, letztes Fenster)
+  an, bis die effektive Tagesdeckung (Musiksumme minus Crossfade)
+  24 h + `day.fill_margin_min` erreicht - Ueberschuss schneidet der
+  02:00-Swap ab, Stille vor dem Swap gibt es nicht mehr.
+
 - **Rotation:** Ledger-Digest der letzten Lines im Prompt; n-Gramm-Check
   gegen Wiederholungen (M0.5.9: vor dem Vergleich werden feste Persona-
   Floskeln - Sign-off, Zeitcheck, Running-Gag-Phrasen - aus beiden
@@ -306,7 +319,7 @@ Der Picker pro Musikblock läuft in vier festen Schritten, jede Entscheidung wir
 
 **Schritt 3 — Sequenz-Bau (Duration-Matching):** Aus dem Screen-Rest (typisch 30-100 Songs) baut ein Backtracking-Algorithmus die Songfolge: Er wählt entlang der Energiekurve, kumuliert echte Datei-Laufzeiten und landet innerhalb ±30 s im Blockfenster (Subset-Sum-Logik; bei dieser Kandidatengröße in Millisekunden lösbar). Passt keine Kombination (z. B. 3 min Rest, aber kein passender Song): Schritt 4, ansonsten fertig.
 
-**Schritt 4 — Gummi:** Restzeit über Talk-over im Song-Intro, sanften früheren Fadeout oder einen kurzen Bed auffüllen. M0.5.8: Der Filler muss PASSEN (Suchfenster `gap - tolerance` bis `gap + gummi_max_extra_s`, Default 120 s, Auswahl nach minimaler Abweichung von der Lücke), nicht mehr der längste Kandidat sein - passt nichts, bleibt der Block unterfüllt (tote Zeit ist tolerierbar, der Anker-Drift der verketteten Uhr steckt sie weg).
+**Schritt 4 — Gummi:** Restzeit über Talk-over im Song-Intro, sanften früheren Fadeout oder einen kurzen Bed auffüllen. M0.5.8: Der Filler muss PASSEN (Suchfenster `gap - tolerance` bis `gap + gummi_max_extra_s`, Default 120 s, Auswahl nach minimaler Abweichung von der Lücke), nicht mehr der längste Kandidat sein - passt nichts, bleibt der Block unterfüllt (tote Zeit ist tolerierbar, der Anker-Drift der verketteten Uhr steckt sie weg). M0.5.9g: Reicht die Tagesmusik trotz 57-min-Stunden nicht bis 02:00, füllt daybuild einen Auffüll-Schwanz (Block C, letztes Fenster, dieselbe Picker-Pipeline) auf, bis die effektive Deckung 24 h + Puffer (`station.yaml day.fill_margin_min`) erreicht.
 
 **Rotation über Tage:** Jedes Spielen aktualisiert die Coollists; dadurch arbeitet der Sender die Bibliothek über Tage gleichmäßig durch, statt Favoriten zu loopen. Optionaler Config-Knob (M1+): Rotationsgewichte (z. B. Lieblingsstärken aus der Jellyfin-Bibliothek erhöhen die Ziehungswahrscheinlichkeit leicht). Die Woche-Statistik dieser Historie füttert den Sonntag-Countdown.
 

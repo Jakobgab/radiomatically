@@ -30,6 +30,13 @@
 #     Format, AudioMuse-Nachbarn tragen es; mehr City Pop = mehr Seeds.
 
 #
+# TRANSITORISCH (19.12.2026, M0.5.9g): Die breaks:-Einschraenkungen der
+# Nacht- und Overnight-Formate sind fuer die Testphase AUSKOMMENTIERT
+# (siehe late_night_low / the_night_shift / overnight_flow), damit die
+# Rolling-Backannounces zu JEDER Tageszeit vernuenftig getestet werden
+# koennen. GANZ AM ENDE, wenn alles andere perfekt laeuft, WIEDER
+# EINKOMMENTIEREN!
+#
 # SHOW-POLITIK (M0.5.2d; Slot-Logik v2.1 Rolling; Host-Modell v3):
 # Jede Show kriegt grundsaetzlich ALLE Host-Breaks (intro/backannounce/
 # outro, station.yaml voice.default_breaks). Nur die Show selbst nimmt
@@ -273,7 +280,12 @@ formats:
 
   late_night_low:
     name: "Late Night Low"
-    breaks: [outro]          # v2.1: nur Verabschiedung vor den News
+    # breaks: [outro]      # TRANSITORISCH AUSKOMMENTIERT (19.12.2026,
+                           # M0.5.9g-Testphase): Backannounces ueberall
+                           # testbar machen. GANZ AM ENDE, wenn alles
+                           # sonst perfekt laeuft, WIEDER EINKOMMENTIEREN
+                           # (v2.1-Originale: nur Verabschiedung vor den
+                           # News).
     seeds:
       - "Radiohead - No Surprises"
       - "The Smashing Pumpkins - 1979"
@@ -283,7 +295,11 @@ formats:
 
   the_night_shift:
     name: "The Night Shift"
-    breaks: [outro]          # v2.1: nur Verabschiedung vor den News
+    # breaks: [outro]      # TRANSITORISCH AUSKOMMENTIERT (19.12.2026,
+                           # M0.5.9g-Testphase): s. late_night_low -
+                           # GANZ AM ENDE wieder einkommentieren
+                           # (v2.1-Originale: nur Verabschiedung vor den
+                           # News).
     seeds:
       - "Empire of the Sun - We Are the People"
       - "Empire of the Sun - Alive"
@@ -293,8 +309,11 @@ formats:
 
   overnight_flow:
     name: "Overnight Flow"
-    breaks: []                # M0.5.2d: Autopilot 02-06, kein Host
-                               # (mood_grid: "almost unmoderated")
+    # breaks: []           # TRANSITORISCH AUSKOMMENTIERT (19.12.2026,
+                           # M0.5.9g-Testphase): s. late_night_low -
+                           # GANZ AM ENDE wieder einkommentieren
+                           # (M0.5.2d-Originale: Autopilot 02-06, kein
+                           # Host; mood_grid: "almost unmoderated").
     seeds:
       - "Pink Floyd - Us and Them"
       - "Dire Straits - Brothers in Arms"
@@ -317,4 +336,3 @@ formats:
       - "Eagles - Hotel California"
       - "The Rolling Stones - Sympathy for the Devil"
     exceptions: [double_shot]
-

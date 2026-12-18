@@ -11,6 +11,14 @@ audio:
   speech_lufs: -16        # Sprachclips; Musik bleibt unangetastet (SPEC 5)
   crossfade_s: 8          # nominale Crossfade-Ueberlappung der Playout-Uhr
 
+day:                       # Musiktag-Bau (daybuild, M0.5.9g)
+  fill_margin_min: 15      # Auffuell-Schwanz (Block C): Ziel fuer die
+                           # effektive Tagesdeckung (Musiksumme minus
+                           # Crossfade) = 24 h + dieser Puffer. Ueberhang
+                           # schneidet der 02:00-Swap ab - Stille vor dem
+                           # Swap gibt es damit nicht mehr (Fund 18.12.:
+                           # M3U erschöpft ~23:35).
+
 hour_anchors:
   news_at: "00:00"        # News-Fenster x:00:00-x:00:59 (SPEC 1.5)
   news_render_lead_min: 10   # Render um :50 fuer :00 (SPEC 4.1 Tier C)

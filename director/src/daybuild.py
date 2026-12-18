@@ -1,10 +1,11 @@
 """Tier-A-Musikbau (M0.2): Tagesplan -> Stundenuhr-Bloecke -> Playlist.
 
-Stundenuhr (SPEC 1.1): Musikblock A :05-:25 (20 min), Block B :27-:57
-(30 min). :00-:05 bleibt fuer News/Show-Intro reserviert (News kommen
-in M1; bis dahin laeuft dort einfach der vorherige Block weiter aus).
-Bloecke sind Zeitfenster, KEINE Songlisten: der Picker fuellt sie per
-Duration-Matching mit echten Datei-Laufen.
+Stundenuhr (SPEC 1.1): Musikblock A :00-:28 (28 min), Block B :28-:57
+(29 min) = 57 min Musik je Stunde (M0.5.9g, s.u.). Bloecke sind
+Zeitfenster, KEINE Songlisten: der Picker fuellt sie per
+Duration-Matching mit echten Datei-Laufen. News/Intros sind INSERTIONS
+OBENDRAUF (Voice-Queues), die M3U selbst spielt lueckenlos durch -
+Stundenuhr-Luecken existieren im Playout deshalb NIE.
 
 Der Builder ist reine Datenverarbeitung: kein Netzwerk, keine VM. Zwei
 Eigenschaften sind bewusst so:
@@ -39,7 +40,42 @@ from src import picker, schedule
 TZ = ZoneInfo("Europe/Vienna")
 
 # (key, start_minute, end_minute) je Stunde, SPEC 1.1
-BLOCKS = (("A", 5, 25), ("B", 27, 57))
+#
+# M0.5.9g (19.12.2026, On-Air-Fund 18.12.): 57 statt 50 min Musik je
+# Stunde. Mit 50 min/h gewann die verkettete Uhr real ~7 min/h gegen
+# die Wanduhr (Late-Night-Fenster startete real 21:44 statt 23:00, die
+# M3U war um ~23:35 erschöpft = Stille bis 02:00). Die alten
+# Stundenuhr-Luecken waren dafuer verantwortlich: sie existieren nur im
+# Plan, das Playout spielt die M3U kontinuierlich. 57 min/h sind gegen
+# den Picker-Ueberschuss (Toleranz + Gummi, am 18.12. beobachtet
+# ~ +5-7 %) und die Crossfade-Ersparnis (~ -2 % Wandzeit je Musik)
+# kalibriert; die Restdeckung bis zum vollen Sende-Tag macht der
+# Auffuell-Schwanz (Block C, unten).
+BLOCKS = (("A", 0, 28), ("B", 28, 57))
+
+# M0.5.9g: Auffuell-Schwanz. Effektive Deckung = Musiksumme minus
+# Crossfade-Ersparnis (je Songgrenze spart der 8-s-Crossfade overlap
+# Sekunden Wandzeit). Ziel = Sende-Tag-Laenge + Puffer. Insertions
+# (News/Hostlines) verlaengern den Tag zusaetzlich, sind aber nicht
+# garantiert - deshalb zaehlt nur die Musik. Ueberschuss schneidet der
+# 02:00-Swap ab (besser als Stille vor ihm).
+SEND_DAY_S = 24 * 3600
+FILL_MARGIN_MIN = 15   # station.yaml day.fill_margin_min (Default hier)
+
+
+def _coverage_s(songs: list, crossfade_s: float) -> float:
+    """Effektive Wandzeit-Deckung einer Songliste.
+
+    Musiksumme minus Crossfade-Ersparnis je Grenze. Insertions bleiben
+    bewusst unberuecksichtigt (nicht garantiert); Insertions-Grenzen
+    sparen real gar nichts, das Modell unterschaetzt die Deckung also
+    leicht - der Schwanz fuellt lieber etwas zu viel.
+    """
+    total = sum(max(float(s.get("duration_s") or 0), 1.0)
+               for s in songs or [])
+    if songs:
+        total -= float(crossfade_s) * (len(songs) - 1)
+    return max(total, 0.0)
 
 
 def _airtime(day: date, hour_absolute: int, minute: int) -> datetime:
@@ -141,6 +177,90 @@ def build_day(day: date, formats_cfg: dict, station_cfg: dict, songs: list,
             hours_out.append({"hour": h % 24, "day_offset": h // 24,
                               "blocks": blocks_out})
         win["hours"] = hours_out
+
+    # -------- M0.5.9g: Auffuell-Schwanz (Block C) --------------------
+    # Bloecke + Picker-Ueberschuss decken den Sende-Tag nur ungefaehr.
+    # Fehlt Musik, haengt der Builder der LETZTEN Stunde (flat-Reihen-
+    # folge) einen Block C an, bis die effektive Deckung reicht. Der
+    # Schwanz gehoert zum letzten Fenster (Nachtschwanz = Vortag),
+    # 02:00-Swap schneidet einen Ueberhang ab - Stille waere der einzige
+    # echte Fehler. Ohne Kandidaten bleibt der Schwanz aus (LEER-Log).
+    day_cfg = station_cfg.get("day") or {}
+    margin_min = float(day_cfg.get("fill_margin_min", FILL_MARGIN_MIN))
+    target_cov = SEND_DAY_S + margin_min * 60
+    xf = float(rules.get("crossfade_s", 8))
+    base_songs = [s for win in plan["windows"] for h in win.get("hours", [])
+                  for b in h.get("blocks", []) for s in b.get("songs", [])]
+    base_cov = _coverage_s(base_songs, xf)
+    if base_cov < target_cov:
+        last_win, last_hour, last_hod = None, None, -1
+        for win in sorted(plan["windows"], key=lambda w: w["start_hour"]):
+            for h in win.get("hours", []):
+                hod = 24 * int(h.get("day_offset", 0)) + int(h["hour"])
+                if hod >= last_hod:
+                    last_win, last_hour, last_hod = win, h, hod
+        if last_hour is not None:
+            fmt = fmts.get(last_win["format"], {})
+            h_abs = 24 * int(last_hour["day_offset"]) + int(last_hour["hour"])
+            start = _airtime(day, h_abs, 57)
+            rng = random.Random(
+                f"{prefix}-{day.isoformat()}-{last_win['key']}-"
+                f"{last_hour['hour']:02d}-C")
+            c_songs, c_log = [], []
+            mode = "underfilled"
+            for _attempt in range(12):
+                gap = target_cov - _coverage_s(base_songs + c_songs, xf)
+                if gap <= 0:
+                    break
+                pick = picker.pick_block(
+                    songs, fmt, gap, played, start.timestamp(), rng,
+                    rules, sim=sim)
+                for relaxed, note in (
+                    ({**rules, "artist_separation_min": 0},
+                     "FALLBACK Stufe 1: Artist-Sperre fuer den Schwanz gelockert"),
+                    ({**rules, "artist_separation_min": 0, "song_cooldown_h": 0},
+                     "FALLBACK Stufe 2: zusaetzlich Song-Coollist gelockert"),
+                ):
+                    if pick.songs:
+                        break
+                    pick = picker.pick_block(
+                        songs, fmt, gap, played, start.timestamp(), rng,
+                        relaxed, sim=sim)
+                    pick.log.insert(0, note)
+                if not pick.songs:
+                    pick.log.insert(
+                        0, "LEER: keine Kandidaten fuer den Auffuell-Schwanz")
+                    c_log.extend(pick.log)
+                    break
+                c_log.extend(pick.log)
+                mode = pick.mode
+                for i, s in enumerate(pick.songs):
+                    ts = start.timestamp() + i * 60
+                    plays.append({"artist": s["artist"], "title": s["title"],
+                                  "ts": ts, "fmt": last_win["format"]})
+                    played.append({"artist": s["artist"],
+                                   "title": s["title"], "ts": ts})
+                c_songs.extend(pick.songs)
+            if c_songs:
+                filled = sum(max(float(s.get("duration_s") or 0), 1.0)
+                             for s in c_songs)
+                c_log.insert(
+                    0, f"AUFFUELL-SCHWANZ: {len(c_songs)} Songs, "
+                       f"{picker._fmt_mmss(filled)} Musik -> Tagesdeckung "
+                       f"{picker._fmt_mmss(_coverage_s(base_songs + c_songs, xf))} "
+                       f"von {picker._fmt_mmss(target_cov)}")
+                last_hour["blocks"].append({
+                    "key": "C",
+                    "start": f"{last_hour['hour']:02d}:57",
+                    "end": f"{(last_hour['hour'] + 1) % 24:02d}:00",
+                    "target_s": round(target_cov - base_cov),
+                    "filled_s": round(filled, 1),
+                    "mode": mode,
+                    "songs": [{k: s.get(k) for k in
+                               ("artist", "title", "album", "path", "duration_s")}
+                              for s in c_songs],
+                    "log": c_log,
+                })
 
     with open(schedule.plan_path(state_dir, day), "w", encoding="utf-8") as f:
         json.dump(plan, f, ensure_ascii=False, indent=1)

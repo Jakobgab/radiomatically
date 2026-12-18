@@ -60,15 +60,24 @@ class TestDayBuild(unittest.TestCase):
         hours = [(w["key"], h["hour"], h["day_offset"])
                  for w in plan["windows"] for h in w["hours"]]
         self.assertEqual(len(hours), 24)
-        # jedes Stunde genau 2 Bloecke nach Stundenuhr (SPEC 1.1)
+        # jede Stunde 2 Bloecke nach Stundenuhr (SPEC 1.1, M0.5.9g:
+        # 57 min Musik/h), nur die LETZTE Stunde darf den Auffuell-
+        # schwanz (Block C) tragen
+        last_hod = max(24 * h["day_offset"] + h["hour"]
+                       for w in plan["windows"] for h in w["hours"])
         for w in plan["windows"]:
             for h in w["hours"]:
-                self.assertEqual([b["key"] for b in h["blocks"]], ["A", "B"])
-                a, b = h["blocks"]
-                self.assertEqual((a["start"], a["end"]), (f"{h['hour']:02d}:05", f"{h['hour']:02d}:25"))
-                self.assertEqual((b["start"], b["end"]), (f"{h['hour']:02d}:27", f"{h['hour']:02d}:57"))
-                self.assertEqual(a["target_s"], 1200)
-                self.assertEqual(b["target_s"], 1800)
+                hod = 24 * h["day_offset"] + h["hour"]
+                keys = [b["key"] for b in h["blocks"]]
+                if hod == last_hod:
+                    self.assertIn(keys, (["A", "B"], ["A", "B", "C"]))
+                else:
+                    self.assertEqual(keys, ["A", "B"])
+                a, b = h["blocks"][0], h["blocks"][1]
+                self.assertEqual((a["start"], a["end"]), (f"{h['hour']:02d}:00", f"{h['hour']:02d}:28"))
+                self.assertEqual((b["start"], b["end"]), (f"{h['hour']:02d}:28", f"{h['hour']:02d}:57"))
+                self.assertEqual(a["target_s"], 1680)
+                self.assertEqual(b["target_s"], 1740)
                 self.assertGreaterEqual(len(a["songs"]), 1)
                 self.assertGreaterEqual(len(b["songs"]), 1)
 
@@ -100,12 +109,16 @@ class TestDayBuild(unittest.TestCase):
         for win in plan["windows"]:
             for hour in win["hours"]:
                 for block in hour["blocks"]:
-                    if block["log"] and block["log"][0].startswith("FALLBACK"):
+                    # Block C (Auffuell-Schwanz) darf die Fallback-Leiter
+                    # nutzen wie jeder andere Block auch (Doku-String);
+                    # Fallback-Blöcke des Tages sind ebenfalls ausgenommen.
+                    if block["key"] == "C" or (
+                            block["log"] and block["log"][0].startswith("FALLBACK")):
                         continue
                     for s in block["songs"]:
                         ts = daybuild._airtime(
                             DAY, hour["hour"] + 24 * hour["day_offset"],
-                            5 if block["key"] == "A" else 27).timestamp()
+                            {"A": 0, "B": 28, "C": 57}.get(block["key"], 0)).timestamp()
                         by_artist.setdefault(s["artist"], []).append(ts)
         for artist, tss in by_artist.items():
             if len(tss) < 2:
@@ -117,9 +130,9 @@ class TestDayBuild(unittest.TestCase):
                     f"Artist {artist} zweimal innerhalb 50 min ({t2 - t1} s)")
 
     def test_cooldown_blocks_recent_seed(self):
-        # Fleetwood Mac - Dreams lief um 06:05: darf im ganzen Morgenfenster
+        # Fleetwood Mac - Dreams lief um 06:00: darf im ganzen Morgenfenster
         # (alles innerhalb der 8-h-Coollist) nicht mehr auftauchen
-        ts = daybuild._airtime(DAY, 6, 5).timestamp()
+        ts = daybuild._airtime(DAY, 6, 0).timestamp()
         played = [{"artist": "Fleetwood Mac", "title": "Dreams", "ts": ts}]
         plan, plays = _build(self.state_dir, played=played)
         morning = next(w for w in plan["windows"] if w["key"] == "morning")
@@ -164,6 +177,129 @@ class TestDayBuild(unittest.TestCase):
             DAY, CONF["formats"], CONF["station"], LIB,
             played, self.state_dir, sim=SIM)
         self.assertEqual(raw1, plays2, "Rebuild muss identisch bleiben")
+
+
+class TestFillTail(unittest.TestCase):
+    """M0.5.9g: Auffuell-Schwanz (Block C) bis 24-h-Deckung.
+
+    Der Sende-Tag ist 24 h; die Stundenziele decken ihn nur ungefaehr
+    (Picker-Ueberschuss). Fehlt Musik, haengt daybuild der letzten
+    Stunde Block C an, bis die effektive Deckung (Musiksumme minus
+    Crossfade) 24 h + fill_margin_min erreicht.
+    """
+
+    DAY = date(2027, 3, 5)
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = os.path.join(self.tmp.name, "state")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _lib(n=800):
+        return [{"path": f"/music/a{i}.mp3", "artist": f"Artist {i}",
+                 "title": f"Titel {i}", "album": f"Album {i}",
+                 "genre": "Rock", "duration_s": 240.0}
+                for i in range(n)]
+
+    @staticmethod
+    def _conf(margin=15):
+        return {
+            "planner": {"seed_prefix": "t"},
+            "mood_grid": [{"key": "tag", "start_hour": 2, "end_hour": 26,
+                           "mood": "x", "energy": "medium",
+                           "density": "medium", "formats": ["alles"]}],
+            "formats": {"alles": {"name": "Alles",
+                                  "seeds": ["Artist 1 - Titel 1"]}},
+            "station": {"rules": {}, "audio": {},
+                        "day": {"fill_margin_min": margin}},
+        }
+
+    def _sim(self, lib):
+        return {"artist 1 - titel 1": [
+            {"author": s["artist"], "title": s["title"],
+             "album": s.get("album", ""), "distance": 0.1}
+            for s in lib]}
+
+    def _build(self, margin=15, lib=None):
+        lib = lib or self._lib()
+        conf = self._conf(margin)
+        # cfg-Form: build_day(formats_cfg, station_cfg, ...)
+        return daybuild.build_day(
+            self.DAY, conf, conf["station"], lib, [], self.state_dir,
+            sim=self._sim(lib))
+
+    @staticmethod
+    def _cov(plan):
+        songs = [s for w in plan["windows"] for h in w.get("hours", [])
+                 for b in h.get("blocks", []) for s in b.get("songs", [])]
+        return daybuild._coverage_s(songs, 8.0)
+
+    def test_coverage_helper(self):
+        songs = [{"duration_s": 100.0}, {"duration_s": 200.0}]
+        self.assertEqual(daybuild._coverage_s(songs, 8.0), 292.0)
+        self.assertEqual(daybuild._coverage_s([], 8.0), 0.0)
+
+    def test_tail_fills_to_target(self):
+        plan, plays = self._build()
+        # Diskrete Songlaengen: der Schwanz landet innerhalb EINES Songs
+        # am Ziel (Restluecke < Songlaenge passt in keinen Track), aber
+        # sicher UEBER dem 24-h-Sende-Tag.
+        target = 24 * 3600 + 15 * 60
+        cov = self._cov(plan)
+        self.assertGreaterEqual(cov, 24 * 3600,
+                                "Tagesdeckung muss mindestens 24 h sein")
+        self.assertGreaterEqual(cov, target - 300,
+                                "Schwanz muss bis auf Song-Restfuellung "
+                                "an das Ziel heranreichen")
+        # Block C sitzt auf der LETZTEN Stunde (flat-Reihenfolge)
+        last = max((24 * h["day_offset"] + h["hour"], w, h)
+                   for w in plan["windows"] for h in w["hours"])
+        _hod, win, hour = last
+        keys = [b["key"] for b in hour["blocks"]]
+        self.assertEqual(keys, ["A", "B", "C"])
+        self.assertTrue(hour["blocks"][2]["songs"])
+        self.assertEqual(hour["blocks"][2]["start"], f"{hour['hour']:02d}:57")
+        # C-Songs stehen auch in plays (Ledger) und M3U
+        n_c = len(hour["blocks"][2]["songs"])
+        self.assertEqual(len(plays),
+                         sum(len(b["songs"]) for w in plan["windows"]
+                             for h in w["hours"] for b in h["blocks"]))
+        lines = daybuild.m3u_lines(plan)
+        self.assertEqual(lines[-1],
+                         hour["blocks"][2]["songs"][-1]["path"])
+        self.assertGreater(n_c, 0)
+
+    def test_tail_off_when_covered(self):
+        # Sehr knapper Puffer: Base-Build deckt mit der uniformen
+        # synthetischen Bibliothek ~21.7 h -> Ziel 24 h - 180 min liegt
+        # darunter, der Schwanz bleibt aus
+        plan, _ = self._build(margin=-180)
+        for w in plan["windows"]:
+            for h in w["hours"]:
+                self.assertEqual([b["key"] for b in h["blocks"]], ["A", "B"])
+
+    def test_tail_deterministic(self):
+        p1, plays1 = self._build()
+        p2, plays2 = self._build()
+        self.assertEqual(plays1, plays2)
+        self.assertEqual(daybuild.m3u_lines(p1), daybuild.m3u_lines(p2))
+
+    def test_tail_empty_format_stays_out(self):
+        # Letztes Fenster ohne Kandidaten: kein Behelf, kein C-Block
+        conf = self._conf()
+        conf["formats"]["alles"] = {"name": "Leer",
+                                    "seeds": ["Niemand - Nichts"]}
+        plan, plays = daybuild.build_day(
+            self.DAY, conf, conf["station"], self._lib(50), [],
+            self.state_dir)
+        self.assertEqual(plays, [])
+        for w in plan["windows"]:
+            for h in w["hours"]:
+                self.assertEqual([b["key"] for b in h["blocks"]], ["A", "B"])
 
 
 class TestEmptyFormat(unittest.TestCase):
