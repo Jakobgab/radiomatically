@@ -68,10 +68,15 @@ music = mksafe(music)
 # Song 227 startete 38 s spaeter als prognostiziert). Die handge-
 # schriebene Transition macht die Uhr exakt; fade.in/fade.out sind
 # reine Pegelrampen im 8-s-Fenster.
+# M0.5.9b-Fix: In 2.4 bekommt die cross-Transition RECORDS, nicht die
+# nackten Quellen (doc-2.4.6/migrating "Crossfade" + crossfade.liq-Beispiel:
+# ending.source/starting.source, .db_level, .metadata). Vorher wurden die
+# Records direkt an fade.out/fade.in gereicht = Typfehler = Liquidsoap
+# startete nach dem Restart nicht mehr (Crash-Loop, kein Mount an Icecast).
 def to_next(old, new) =
   add(normalize=false, [
-    fade.out(type="sin", duration=8., old),
-    fade.in(type="sin", duration=8., new)
+    fade.out(type="sin", duration=8., old.source),
+    fade.in(type="sin", duration=8., new.source)
   ])
 end
 music = cross(to_next, music)
