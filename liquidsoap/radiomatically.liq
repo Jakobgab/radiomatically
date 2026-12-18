@@ -58,28 +58,33 @@ music = playlist(id="music", mode="normal", reload_mode="watch", "/onair/playlis
 # mksafe: bei leerer/fehlerhafter Playlist stille Sicherheit statt Absturz
 music = mksafe(music)
 
-# Deterministische Ueberblendung (M0.5.9): der Folgesong startet EXAKT
-# crossfade_s (Station-Config, Plan-Modell: 8 s) vor dem Ende des
-# Vorgaengers. Vorher nutzte der 2.4-Auto-crossfade (duration=5.,
-# fade 3./3.) eine pegelabhaengige Transition (0 bis ~3 s Ueberlappung,
-# mitunter gar keine) - die Playout-Uhr rechnet aber fest 8 s je
-# Grenze, deshalb war JEDE Song-Ende-Prognose real 5-8 s zu frueh
-# (On-Air-Fund 18.12.2026: Drift wuchs real nur ~0.5 s je Grenze,
-# Song 227 startete 38 s spaeter als prognostiziert). Die handge-
-# schriebene Transition macht die Uhr exakt; fade.in/fade.out sind
-# reine Pegelrampen im 8-s-Fenster.
-# M0.5.9b-Fix: In 2.4 bekommt die cross-Transition RECORDS, nicht die
-# nackten Quellen (doc-2.4.6/migrating "Crossfade" + crossfade.liq-Beispiel:
-# ending.source/starting.source, .db_level, .metadata). Vorher wurden die
-# Records direkt an fade.out/fade.in gereicht = Typfehler = Liquidsoap
-# startete nach dem Restart nicht mehr (Crash-Loop, kein Mount an Icecast).
-def to_next(old, new) =
-  add(normalize=false, [
-    fade.out(type="sin", duration=8., old.source),
-    fade.in(type="sin", duration=8., new.source)
-  ])
-end
-music = cross(to_next, music)
+# Deterministische Ueberblendung (M0.5.9c): crossfade mit 8 s in ALLEN
+# drei Parametern - Uebergangsfenster (duration) und beide Fadelaengen.
+# Der Folgesong startet EXAKT 8 s vor dem Ende des Vorgaengers =
+# Plan-Modell (station.yaml audio.crossfade_s: 8 - bei Config-Aenderung
+# diese Zahlen hier mitdenken).
+# Die 2.4.7-Stdlib baut crossfade als cross() mit FESTER sin-Transition
+# (cross.simple: add(fade.out(a), fade.in(b)) + persist_overrides,
+# src/libs/fades.liq im Savonet-Tag v2.4.7) - NICHT pegelabhaengig
+# (das war die falsche M0.5.9-Annahme, gespeist vom cross.smart-Beispiel
+# der Doku). Vorher stand hier duration=5., fade 3./3. - das reale
+# Timing traf das 8-s-Plan-Modell nicht (On-Air-Fund 18.12.2026: Uhr
+# lief je Songgrenze mehrere Sekunden vor).
+# M0.5.9/M0.5.9b hatten eine handgeschriebene Transition via
+# cross(to_next, music) versucht; die kompilierte nicht (2.4-Records:
+# old.source/new.source), und die Typ-Interferenz des eigenen
+# Transition-Defs vergiftete im selben Compile auch die Fallback-
+# Transitions (to_breaks/to_music: "Error 5"; der Compiler stoppt beim
+# ERSTEN Fehler, deshalb sah man die Kaskade erst nach dem Record-Fix).
+# Loesung: zurueck zur stdlib-crossfade - dieselbe Transition, die
+# crossfade intern verwendet, nur 8/8/8 statt 5/3/3: semantisch
+# dasselbe Ziel (feste 8-s-Ueberlappung), null eigener Uebergangs-Code.
+music = crossfade(
+  duration  = 8.,
+  fade_in   = 8.,
+  fade_out  = 8.,
+  music
+)
 
 # ---------------------------------------------------------------- Voice
 # Zwei getrennte Queues: News duerfen/kommen exakt (unterbrechen),
