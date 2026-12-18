@@ -30,19 +30,28 @@
 #     Format, AudioMuse-Nachbarn tragen es; mehr City Pop = mehr Seeds.
 
 #
-# SHOW-POLITIK (M0.5.2d; Slot-Logik v2.1 Rolling): Jede Show kriegt
-# grundsaetzlich ALLE Host-Breaks (intro/backannounce/outro, station.yaml
-# voice.default_breaks). Nur die Show selbst nimmt sich heraus, was sie
-# nicht will:
+# SHOW-POLITIK (M0.5.2d; Slot-Logik v2.1 Rolling; Host-Modell v3):
+# Jede Show kriegt grundsaetzlich ALLE Host-Breaks (intro/backannounce/
+# outro, station.yaml voice.default_breaks). Nur die Show selbst nimmt
+# sich heraus, was sie nicht will:
 #   breaks: []          kompletter Autopilot, kein Host (Overnight)
 #   breaks: [outro]     nur Verabschiedung vor den News (Late Night):
 #                       Das Outro ist Teil des untrennbaren Outro+News-
 #                       Blocks, die Show verabschiedet sich selbst (v2.1)
-#   host: "<id>"        Show-Host-Override (station.yaml hosts.)
-#   hosts: {intro: x, backannounce: y, news: z}   Host je Aufgabe
-#   intro_clip: "<datei>"   eigenes Programm-Intro (statisch, Jakobs
-#                       Produktion, <onair>/imaging/; sonst Stations-
-#                       Fallback voice.program_intro_clip)
+#   host: "<id>"        PRO FORMAT genau EIN Host (v3, Jakob 18.12.2026;
+#                       station.yaml hosts.definitions)
+#   host: [a, b]        Liste: deterministische Zufallsauswahl EINES
+#                       Hosts pro Sendung (Seed Tag|Format) - alle Zeilen
+#                       derselben Show sprechen denselben Host. Aufgabe-
+#                       spezifische hosts:-Maps gibt es nicht mehr; die
+#                       News behalten news_hosts (Alternierung).
+#   Intro-Clip:        KEIN intro_clip-Key mehr - die Datei wird per
+#                       Namenskonvention erkannt: <onair>/imaging/
+#                       intro_<fmt_key>.mp3 (Format "album_marathon" ->
+#                       intro_album_marathon.mp3). Fehlt sie, greift der
+#                       Stations-Fallback voice.program_intro_clip.
+#                       Die News haben ihr eigenes, separates Intro
+#                       (news.intro_clip in station.yaml).
 # Keine Planminuten mehr (v2.1): backannounce rollt (min. 10 min nach
 # der letzten Sprech-Einheit, erste Songluecke), das Outro haengt
 # unmittelbar vor den News. News laufen IMMER x:00:00-x:00:59 -

@@ -162,24 +162,38 @@ class TestVoiceConf(unittest.TestCase):
 
 class TestHosts(unittest.TestCase):
     FMT = {"formats": {
-        "drive": {"name": "D", "hosts": {"news": "june"},
-                  "host": "hostless"},
+        "drive": {"name": "D", "host": "hostless"},
+        "pool": {"name": "P", "host": ["a", "b"]},
         "autopilot": {"name": "A", "breaks": []},
     }}
 
-    def test_kaskade_show_override_dann_show_default_dann_station(self):
-        # Aufgabe-Override gewinnt
-        self.assertEqual(voice.resolve_host(STATION, self.FMT, "drive",
-                                            "news"), "june")
-        # ohne Override: Show-Default
-        self.assertEqual(voice.resolve_host(STATION, self.FMT, "drive",
-                                            "intro"), "hostless")
+    def test_pro_format_genau_ein_host(self):
+        # Show-Default (String) gewinnt; KEINE Aufgabe-Overrides mehr
+        self.assertEqual(voice.resolve_host(STATION, self.FMT, "drive", ""),
+                         "hostless")
         # ohne Show-Default: Stations-Default
         self.assertEqual(voice.resolve_host(STATION, self.FMT,
-                                            "autopilot", "intro"),
+                                            "autopilot", ""),
                          "marlow")
         # unbekanntes Format: Stations-Default
-        self.assertEqual(voice.resolve_host(STATION, self.FMT, "?", "outro"),
+        self.assertEqual(voice.resolve_host(STATION, self.FMT, "?", ""),
+                         "marlow")
+
+    def test_host_liste_deterministisch_pro_sendung(self):
+        # Liste -> EINER aus dem Pool, deterministisch fuer Tag+Format
+        # (alle Zeilen der Show sprechen denselben Host, auch ueber
+        # Render/Adopt-Retrys hinweg)
+        d = DAY.isoformat()
+        h1 = voice.resolve_host(STATION, self.FMT, "pool", d)
+        self.assertIn(h1, ["a", "b"])
+        self.assertEqual(voice.resolve_host(STATION, self.FMT, "pool", d),
+                         h1)
+        h2 = voice.resolve_host(STATION, self.FMT, "pool",
+                                "2099-09-09")
+        self.assertIn(h2, ["a", "b"])
+        # leere Liste -> Stations-Default
+        fmt2 = {"formats": {"x": {"host": []}}}
+        self.assertEqual(voice.resolve_host(STATION, fmt2, "x", ""),
                          "marlow")
 
     def test_news_host_ids(self):
@@ -191,15 +205,41 @@ class TestHosts(unittest.TestCase):
             ("solo", "solo"))
         self.assertEqual(voice.news_host_ids({}), ("", ""))
 
-    def test_speaker_ref_und_gags(self):
-        self.assertEqual(voice.speaker_ref_for(STATION, "marlow"),
+    def test_speaker_ref_namenskonvention(self):
+        # expliziter speaker_ref in station.yaml gewinnt
+        self.assertEqual(voice.speaker_ref_for(STATION, "marlow", "/state"),
                          "spk_marlow")
-        # leer = None = Engine-Default (Env)
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            os.makedirs(os.path.join(tmp.name, "voice"))
+            p = os.path.join(tmp.name, "voice", "june.wav")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("x")
+            # leer + Datei vorhanden -> Namenskonvention <state>/voice/
+            # <host>.wav (Host "june" -> june.wav)
+            self.assertEqual(voice.speaker_ref_for(STATION, "june",
+                                                   tmp.name), p)
+            # Datei fehlt -> None = Env-Default
+            self.assertIsNone(voice.speaker_ref_for(
+                STATION, "unbekannt", tmp.name))
+        finally:
+            tmp.cleanup()
+        # ohne state_dir bleibt None (Env-Default)
         self.assertIsNone(voice.speaker_ref_for(STATION, "june"))
-        self.assertIsNone(voice.speaker_ref_for(STATION, "unbekannt"))
-        self.assertEqual(voice.running_gags(STATION, "june"),
-                         ["the espresso counter"])
-        self.assertEqual(voice.running_gags(STATION, "?"), [])
+        self.assertIsNone(voice.speaker_ref_for(STATION, "unbekannt", "/x"))
+
+    def test_gag_entries_und_running_gags(self):
+        station = {"hosts": {"definitions": {"matto": {"running_gags": [
+            "plain gag",
+            {"phrase": "fourteen??", "hint": "Zahl-14-Reaktion"},
+        ]}}}}
+        self.assertEqual(voice.running_gags(station, "matto"),
+                         ["plain gag", "fourteen??"])
+        ents = voice.gag_entries(station, "matto")
+        self.assertEqual(ents[0], {"phrase": "plain gag", "hint": ""})
+        self.assertEqual(ents[1]["phrase"], "fourteen??")
+        self.assertEqual(ents[1]["hint"], "Zahl-14-Reaktion")
+        self.assertEqual(voice.running_gags(station, "?"), [])
 
 
 class TestGags(unittest.TestCase):
@@ -209,7 +249,8 @@ class TestGags(unittest.TestCase):
             led = Ledger(os.path.join(tmp.name, "ledger.json"))
             gags = voice.usable_gags(led, STATION, "marlow", "afternoon",
                                      DAY.isoformat())
-            self.assertIn("the coffee machine on floor two", gags)
+            self.assertEqual([g["phrase"] for g in gags],
+                             ["the coffee machine on floor two"])
             # gebucht: nicht mehr frei in derselben Sendung
             led.record_gag_use("the coffee machine on floor two",
                                "afternoon", DAY.isoformat())
@@ -219,13 +260,72 @@ class TestGags(unittest.TestCase):
             # anderes Fenster: wieder frei (max. 1x pro Sendung)
             gags = voice.usable_gags(led, STATION, "marlow", "evening",
                                      DAY.isoformat())
-            self.assertEqual(gags, ["the coffee machine on floor two"])
+            self.assertEqual([g["phrase"] for g in gags],
+                             ["the coffee machine on floor two"])
             # Substring-Erkennung bucht den Einsatz
             voice.detect_gags(led, STATION, "june",
                               "Later: the espresso counter is closed.",
                               "evening", DAY.isoformat())
             self.assertTrue(led.gag_used_in_show(
                 "the espresso counter", "evening", DAY.isoformat()))
+        finally:
+            tmp.cleanup()
+
+    def test_hint_im_prompt(self):
+        # Gag-Eintraege mit hint: Prompt zeigt phrase + Einsatz-Anweisung
+        block = persona._gags_block(
+            [{"phrase": "fourteen??", "hint": "react to the number 14"}])
+        self.assertIn("fourteen?? - react to the number 14", block)
+        # Strings bleiben phrase-only (Abwaertskompatibilitaet)
+        block2 = persona._gags_block(["old style gag"])
+        self.assertIn("- old style gag", block2)
+        self.assertNotIn("hint", block2)
+
+
+class TestProgramClip(unittest.TestCase):
+    """v3 (Jakob 18.12.2026): Intro-Clips werden per Namenskonvention
+    intro_<fmt_key>.mp3 erkannt, KEIN intro_clip-Key in formats.yaml
+    mehr; Stations-Fallback greift nur noch, wenn die Konventions-Datei
+    fehlt."""
+
+    def test_namenskonvention_und_fallback(self):
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            onair = tmp.name
+            img = os.path.join(onair, "imaging")
+            os.makedirs(img)
+            station = {"voice": {"program_intro_clip": "programm-intro.mp3"}}
+            fmt = {"formats": {"album_marathon": {"name": "AM"}}}
+            dur = lambda p: 5.0  # noqa: E731
+            # nichts da: kein Clip
+            self.assertEqual(
+                voice.program_clip_for(station, fmt, "album_marathon",
+                                       onair, duration_fn=dur),
+                (None, 0.0))
+            # Konventions-Datei -> genau diese
+            with open(os.path.join(img, "intro_album_marathon.mp3"),
+                      "w", encoding="utf-8") as f:
+                f.write("x")
+            clip, d = voice.program_clip_for(station, fmt, "album_marathon",
+                                             onair, duration_fn=dur)
+            self.assertEqual(clip, "/onair/imaging/intro_album_marathon.mp3")
+            self.assertEqual(d, 5.0)
+            # anderes Format ohne eigene Datei: noch kein Fallback da
+            self.assertEqual(
+                voice.program_clip_for(station, fmt, "other_show",
+                                       onair, duration_fn=dur),
+                (None, 0.0))
+            # Fallback-Datei -> greift nur fuer Shows ohne eigene
+            with open(os.path.join(img, "programm-intro.mp3"), "w",
+                      encoding="utf-8") as f:
+                f.write("x")
+            clip, d = voice.program_clip_for(station, fmt, "other_show",
+                                             onair, duration_fn=dur)
+            self.assertEqual(clip, "/onair/imaging/programm-intro.mp3")
+            # eigenes Intro gewinnt weiter ueber Fallback
+            clip, d = voice.program_clip_for(station, fmt, "album_marathon",
+                                             onair, duration_fn=dur)
+            self.assertEqual(clip, "/onair/imaging/intro_album_marathon.mp3")
         finally:
             tmp.cleanup()
 

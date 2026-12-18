@@ -35,8 +35,10 @@ Slots (Slot-Logik v2.1 "Rolling", Jakobs Entscheidung 18.12.2026):
 Die KI bekommt die exakt berechnete Playout-Uhr-Zeit (auf die Minute
 gerundet) UND die Songs, die real davor/danach laufen (aus der Uhr,
 nicht aus der Plan-Rechnung). Hosts sind zentral konfigurierbar
-(station.yaml `hosts:`), Aufloesung: Show-Override je Aufgabe ->
-Show-Default -> Stations-Default; jede Zeile wird im Ledger attribuiert
+(station.yaml `hosts:`), Aufloesung v3 (Jakob 18.12.2026): PRO FORMAT
+genau EIN Host (`host:` in formats.yaml, Liste = deterministische
+Zufallswahl pro Sendung) -> Stations-Default; jede Zeile wird im
+Ledger attribuiert
 (zwei Prompt-Sichten: eigene Phrasen + thematisch ueber alle Hosts),
 Running Gags zaehlt das Ledger (max. 1x pro Sendung, SPEC 1.5).
 
@@ -54,6 +56,7 @@ Netzwerk-Teile werden lazy importiert bzw. injiziert.
 import json
 import logging
 import os
+import random
 from datetime import date, datetime, timedelta
 
 from src import orchestrate, persona
@@ -124,16 +127,23 @@ def host_def(station_cfg: dict | None, host_id: str) -> dict:
 
 
 def resolve_host(station_cfg: dict | None, formats_cfg: dict | None,
-                 fmt_key: str, task: str) -> str:
-    """Aufloesung Aufgabe -> Host: Show-Override je Aufgabe ->
-    Show-Default-Host -> Stations-Default-Host (SPEC 1.5)."""
+                 fmt_key: str, day_iso: str = "") -> str:
+    """Aufloesung Format -> Host (v3, Jakob 18.12.2026): PRO FORMAT
+    genau EIN Host. `host: "<id>"` in formats.yaml setzt ihn direkt,
+    `host: [a, b]` waehlt deterministisch pro Sendung (Seed Tag|Format)
+    EINEN aus der Liste - alle Zeilen derselben Show sprechen damit
+    garantiert denselben Host, auch ueber Render/Adopt-Retrys hinweg.
+    Aufgabe-spezifische Overrides (`hosts:`-Map) gibt es NICHT mehr;
+    die News behalten ihr eigenes Modell (news_hosts-Alternierung).
+    Ohne Angabe: Stations-Default-Host."""
     fmt = ((formats_cfg or {}).get("formats") or {}).get(fmt_key) or {}
-    override = (fmt.get("hosts") or {}).get(task)
-    if override:
-        return str(override)
-    show_default = fmt.get("host")
-    if show_default:
-        return str(show_default)
+    host = fmt.get("host")
+    if isinstance(host, (list, tuple)):
+        pool = [str(x).strip() for x in host if str(x).strip()]
+        if pool:
+            return random.Random(f"{day_iso}|{fmt_key}").choice(pool)
+    elif host:
+        return str(host)
     return hosts_conf(station_cfg)["default_host"]
 
 
@@ -144,14 +154,47 @@ def news_host_ids(station_cfg: dict | None) -> tuple[str, str]:
     return pair[0], pair[1]
 
 
-def speaker_ref_for(station_cfg: dict | None, host_id: str) -> str | None:
-    """Clone-Referenz des Hosts; None/leer = Engine-Default (Env)."""
-    return (host_def(station_cfg, host_id).get("speaker_ref") or None)
+def speaker_ref_for(station_cfg: dict | None, host_id: str,
+                    state_dir: str | None = None) -> str | None:
+    """Clone-Referenz des Hosts (v3, Jakob 18.12.2026): Expliziter
+    speaker_ref in station.yaml gewinnt; sonst Namenskonvention
+    <state>/voice/<host_id>.wav (Host "matto" -> matto.wav - die
+    Datei wird vom Programm anhand des Host-Namens gefunden, kein
+    Config-Eintrag noetig). Fehlt beides: None = Engine-Default
+    (Env LLAMACPP_TTS_SPEAKER_REF)."""
+    ref = str(host_def(station_cfg, host_id).get("speaker_ref")
+              or "").strip()
+    if ref:
+        return ref
+    if state_dir and host_id:
+        cand = os.path.join(state_dir, "voice", f"{host_id}.wav")
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def gag_entries(station_cfg: dict | None, host_id: str) -> list[dict]:
+    """Running-Gag-Eintraege als [{phrase, hint}] (v3): Eintrag kann
+    ein String (nur Phrase) oder eine Map {phrase, hint} sein. Der
+    Hint sagt der KI, WIE/WANN der Gag einzusetzen ist; gebucht und
+    substring-erkannt wird NUR die phrase - sie ist der stabile
+    Schluessel fuer Ledger (gag_used_in_show/record_gag_use) und
+    detect_gags. Paraphrasierte Einsaetze bleiben unentdeckt und
+    der Gag frei (sichere Richtung, bestehende Semantik)."""
+    out = []
+    for g in (host_def(station_cfg, host_id).get("running_gags") or []):
+        if isinstance(g, dict):
+            phrase = str(g.get("phrase") or "").strip()
+            if phrase:
+                out.append({"phrase": phrase,
+                            "hint": str(g.get("hint") or "").strip()})
+        elif str(g).strip():
+            out.append({"phrase": str(g).strip(), "hint": ""})
+    return out
 
 
 def running_gags(station_cfg: dict | None, host_id: str) -> list[str]:
-    return [str(g) for g in (host_def(station_cfg, host_id)
-                             .get("running_gags") or [])]
+    return [e["phrase"] for e in gag_entries(station_cfg, host_id)]
 
 
 # ---------------------------------------------------------------- Show
@@ -289,13 +332,14 @@ def context_for_break(flat: list, target: datetime, idx: int, btype: str,
 
 
 def usable_gags(ledger, station_cfg: dict | None, host_id: str,
-                show_key: str, day_iso: str) -> list[str]:
+                show_key: str, day_iso: str) -> list[dict]:
     """Running Gags, die in dieser Sendung noch frei sind (max. 1x pro
-    Sendung, Jakobs Entscheidung 18.12.2026)."""
+    Sendung, Jakobs Entscheidung 18.12.2026) - als Eintraege inkl.
+    Hint fuer den Prompt."""
     out = []
-    for gag in running_gags(station_cfg, host_id):
-        if not ledger.gag_used_in_show(gag, show_key, day_iso):
-            out.append(gag)
+    for e in gag_entries(station_cfg, host_id):
+        if not ledger.gag_used_in_show(e["phrase"], show_key, day_iso):
+            out.append(e)
     return out
 
 
@@ -426,28 +470,32 @@ def wav_duration_s(path: str) -> float | None:
 def program_clip_for(station_cfg: dict | None, formats_cfg: dict | None,
                      fmt_key: str, onair_dir: str,
                      duration_fn=None) -> tuple[str | None, float]:
-    """Statischer Programm-Intro-Clip der Show (Jakobs Produktion).
-
-    Kaskade: format.intro_clip (formats.yaml) -> station
-    voice.program_intro_clip. Ablage: <onair>/imaging/<name>.
-    None = kein Clip (nicht konfiguriert oder Datei fehlt) - der Slot
-    laeuft dann ohne Clip weiter. Rueckgabe (Queue-Pfad, Dauer in s).
+    """Statischer Programm-Intro-Clip der Show (v3, Jakob 18.12.2026):
+    Shows haben KEINEN intro_clip-Key mehr - die Datei wird per Namens-
+    konvention erkannt: <onair>/imaging/intro_<fmt_key>.mp3 (Format
+    "album_marathon" -> intro_album_marathon.mp3). Fehlt sie, greift der
+    Stations-Fallback voice.program_intro_clip; fehlt auch der oder
+    existiert keine der Dateien: None = der Slot laeuft ohne Clip.
+    Die News haben ihr eigenes, SEPARATES Intro (news.intro_clip,
+    news.py - Namenskonvention greift hier nicht).
+    Rueckgabe (Queue-Pfad, Dauer in s).
     """
-    fmt = ((formats_cfg or {}).get("formats") or {}).get(fmt_key) or {}
-    name = str(fmt.get("intro_clip")
-               or voice_conf(station_cfg)["program_intro_clip"] or "")
-    if not name:
-        return None, 0.0
-    rel = os.path.join("imaging", name)
-    path = os.path.join(onair_dir, rel)
-    if not os.path.exists(path):
-        log.warning("Programm-Intro-Clip fehlt: %s (Slot laeuft ohne)",
-                    path)
-        return None, 0.0
-    dur = (duration_fn or _clip_duration)(path)
-    if not dur or dur <= 0:
-        return None, 0.0
-    return os.path.join("/onair", rel), dur
+    names = [f"intro_{fmt_key}.mp3"]
+    fb = voice_conf(station_cfg)["program_intro_clip"]
+    if fb and fb not in names:
+        names.append(fb)
+    for name in names:
+        rel = os.path.join("imaging", name)
+        path = os.path.join(onair_dir, rel)
+        if not os.path.exists(path):
+            continue
+        dur = (duration_fn or _clip_duration)(path)
+        if not dur or dur <= 0:
+            continue
+        return os.path.join("/onair", rel), dur
+    log.warning("Programm-Intro-Clip fehlt: intro_%s.mp3 "
+                "(Slot laeuft ohne)", fmt_key)
+    return None, 0.0
 
 
 def _clip_duration(path: str) -> float | None:
@@ -1032,7 +1080,7 @@ def _plan_rolling(clock, flat, conf, station_cfg, formats_cfg, state_dir,
     # bauen - Ledger-Digest und Gags koennen seit der Planung wachsen.
     win = show_after(flat, idx)
     host_id = resolve_host(station_cfg, formats_cfg,
-                           win.get("format", ""), "backannounce")
+                           win.get("format", ""), day_iso)
     show_key = win.get("key", "")
     gags = usable_gags(ledger, station_cfg, host_id, show_key, day_iso)
     # Songs seit der letzten Sprech-Einheit: die KI weiss exakt, was
@@ -1057,7 +1105,8 @@ def _plan_rolling(clock, flat, conf, station_cfg, formats_cfg, state_dir,
             m = render_break("backannounce", target, target, ctx,
                              recent, ledger, state_dir, onair_dir,
                              speaker_ref=speaker_ref_for(station_cfg,
-                                                        host_id))
+                                                        host_id,
+                                                        state_dir))
         except Exception as exc:  # noqa: BLE001
             log.warning("Render backannounce %s fehlgeschlagen (%s), "
                         "retry", target, exc)
@@ -1114,7 +1163,7 @@ def _plan_outro(news_hour_dt: datetime, news_marker: dict, clock, flat,
     win = (flat[idx][3] or {}) if 0 <= idx < len(flat) else \
         show_after(flat, idx)
     host_id = resolve_host(station_cfg, formats_cfg,
-                           win.get("format", ""), btype)
+                           win.get("format", ""), day_iso)
     show_key = win.get("key", "")
     gags = usable_gags(ledger, station_cfg, host_id, show_key, day_iso)
     interrupted = (news_marker.get("mode") == "interrupt")
@@ -1146,7 +1195,8 @@ def _plan_outro(news_hour_dt: datetime, news_marker: dict, clock, flat,
             m = render_break(btype, news_hour_dt, target, ctx, recent,
                              ledger, state_dir, onair_dir,
                              speaker_ref=speaker_ref_for(station_cfg,
-                                                          host_id))
+                                                          host_id,
+                                                          state_dir))
         except Exception as exc:  # noqa: BLE001
             log.warning("Render outro %s fehlgeschlagen (%s), retry",
                         news_hour_dt, exc)
@@ -1236,7 +1286,7 @@ def _plan_intro(hour_dt: datetime, news_marker: dict, clock, flat: list,
                        "fmt": fmt_key, "duration_s": 0.0})
         write_marker(state_dir, btype, planned, marker)
         return
-    host_id = resolve_host(station_cfg, formats_cfg, fmt_key, btype)
+    host_id = resolve_host(station_cfg, formats_cfg, fmt_key, day_iso)
     gags = usable_gags(ledger, station_cfg, host_id, show_key, day_iso)
     program_start = win.get("key") != cur_win.get("key")
     ctx = context_for_break(flat, target, idx, btype,
@@ -1255,7 +1305,8 @@ def _plan_intro(hour_dt: datetime, news_marker: dict, clock, flat: list,
             m = render_break(btype, planned, target, ctx, recent, ledger,
                              state_dir, onair_dir,
                              speaker_ref=speaker_ref_for(station_cfg,
-                                                          host_id))
+                                                          host_id,
+                                                          state_dir))
         except Exception as exc:  # noqa: BLE001
             log.warning("Render intro %s fehlgeschlagen (%s), retry",
                         planned, exc)
@@ -1347,7 +1398,8 @@ def _day_start_tick(now: datetime, station_cfg: dict,
         if _rendering_fresh(marker, now):
             return
         host_id = resolve_host(station_cfg, formats_cfg,
-                               win.get("format", ""), btype)
+                               win.get("format", ""),
+                               day_start.date().isoformat())
         ctx = context_for_break(flat, day_start, -1, btype,
                                 host_id=host_id,
                                 ledger_digest=ledger.digest(host=host_id),
@@ -1365,7 +1417,8 @@ def _day_start_tick(now: datetime, station_cfg: dict,
                 m = render_break(btype, planned, day_start, ctx, recent,
                                  ledger, state_dir, onair_dir,
                                  speaker_ref=speaker_ref_for(station_cfg,
-                                                              host_id))
+                                                              host_id,
+                                                              state_dir))
             except Exception as exc:  # noqa: BLE001
                 log.warning("Render 02:00-Intro fehlgeschlagen (%s), "
                             "retry", exc)

@@ -310,7 +310,8 @@ def render_news_blocks(blocks: list[str], hosts: list[str], slot: datetime,
         wav_out = os.path.join(state_dir, "voice", "raw", rel + ".wav")
         mp3_out = os.path.join(onair_dir, rel + ".mp3")
         tts.synthesize(text, wav_out,
-                       speaker_ref=voice.speaker_ref_for(station_cfg, host))
+                       speaker_ref=voice.speaker_ref_for(station_cfg,
+                                                         host, state_dir))
         dur = voice.wav_duration_s(wav_out)
         if dur is None or not (BLOCK_CLIP_MIN_S <= dur <= BLOCK_CLIP_MAX_S):
             raise RuntimeError(
@@ -671,7 +672,8 @@ def render_probe(station_cfg: dict | None = None,
                            f"news_{now.strftime('%Y%m%d_%H%M%S')}_b{i + 1}")
         wav_out = os.path.join(state, "voice", "raw", rel + ".wav")
         tts.synthesize(text, wav_out,
-                       speaker_ref=voice.speaker_ref_for(station_cfg, host))
+                       speaker_ref=voice.speaker_ref_for(station_cfg,
+                                                         host, state))
         merged.append((wav_out, text, host))
         log.info("Probe-Block %d/%d (Host %s): %s", i + 1, len(blocks),
                  host, text[:60])

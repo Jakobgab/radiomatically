@@ -9,7 +9,7 @@
 - Stack: **Liquidsoap + Icecast** auf vm-services, **Director** (Python) als Sendeleitung, Musik via NFS von tank.
 - LLM: Gemma-4-12B (llama.cpp) auf vm-intelligence:8080. TTS: **S2 Pro** auf :8083, Host-Stimme = Jakobs Clone-Referenz, per Request (`/tts` + `speaker_ref`).
 - Stationsprache durchgängig **Englisch**, Persona-Stil **amerikanisch**.
-- **News-Hosts:** genau zwei Hosts aus der Host-Verwaltung (`news_hosts`, identisch waere erlaubt). Das Bulletin sind GETRENNNTE Clips je Block, die Stimmen alternieren LOGISCH: Block 1 spricht IMMER News-Host 1, dann 2, 1, 2 ... egal welche Bloecke existieren; jede Stunde beginnt neu mit Host 1 (Jakobs Entscheidung, 18.12.2026).
+- **News-Hosts:** News-Hosts aus der Host-Verwaltung (`news_hosts`, Liste; identisch waere erlaubt - vorerst nur "matto", zweite ID spaeter einfach anhaengen). Das Bulletin sind GETRENNNTE Clips je Block, die Stimmen alternieren LOGISCH: Block 1 spricht IMMER News-Host 1, dann 2, 1, 2 ... egal welche Bloecke existieren; jede Stunde beginnt neu mit Host 1 (Jakobs Entscheidung, 18.12.2026).
 - **Imaging-Stimme (Promo-Voice):** vorgefertigte Audio-Lines für Sendungsnamen („The B-Side Album Hour"), produziert und abgemischt von Jakob (Effekte/Post sind seine Domäne, Support bei Bedarf). Der Director spielt nur Dateien.
 - **VRAM:** sequenzielles Rendering, nie parallel (Abschnitt 4.3).
 - **Keine Redundanz-Maschinerie:** fällt was aus, fallen Ansagen aus; Musik läuft weiter. Der Sender ist privat, Verfügbarkeit ist unkritisch.
@@ -207,8 +207,11 @@ vom News-Push MIT gepusht (FIFO: Outro zuerst).
 **Programm-Intro-Clips (statisch, Jakob produziert):** Ertoenen am
 Programmanfang bzw. bei Programmfortsetzung nach den News, NICHT nach
 normalem Host-Break; im Resume-Fall nach dem fortgesetzten Song.
-Kaskade: format.intro_clip (formats.yaml) -> Stations-Fallback
-voice.program_intro_clip; Ablage in <onair>/imaging/. Kein Fade-IN in
+v3 (Jakob 18.12.2026): KEIN intro_clip-Key je Format mehr - die Datei
+wird per Namenskonvention erkannt: <onair>/imaging/intro_<fmt_key>.mp3
+(Format "album_marathon" -> intro_album_marathon.mp3). Fehlt sie,
+greift der Stations-Fallback voice.program_intro_clip. Die News haben
+ihr eigenes, SEPARATES Intro (news.intro_clip). Kein Fade-IN in
 den Clip (er startet trocken), nur Fade/Crossfade NACH dem Clip in den
 Folgesong; alle Dauern stehen in der Playout-Uhr. Sonderfall 02:00
 (Programmanfang ohne News): Der Clip laeuft am Songrand der alten
@@ -216,11 +219,20 @@ Nacht (der neue Sende-Tag beginnt), Host-Zeile nur, wenn die Show-Politik
 intro erlaubt.
 
 **Host-Verwaltung (station.yaml `hosts:`):** Hosts zentral
-konfiguriert (ID, speaker_ref = Clone-Referenz oder Env-Default,
-Persoenlichkeit, Running Gags). Aufloesung Kaskade: Show-Override je
-Aufgabe (format.hosts.<task>) -> Show-Default (format.host) ->
-Stations-Default (hosts.default_host). TTS speaker_ref PRO REQUEST
-(llamacpp-Engine).
+konfiguriert (ID, speaker_ref, Persoenlichkeit, Running Gags).
+Aufloesung v3 (Jakob 18.12.2026): PRO FORMAT genau EIN Host -
+format.host (String) oder Liste (deterministische Zufallswahl EINES
+Hosts pro Sendung, Seed Tag|Format: alle Zeilen derselben Show
+sprechen denselben Host) -> Stations-Default (hosts.default_host).
+Aufgabe-spezifische Overrides (hosts:-Map) ENTFALLEN; die News
+behalten ihr eigenes Modell (news_hosts-Alternierung, SPEC 0).
+TTS speaker_ref PRO REQUEST (llamacpp-Engine); Kaskade v3: expliziter
+speaker_ref in station.yaml -> Namenskonvention <state>/voice/
+<host_id>.wav (Host "matto" -> matto.wav, keine Config noetig) ->
+Env-Default (LLAMACPP_TTS_SPEAKER_REF). Running Gags v3: Eintrag
+String (Phrase) oder {phrase, hint} - der Hint ist die Einsatz-
+Anweisung im Prompt, gebucht/erkannt wird NUR die phrase (Substring,
+stabiler Ledger-Schluessel).
 
 **Ledger v2:** Ein gemeinsames Ledger bleibt; jede Zeile traegt die
 Host-ID. Zwei Prompt-Sichten: eigene Zeilen (Phrasen-Dedupe) + alle

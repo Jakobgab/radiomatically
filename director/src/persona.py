@@ -70,11 +70,22 @@ def _songs(entries) -> str:
     return ", then ".join(entries)
 
 
+def _gag_line(g) -> str:
+    """Ein Gag-Eintrag als Prompt-Zeile: Strings bleiben phrase-only,
+    Eintraege {phrase, hint} (v3, Jakob 18.12.2026) zeigen den Hint
+    als Einsatz-Anleitung dahinter."""
+    if isinstance(g, dict):
+        phrase = str(g.get("phrase") or "").strip()
+        hint = str(g.get("hint") or "").strip()
+        return phrase + (f" - {hint}" if hint else "")
+    return str(g)
+
+
 def _gags_block(gags: list) -> str:
     """Running-Gags-Sektion (nur wenn Gags fuer diese Sendung frei sind)."""
     if not gags:
         return ""
-    lines = "\n".join(f"- {g}" for g in gags)
+    lines = "\n".join(f"- {_gag_line(g)}" for g in gags)
     return f"""
 Running gags you may weave in if it fits naturally (each at most once \
 per show, none of them mandatory):

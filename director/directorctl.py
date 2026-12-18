@@ -616,7 +616,7 @@ def _slots_data(args) -> dict:
             w = voice.show_after(flat, j)
             rd["show_after"] = w.get("key", "")
             rd["host"] = voice.resolve_host(
-                station, formats, w.get("format", ""), "backannounce")
+                station, formats, w.get("format", ""), day_iso)
             rd["allowed"] = "backannounce" in voice.allowed_break_types(
                 formats, flat, j, vconf, mt.hour)
         rolling_by_hour.setdefault(_roll_hour(mt), []).append(rd)
@@ -657,7 +657,7 @@ def _slots_data(args) -> dict:
               "target": _iso(target), "idx": idx,
               "host": voice.resolve_host(station, formats,
                                          w.get("format", ""),
-                                         "backannounce"),
+                                         day_iso),
               "allowed": allowed,
               "song": _song_info(flat[idx]) if 0 <= idx < len(flat) else None,
               "show_after": w.get("key", "")}
@@ -768,7 +768,8 @@ def _slots_data(args) -> dict:
                 od["song"] = _song_info(flat[j])
                 w = (flat[j][3] or {})
                 od["host"] = voice.resolve_host(
-                    station, formats, w.get("format", ""), "outro")
+                    station, formats, w.get("format", ""),
+                    day_iso)
                 od["allowed"] = "outro" in voice.current_break_types(
                     formats, flat, j, vconf, hour_dt.hour)
             nd["outro"] = od
