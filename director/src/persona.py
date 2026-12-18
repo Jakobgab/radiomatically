@@ -242,6 +242,9 @@ o'clock, the news: ...").
 fewer parts are fine, never pad an empty block.
 - Source material may be in German: translate it into English and \
 keep names, numbers and facts exact.
+- Never retell a story that an earlier bulletin already reported, \
+unless something genuinely NEW happened - the user message lists \
+what already aired.
 - No emojis, no markdown, no source attributions. If no station \
 name is given above, never mention any station name and never \
 invent one.
@@ -249,11 +252,22 @@ invent one.
 
 
 def news_user_prompt(context: dict) -> str:
-    return f"""\\
+    already = ""
+    rep = [str(a) for a in (context.get("already_reported") or [])]
+    if rep:
+        lines = "\n".join(f"- {a}" for a in rep)
+        already = f"""
+Stories already reported in earlier bulletins (OLD NEWS - do NOT \
+retell any of them; skip such items entirely. Only include such a \
+story if it has a genuinely NEW development, and then report ONLY \
+the new part, freshly worded):
+{lines}
+"""
+    return f"""\
 Time: {context['hour']} o'clock
 Headlines grouped by block (Austria / Europe / World):
 
 {context['items']}
-
+{already}
 Write the news bulletin parts, separated by lines containing only %%%, \
 in exactly the block order listed above."""

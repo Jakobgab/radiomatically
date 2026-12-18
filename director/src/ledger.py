@@ -116,11 +116,14 @@ class Ledger:
     # ------------------------------------------------------------- Zeilen
 
     def recent_lines(self, n_lines: int = 12, window_h: float = 36.0,
-                     host: str | None = None) -> list[str]:
+                     host: str | None = None,
+                     kind: str | None = None) -> list[str]:
         """Letzte gesprochene Zeilen (Validierung gegen Wiederholung).
 
         host=None: alle Zeilen (thematische Sicht ueber alle Hosts);
-        host="x": nur die eigenen (Phrasen-Dedupe der eigenen Stimme).
+        host="x": nur die eigenen (Phrasen-Dedupe der eigenen Stimme);
+        kind="news": nur News-Bloecke (Generator-seitiges Story-Dedupe,
+        M0.5.7: der News-Prompt muss wissen, was schon gesendet wurde).
         """
         now = time.time()
         out = []
@@ -128,6 +131,8 @@ class Ledger:
             if now - l["t"] >= window_h * 3600:
                 continue
             if host is not None and (l.get("host") or "") != host:
+                continue
+            if kind is not None and (l.get("kind") or "") != kind:
                 continue
             out.append(l["text"])
             if len(out) >= n_lines:

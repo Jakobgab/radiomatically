@@ -464,6 +464,37 @@ class TestRenderJob(unittest.TestCase):
         self.assertEqual(m["status"], "failed")
         self.assertEqual(m["target"], dt(15, 0).isoformat())
 
+    @mock.patch("src.news.render_news_blocks")
+    @mock.patch("src.news.generate_bulletin", return_value=BULLETIN)
+    @mock.patch.object(S, "NEWS_FEEDS",
+                       ["https://rss.orf.at/news.xml"])
+    def test_prompt_kennt_schon_gesendete_storys(self, mgen, mblocks):
+        # M0.5.7, On-Air-Fund 18.12.: Feeds liefern stundenlang dieselben
+        # Storys; ohne Wissen ueber alte Bulletins erzaehlt Gemma sie nach
+        # und scheitert an der 5-Gramm-Sperre. Der Prompt bekommt die
+        # News-Zeilen der letzten Stunden (nur kind=news, keine Host-Zeilen).
+        mblocks.return_value = [
+            {"text": "Block 1", "host": "marlow",
+             "clip": "/onair/voice/.../b1.mp3", "duration_s": 18.0}]
+        self.env.ledger.add_line(
+            "At least 15 people have died in a boat accident off the "
+            "coast of Lampedusa.", kind="news", host="marlow")
+        self.env.ledger.add_line(
+            "Matto sagte etwas ganz anderes ueber Musik.",
+            kind="backannounce", host="matto")
+        news.render_news_job(dt(15, 0), STATION, self.env.state,
+                             self.env.onair, self.env.ledger,
+                             dt(14, 50),
+                             fetcher=lambda urls, n: [
+                                 ("AUSTRIA", "rss.orf.at", ["A1"])])
+        ctx = mgen.call_args[0][0]
+        self.assertTrue(any("coast of Lampedusa" in a
+                           for a in ctx["already_reported"]))
+        # Host-Zeilen duerfen NICHT in die Already-Liste (keine News)
+        self.assertTrue(all("Matto" not in a
+                            for a in ctx["already_reported"]))
+
+
     @mock.patch.object(S, "NEWS_FEEDS", [])
     def test_ohne_feeds_skipped_marker(self):
         # NEWS_FEEDS leer: Skip-Marker MIT target (das Stunden-Intro
@@ -486,6 +517,35 @@ class TestRenderJob(unittest.TestCase):
                                  self.env.onair, self.env.ledger,
                                  dt(14, 50),
                                  fetcher=lambda urls, n: [])
+
+
+class TestNewsDedupePrompt(unittest.TestCase):
+    """M0.5.7: Generator-seitiges Story-Dedupe im News-Prompt."""
+
+    def test_context_mit_recent_news(self):
+        ctx = news.context_for_news(
+            dt(15, 0), [("AUSTRIA", "orf", ["A1"])],
+            recent_news=["Alte Story vom Lampedusa-Unglueck."])
+        self.assertEqual(ctx["already_reported"],
+                         ["Alte Story vom Lampedusa-Unglueck."])
+        self.assertEqual(ctx["hour"], 3)
+
+    def test_context_ohne_recent_news(self):
+        ctx = news.context_for_news(dt(15, 0),
+                                    [("AUSTRIA", "orf", ["A1"])])
+        self.assertEqual(ctx["already_reported"], [])
+
+    def test_user_prompt_verbietet_nacherzaehlung(self):
+        ctx = {"hour": 3, "items": "[AUSTRIA - orf]\n- A1",
+               "already_reported": [
+                   "At least 15 people have died off the coast of Lampedusa."]}
+        prompt = persona.news_user_prompt(ctx)
+        self.assertIn("off the coast of Lampedusa", prompt)
+        self.assertIn("do NOT", prompt)
+        self.assertIn("OLD NEWS", prompt)
+        # ohne already_reported: kein Dedupe-Block (Abwaertskompatibilitaet)
+        prompt2 = persona.news_user_prompt({"hour": 3, "items": "x"})
+        self.assertNotIn("OLD NEWS", prompt2)
 
 
 # ------------------------------------------------------------------- Tick

@@ -86,6 +86,10 @@ class TestHostAttribution(unittest.TestCase):
         # thematische Sicht: alle
         allv = led.recent_lines(12)
         self.assertEqual(set(allv), {"Marlow sagt was", "June sagt was"})
+        # kind-Sicht (M0.5.7): nur News-Zeilen, fuer das
+        # Generator-seitige Story-Dedupe des News-Prompts
+        only_news = led.recent_lines(12, kind="news")
+        self.assertEqual(only_news, ["June sagt was"])
 
     def test_digest_zwei_sichten(self):
         led = _ledger(self.tmp.name)

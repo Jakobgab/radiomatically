@@ -47,6 +47,9 @@ log = logging.getLogger("radiomatically.news")
 
 NEWS_TYPE = "news"
 DEFAULT_RENDER_LEAD_MIN = 10
+RECENT_NEWS_WINDOW_H = 6.0   # Story-Dedupe-Fenster: so lange zaehlt eine
+                             # gesendete Meldung als "alt" fuer den Prompt
+                             # (M0.5.7); 36 h wuerden den Abend aushungern
 DEFAULT_FIRST_HOUR = 6     # News 06:00-23:00; nachts Autopilot ohne News
 DEFAULT_LAST_HOUR = 23
 NEWS_MIN_CHARS = 150       # Zeit-Check + 3-4 Kurzmeldungen (gesamt)
@@ -206,10 +209,24 @@ def _format_items(feed_titles: list[tuple]) -> str:
     return "\n\n".join(parts)
 
 
-def context_for_news(slot: datetime, feed_titles: list[tuple]) -> dict:
-    """Prompt-Kontext: gesprochene Stunde + geordnete Schlagzeilen."""
+def context_for_news(slot: datetime, feed_titles: list[tuple],
+                     recent_news: list[str] | None = None) -> dict:
+    """Prompt-Kontext: gesprochene Stunde + geordnete Schlagzeilen +
+    bereits gesendete Storys.
+
+    recent_news (M0.5.7, On-Air-Fund 18.12.2026): Die News-Bloecke der
+    letzten Stunden aus dem Ledger. Grund: Feeds liefern ueber Stunden
+    dieselben Storys; ohne dieses Wissen erzaehlt Gemma die Top-Story
+    der letzten Stunde nach, story-eigene Wortfolgen ("off the coast
+    of Lampedusa") kollidieren mit der 5-Gramm-Validierung, und das
+    Bulletin wird verworfen (18 UND 19 Uhr hintereinander). Der Prompt
+    verbietet die Nacherzaehlung jetzt Generator-seitig; die
+    Validierung bleibt als Backstop scharf.
+    """
     slot = orchestrate._vienna(slot)
-    return {"hour": slot.hour % 12 or 12, "items": _format_items(feed_titles)}
+    return {"hour": slot.hour % 12 or 12,
+            "items": _format_items(feed_titles),
+            "already_reported": [str(t) for t in (recent_news or [])]}
 
 
 def generate_bulletin(ctx: dict) -> str:
@@ -412,7 +429,10 @@ def render_news_job(slot: datetime, station_cfg: dict, state_dir: str,
     feed_titles = fetch(S.NEWS_FEEDS, conf["num_items"])
     if not feed_titles:
         raise RuntimeError("keine Schlagzeilen aus den Feeds")
-    ctx = context_for_news(slot, feed_titles)
+    recent_news = (ledger.recent_lines(12, window_h=RECENT_NEWS_WINDOW_H,
+                                       kind=NEWS_TYPE)
+                   if hasattr(ledger, "recent_lines") else [])
+    ctx = context_for_news(slot, feed_titles, recent_news=recent_news)
     ctx["station_name"] = persona.speakable_station_name(station_cfg)
     host1, host2 = voice.news_host_ids(station_cfg)
     raw = generate_bulletin(ctx)
