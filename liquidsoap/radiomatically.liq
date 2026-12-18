@@ -58,16 +58,23 @@ music = playlist(id="music", mode="normal", reload_mode="watch", "/onair/playlis
 # mksafe: bei leerer/fehlerhafter Playlist stille Sicherheit statt Absturz
 music = mksafe(music)
 
-# Weiche Uebergaenge zwischen Songs (Radio-Gefuehl). Der 2.4-crossfade
-# entscheidet nach db_level, ob voll ueberblendet oder nur ein Rand
-# gefadet wird - die alten handgeschriebenen 3s-Transitionen sind damit
-# eingeschlossen (fade_in/fade_out=3. sind ohnehin die Defaults).
-music = crossfade(
-  duration  = 5.,
-  fade_in   = 3.,
-  fade_out  = 3.,
-  music
-)
+# Deterministische Ueberblendung (M0.5.9): der Folgesong startet EXAKT
+# crossfade_s (Station-Config, Plan-Modell: 8 s) vor dem Ende des
+# Vorgaengers. Vorher nutzte der 2.4-Auto-crossfade (duration=5.,
+# fade 3./3.) eine pegelabhaengige Transition (0 bis ~3 s Ueberlappung,
+# mitunter gar keine) - die Playout-Uhr rechnet aber fest 8 s je
+# Grenze, deshalb war JEDE Song-Ende-Prognose real 5-8 s zu frueh
+# (On-Air-Fund 18.12.2026: Drift wuchs real nur ~0.5 s je Grenze,
+# Song 227 startete 38 s spaeter als prognostiziert). Die handge-
+# schriebene Transition macht die Uhr exakt; fade.in/fade.out sind
+# reine Pegelrampen im 8-s-Fenster.
+def to_next(old, new) =
+  add(normalize=false, [
+    fade.out(type="sin", duration=8., old),
+    fade.in(type="sin", duration=8., new)
+  ])
+end
+music = cross(to_next, music)
 
 # ---------------------------------------------------------------- Voice
 # Zwei getrennte Queues: News duerfen/kommen exakt (unterbrechen),

@@ -77,16 +77,28 @@ class TestPlayClockBasics(unittest.TestCase):
         self.assertIsNone(c.playing_at(BASE - timedelta(seconds=5)))
 
     def test_insertionen_verschieben(self):
-        # Insertion nach Song 0: alles Danach rueckt um dur-overlap
+        # M0.5.9: Insertionen spielen TROCKEN (keine Ueberblendung,
+        # .liq to_breaks/to_music) - der Clip belegt seine VOLEN Dauer,
+        # die Songgrenze mit Insertion bekommt KEINE Crossfade-
+        # Gutschrift. Vorher: dur-overlap UND Grenze -8 -> Prognosen
+        # hinter einem Break liefen ~16 s zu frueh.
         ins = [{"key": "k", "after_idx": 0, "duration_s": 40.0,
                 "kind": "news", "note": ""}]
         c = clock.PlayClock(flat_of(180, 200, 220), 0, BASE, overlap_s=8,
                             insertions=ins)
-        self.assertEqual(c.end(0), BASE + timedelta(seconds=172))
-        self.assertEqual(c.start(1),
-                         BASE + timedelta(seconds=172 + 32))
+        # Grenze mit Clip = trockener Schnitt: Song laeuft voll
+        self.assertEqual(c.end(0), BASE + timedelta(seconds=180))
+        # Clip (40 s) belegt voll, Song 1 startet danach
+        self.assertEqual(c.start(1), BASE + timedelta(seconds=220))
         # Song 0 selbst bleibt unberuehrt
         self.assertEqual(c.start(0), BASE)
+        # Grenze 1 (ohne Insertion) ueberlappt wieder um 8 s
+        self.assertEqual(c.end(1), BASE + timedelta(seconds=412))
+        self.assertEqual(c.start(2), BASE + timedelta(seconds=412))
+        # playing_at: Song 0 laeuft bis zur vollen Dauer (kein Fade)
+        idx, off = c.playing_at(BASE + timedelta(seconds=179))
+        self.assertEqual(idx, 0)
+        self.assertIsNone(c.playing_at(BASE + timedelta(seconds=181)))
 
 
 class TestInsertionenPersistenz(unittest.TestCase):

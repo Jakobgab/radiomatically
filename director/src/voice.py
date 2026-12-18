@@ -57,6 +57,7 @@ import json
 import logging
 import os
 import random
+import re
 from datetime import date, datetime, timedelta
 
 from src import orchestrate, persona
@@ -272,7 +273,8 @@ def context_for_break(flat: list, target: datetime, idx: int, btype: str,
                       gags: list | None = None,
                       program_start: bool = False,
                       first_past_idx: int | None = None,
-                      news_block: dict | None = None) -> dict:
+                      news_block: dict | None = None,
+                      gag_phrases: list[str] | None = None) -> dict:
     """Prompt-Kontext fuer einen Slot an der Grenze nach Song idx.
 
     past/upcoming sind die Songs, die REAL davor/danach laufen (aus der
@@ -327,6 +329,10 @@ def context_for_break(flat: list, target: datetime, idx: int, btype: str,
         "news_block": news_block or {},
         "host": host_id,
         "gags": list(gags or []),
+        # M0.5.9: ALLE Gag-Phrasen aller Hosts - nur fuer die Validierung
+        # (strip_fixed_phrases), nicht fuer den Prompt (der kriegt nur
+        # die noch freien Gags via "gags").
+        "gag_phrases": list(gag_phrases or []),
         "ledger_digest": ledger_digest,
     }
 
@@ -354,6 +360,60 @@ def detect_gags(ledger, station_cfg: dict | None, host_id: str,
 
 
 # ---------------------------------------------------------------- Validate
+
+# M0.5.9, On-Air-Fund 18.12.2026: Bewusst GLEICHBLEIBENDE Floskeln der
+# Persona duerfen die 5-Gramm-Wiederholungspruefung NICHT ausloesen.
+# Fund: (a) Der News-System-Prompt zwingt den letzten Bulletin-Block
+# auf die feste Sign-off-Zeile "More music right here on <Sender>." -
+# nach der ersten erfolgreichen News des Tages lag deren Sign-off in
+# den letzten 12 Ledger-Zeilen und JEDES Folge-Bulletin starb am
+# letzten Block ("Block N: 5-Wort-Wiederholung", 18/19/20 Uhr nachein-
+# ander). (b) Host-Lines mit Running-Gag-Phrasen ("if you ignore all
+# better") kollidierten mit aelteren Gag-Einsaetzen aus dem Vorfenster
+# und wurden verworfen. Die Pruefung soll STORY-Wiederholung verhindern,
+# nicht Persona-Stil - deshalb werden diese Floskeln vor dem Vergleich
+# aus BEIDEN Seiten entfernt, der Rest bleibt scharf.
+FIXED_PHRASE_PATTERNS = [
+    # News-Sign-off (System-Prompt-Vorgabe, mit und ohne Sendername)
+    re.compile(r"more\s+music\s+right\s+(?:here\s+on\s+[^.,;:!?]*"
+               r"|after\s+this)\.?", re.IGNORECASE),
+    # Zeitcheck-Opener des ersten News-Blocks ("It's 20 o'clock, ...")
+    re.compile(r"it'?s\s+\d{1,2}\s+o'?clock\s*,\s*the\s+news\s*:",
+               re.IGNORECASE),
+]
+
+
+def strip_fixed_phrases(text: str, extra: list[str] | None = None) -> str:
+    """Entfernt gleichbleibende Floskeln (News-Sign-off, Zeitcheck,
+    Running-Gag-Phrasen) aus dem Text - fuer die Wiederholungspruefung.
+
+    extra = zusaetzliche exakte Phrasen (z. B. alle Gag-Phrasen aller
+    Hosts). Rueckgabe: Text ohne diese Floskeln, Whitespace normale-
+    isiert; nur fuer N-Gramm-/Exakt-Vergleiche gedacht, nicht on air.
+    """
+    out = text or ""
+    for pat in FIXED_PHRASE_PATTERNS:
+        out = pat.sub(" ", out)
+    for ph in extra or []:
+        ph = str(ph or "").strip()
+        if ph:
+            out = re.sub(re.escape(ph), " ", out, flags=re.IGNORECASE)
+    return " ".join(out.split())
+
+
+def all_gag_phrases(station_cfg: dict | None) -> list[str]:
+    """Gag-Phrasen ALLER Host-Definitionen (nicht nur des Sprechers).
+
+    Die Recent-Lines im Validierungs-Set stammen von jedem Host, Gags
+    sind persona-Festeinrichtung - deshalb stripped die Validierung
+    alle, egal wer die neue Zeile spricht.
+    """
+    out: list[str] = []
+    defs = hosts_conf(station_cfg).get("definitions") or {}
+    for hid in defs:
+        out.extend(running_gags(station_cfg, hid))
+    return out
+
 
 def _words(line: str) -> list[str]:
     return [w for w in "".join(ch.lower() if ch.isalnum() else " "
@@ -407,9 +467,16 @@ def validate_line(line: str, ctx: dict, recent_lines: list[str],
             (ctx["next_show"] and ctx["next_show"].lower() in low) or
             any(mentions(u) for u in ctx["upcoming"])):
         return False, "kein Bezug auf naechste Show"
-    if text.lower() in [r.lower() for r in recent_lines]:
+    # M0.5.9: Exakt-/N-Gramm-Vergleich gegen die um feste Floskeln
+    # (Sign-off, Zeitcheck, Gag-Phrasen) bereinigten Texte - Persona-
+    # Stil darf nicht als Wiederholung zaehlen, Story-Inhalt bleibt
+    # scharf. Gags: ctx["gag_phrases"] = alle Phrasen aller Hosts.
+    gag_phrases = [str(g) for g in (ctx.get("gag_phrases") or [])]
+    fixed = strip_fixed_phrases(text, gag_phrases)
+    fixed_recent = [strip_fixed_phrases(r, gag_phrases) for r in recent_lines]
+    if fixed and fixed.lower() in [r.lower() for r in fixed_recent]:
         return False, "exakte Wiederholung"
-    if recent_lines and _has_repeat_ngram(text, recent_lines):
+    if fixed_recent and _has_repeat_ngram(fixed, fixed_recent):
         return False, "5-Wort-Wiederholung"
     return True, "ok"
 
@@ -889,9 +956,11 @@ def voice_units(clock) -> list[tuple]:
     nach Song k spielt an der Grenze end(k) - genau dort, wo die Uhr
     sie auch ansetzt. MEHRERE Einheiten an derselben Grenze (Outro+
     News-Block, dann Intro-Zeile, dann Programm-Clip) spielen
-    sequenziell: jede startet nach Dauer minus Crossfade der vorherigen
-    (dasselbe Modell wie _ins_shift, sonst wuerde die Kette die Intro-
-    Zeile ueberhoeren)."""
+    sequenziell und TROCKEN: jede startet nach der vollen Dauer der
+    vorherigen (M0.5.9: die .liq-Queues kennen KEINE Ueberblendung,
+    to_breaks startet Clips trocken und to_music faded nur den ersten
+    Sekundenbereich des Folgesongs hoch - der Clip belegt also seine
+    volle Dauer, kein Crossfade-Anteil)."""
     by_idx: dict[int, list] = {}
     for ins in clock.insertions:
         by_idx.setdefault(int(ins.get("after_idx", 0)), []).append(ins)
@@ -901,7 +970,7 @@ def voice_units(clock) -> list[tuple]:
         for ins in group:
             dur = max(float(ins.get("duration_s") or 0), 0.0)
             out.append((t, t + timedelta(seconds=dur), ins))
-            t += timedelta(seconds=max(dur - clock.overlap, 0.0))
+            t += timedelta(seconds=dur)
     out.sort(key=lambda x: x[0])
     return out
 
@@ -1090,7 +1159,8 @@ def _plan_rolling(clock, flat, conf, station_cfg, formats_cfg, state_dir,
     ctx = context_for_break(flat, target, idx, "backannounce",
                             host_id=host_id,
                             ledger_digest=ledger.digest(host=host_id),
-                            gags=gags, first_past_idx=first_past)
+                            gags=gags, first_past_idx=first_past,
+                            gag_phrases=all_gag_phrases(station_cfg))
     ctx["station_name"] = persona.speakable_station_name(station_cfg)
 
     marker = {"status": "rendering", "type": "backannounce",
@@ -1177,7 +1247,8 @@ def _plan_outro(news_hour_dt: datetime, news_marker: dict, clock, flat,
     ctx = context_for_break(flat, target, idx, btype,
                             host_id=host_id,
                             ledger_digest=ledger.digest(host=host_id),
-                            gags=gags, news_block=news_block)
+                            gags=gags, news_block=news_block,
+                            gag_phrases=all_gag_phrases(station_cfg))
     ctx["station_name"] = persona.speakable_station_name(station_cfg)
     if not marker:
         marker = {"status": "planned", "type": btype,
@@ -1292,7 +1363,8 @@ def _plan_intro(hour_dt: datetime, news_marker: dict, clock, flat: list,
     ctx = context_for_break(flat, target, idx, btype,
                             host_id=host_id,
                             ledger_digest=ledger.digest(host=host_id),
-                            gags=gags, program_start=program_start)
+                            gags=gags, program_start=program_start,
+                            gag_phrases=all_gag_phrases(station_cfg))
     ctx["station_name"] = persona.speakable_station_name(station_cfg)
     marker["status"] = "rendering"
     marker["dispatched_at"] = now.isoformat()
@@ -1403,7 +1475,8 @@ def _day_start_tick(now: datetime, station_cfg: dict,
         ctx = context_for_break(flat, day_start, -1, btype,
                                 host_id=host_id,
                                 ledger_digest=ledger.digest(host=host_id),
-                                program_start=True)
+                                program_start=True,
+                                gag_phrases=all_gag_phrases(station_cfg))
         ctx["station_name"] = persona.speakable_station_name(station_cfg)
         ctx["time"] = spoken_time(round_minute(day_start))
         marker["status"] = "rendering"

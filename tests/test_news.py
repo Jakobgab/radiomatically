@@ -250,6 +250,55 @@ class TestBlocks(unittest.TestCase):
                          ["H1", "H1"])   # identisches Paum erlaubt
 
 
+class TestFixedPhrases(unittest.TestCase):
+    """M0.5.9, On-Air-Fund 18.12.2026: Der System-Prompt zwingt den
+    letzten Bulletin-Block auf die feste Sign-off-Zeile und den ersten
+    auf den Zeitcheck-Opener - nach der ersten erfolgreichen News des
+    Tages kollidierte JEDES Folge-Bulletin damit mit der alten News
+    im Validierungs-Set und wurde verworfen (18/19/20 Uhr hinterein-
+    ander, je am letzten Block). Die Floskeln werden vor dem N-Gramm-
+    Vergleich entfernt; Story-Inhalt bleibt scharf."""
+
+    def test_signoff_kollidiert_nicht_mehr(self):
+        old_world = ("A landslide in Peru has left several people dead "
+                     "today. More music right here on The B-Side.")
+        new_world = ("Netanyahu faces a coalition crisis after the "
+                     "weekly cabinet meeting. More music right here "
+                     "on The B-Side.")
+        ok, why = news.validate_block(new_world, [old_world])
+        self.assertTrue(ok, why)
+
+    def test_signoff_ohne_sendernamen_varianten(self):
+        old_last = "Slow news day. More music right after this."
+        new_last = ("Kurz gemeldet: Der Winter kommt. More music "
+                    "right after this.")
+        ok, why = news.validate_block(new_last, [old_last])
+        self.assertTrue(ok, why)
+
+    def test_zeitcheck_opener_kollidiert_nicht(self):
+        old_first = ("It's 5 o'clock, the news: Police are searching "
+                     "for suspects following a robbery at a betting "
+                     "office in Graz.")
+        new_first = ("It's 8 o'clock, the news: Graz has approved its "
+                     "budget for 2027 and the authorities say taxes "
+                     "stay flat.")
+        ok, why = news.validate_block(new_first, [old_first])
+        self.assertTrue(ok, why)
+
+    def test_story_wiederholung_bleibt_scharf(self):
+        # Dieselbe Story in anderem Gewand: story-eigene 5-Gramme
+        # ("off the coast of Lampedusa") muessen weiter killen.
+        old = ("At least 15 people have died in a boat accident off "
+               "the coast of Lampedusa. More music right here on "
+               "The B-Side.")
+        retell = ("Meanwhile at least 15 people have died in a boat "
+                  "accident off the coast of Lampedusa near Sicily "
+                  "this morning. More music right here on The B-Side.")
+        ok, why = news.validate_block(retell, [old])
+        self.assertFalse(ok)
+        self.assertIn("Wiederholung", why)
+
+
 # ----------------------------------------------------------------- Slots
 
 class TestDueHours(unittest.TestCase):

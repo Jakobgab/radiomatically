@@ -12,8 +12,9 @@ Die Uhr ist deterministisch:
   - jede Songgrenze ueberlappt nominal um audio.crossfade_s (derselbe
     Wert, mit dem der Tagesplan gebaut wird),
   - jede eingefuegte Voice-Einheit (News-Intro, News-Bloecke, Host-
-    Clip, statischer Programm-Intro-Clip) verschiebt alles Danach
-    um ihre Dauer minus einmal Overlap (der Fade in den Folgesong),
+    Clip, statischer Programm-Intro-Clip) verschiebt alles Danach um
+    ihre VOLEN Dauer - die Clips laufen trocken in den Queues, die
+    Songgrenze mit Insertion bekommt keinen Crossfade-Anteil (M0.5.9),
   - der Anker ist die Wahrheit: truth.json (pos, pos_at) - bei jedem
     ICY-Positionswechsel wird die Uhr neu verankert, Drift kann nur
     innerhalb des laufenden Songs entstehen.
@@ -160,37 +161,55 @@ class PlayClock:
             return 0.0
         return (self.anchor_at - orchestrate._vienna(a0)).total_seconds()
 
+    def _ins_between(self, from_idx: int, to_idx: int) -> list[dict]:
+        """Insertionen, die an Songgrenzen in [from_idx, to_idx) haengen."""
+        return [i for i in self.insertions
+                if from_idx <= int(i.get("after_idx", 0)) < to_idx]
+
     def _ins_shift(self, from_idx: int, to_idx: int) -> float:
         """Zeit, die Insertionen zwischen from_idx (inkl.) und to_idx
-        (exkl.) belegen: jede Einheit nach Song k verschiebt alles
-        hinter k um duration - overlap (der Fade in den Folgesong
-        ueberlappt nominell wie bei jedem Songwechsel)."""
-        return sum(max(i["duration_s"] - self.overlap, 0.0)
-                   for i in self.insertions
-                   if from_idx <= int(i.get("after_idx", 0)) < to_idx)
+        (exkl.) belegen. M0.5.9: die VOLEN Dauer - die .liq-Queues
+        spielen Clips trocken (to_breaks: kein Fade-In, to_music: nur
+        ein Fade-In des Folgesongs, der dessen Start nicht verschiebt),
+        ein Clip belegt also duration und keinen Crossfade-Anteil.
+        Vorher stand hier 'duration - overlap' UND die Grenze zog
+        zusaetzlich einmal Overlap ab - Prognosen hinter einem Break
+        liefen damit ~2x crossfade_s zu frueh."""
+        return sum(max(float(i.get("duration_s") or 0), 0.0)
+                   for i in self._ins_between(from_idx, to_idx))
 
     def start(self, idx: int) -> datetime:
         """Realer Start von Song idx: Plan-Start + Anker-Drift +
-        Insertionen dazwischen - und pro vorheriger Songgrenze einmal
-        Overlap frueher (der Plan zaehnt nominell volle Dauern, das
-        Playout ueberlappt je Grenze um crossfade_s). M0.5.8: die
+        Insertionen dazwischen - und pro vorheriger Songgrenze OHNE
+        Insertion einmal Overlap frueher (der Plan zaehnt nominell
+        volle Dauern, das Playout ueberlappt je Grenze um crossfade_s).
+        Grenzen MIT Insertion sind trockene harte Schnitte (Clip vor
+        dem Folgesong, keine Ueberblendung) und bekommen keine Overlap-
+        Gutschrift (M0.5.9, siehe _ins_shift). M0.5.8: die
         Plan-Zeitleiste ist VERKETTET (orchestrate._flatten klebt jeden
         Block an das Ende des Vorgaengers, wie die durchlaufende M3U),
         der Anker-Drift sammelt Underfill/Overflow des gesamten Tags."""
         if not (0 <= idx < len(self.flat)):
             return self.anchor_at
+        ins = self._ins_between(self.anchor_pos, idx)
+        crossed = len({int(i.get("after_idx", 0)) for i in ins})
         secs = (self._anchor_delta()
-                - (idx - self.anchor_pos) * self.overlap
-                + self._ins_shift(self.anchor_pos, idx))
+                - (idx - self.anchor_pos - crossed) * self.overlap
+                + sum(max(float(i.get("duration_s") or 0), 0.0)
+                      for i in ins))
         return orchestrate._vienna(self.flat[idx][0]) + timedelta(
             seconds=secs)
 
     def end(self, idx: int) -> datetime:
-        """Realer End-Grenzzeitpunkt von Song idx (Uhrzeit)."""
+        """Realer End-Grenzzeitpunkt von Song idx (Uhrzeit). Grenze
+        mit Insertion = trockener Schnitt (kein Crossfade-Anteil),
+        sonst Ende - overlap (= Start des ueberblendenden Naechsten)."""
         if not (0 <= idx < len(self.flat)):
             return self.anchor_at
-        return self.start(idx) + timedelta(
-            seconds=max(self._dur(idx) - self.overlap, 0.0))
+        has_ins = any(int(i.get("after_idx", -1)) == idx
+                      for i in self.insertions)
+        tail = self._dur(idx) - (0.0 if has_ins else self.overlap)
+        return self.start(idx) + timedelta(seconds=max(tail, 0.0))
 
     def boundaries_in(self, t0: datetime, t1: datetime) -> list[tuple]:
         """Songgrenzen (idx, Uhrzeit) im Fenster [t0, t1], aufsteigend."""

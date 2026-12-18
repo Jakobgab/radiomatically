@@ -43,7 +43,9 @@ immer eine Songgrenze auf der Playout-Uhr (Slot-Logik v2.1, Abschnitt
 1.5).
 
 - **Rotation:** Ledger-Digest der letzten Lines im Prompt; n-Gramm-Check
-  gegen Wiederholungen; Front-Sell/Back-Sell-Mix ergibt sich aus den Typen.
+  gegen Wiederholungen (M0.5.9: vor dem Vergleich werden feste Persona-
+  Floskeln - Sign-off, Zeitcheck, Running-Gag-Phrasen - aus beiden
+  Seiten entfernt, s. 4.4); Front-Sell/Back-Sell-Mix ergibt sich aus den Typen.
 - **Late-Night:** 23-02 Uhr nur `outro` (Verabschiedung vor den News, `quiet_hours`, Autopilot-Feeling).
 - **Validierung je Zeile:** Laenge 40-320 Zeichen, kein Markdown/URLs,
   Typ-Bezug (echte Artist-/Titel-Namen aus dem Plan), sonst wird die
@@ -121,9 +123,21 @@ Anker ist die Wahrheit (ICY, truth.json): Bei jedem Positionswechsel
 re-ankert die Uhr, Drift kann nur innerhalb des laufenden Songs
 entstehen. Jede eingefuegte Sprech-Einheit (News-Intro, News-Bloecke,
 Host-Clip, statischer Programm-Intro-Clip) verschiebt alles Danach um
-Dauer minus einmal Overlap und wird persistiert (state/playclock.json,
+ihre VOLEN Dauer und wird persistiert (state/playclock.json,
 pro Sende-Tag) - nach Director-Neustart baut sich die Uhr deterministisch
-wieder auf. M0.5.8: Die Plan-Zeitleiste ist VERKETTET wie die
+wieder auf. M0.5.9 (On-Air-Fund 18.12.2026): Die .liq-Queues spielen
+Clips TROCKEN (to_breaks ohne Fade-In, to_music faded nur den Folgesong
+hoch, ohne dessen Start zu verschieben) - der Clip belegt also seine
+volle Dauer, und die Songgrenze mit Insertion bekommt KEINEN
+Crossfade-Anteil (vorher: dur minus Overlap PLUS Grenze minus Overlap,
+Prognosen hinter einem Break liefen ~16 s zu frueh). Gleichzeitig
+ersetzt die .liq den pegelabhaengigen Auto-Crossfade (0-3 s, mitunter
+keine Ueberlappung) durch eine deterministische 8-s-Transition
+(`cross(to_next, music)`), exakt dem Plan-Modell entsprechend: vorher
+war JEDE Song-Ende-Prognose real 5-8 s zu frueh und sprang beim
+naechsten ICY-Re-Anker auf den korrekten Wert (Drift wuchs real nur
+~0.5 s je Grenze, Song 227 startete 38 s spaeter als prognostiziert).
+M0.5.8: Die Plan-Zeitleiste ist VERKETTET wie die
 durchlaufende M3U (orchestrate._flatten startet nur den ersten Block
 nominal, jeder weitere klebt ans Ende des Vorgaengers); Underfill und
 Overflow sammeln sich im Anker-Drift, der bei jedem ICY-Positionswechsel
@@ -358,7 +372,7 @@ Ladezeit ~30-60 s pro Wechsel ist im Batch-Betrieb egal (Alles im Voraus, on air
 - **Verarbeitung :50:** RSS ziehen -> Gemma (EIN Call, Bloecke durch `%%%`-Trennzeilen getrennt) dedupliziert Ueberschneidungen, sortiert jede Meldung in genau einen Block, uebersetzt ins Englische, Nachrichten-Stil (kurz, faktisch, keine Kommentare, keine Wertung): **Austria** (2-3 Meldungen) -> **Europe** (2-3) -> **World** (2-3). Gesamt-Fenster 15-75 s (je Block 3-45 s), Validierung je Block UND gesamt.
 - **Voice:** GETRENNTE Clips je Block (per-Request speaker_ref), Host-Alternierung logisch - IMMER News-Host 1 zuerst (1.5/SPEC 0). Statisches News-Intro (Jakobs Produktion, <onair>/imaging/) davor; alle Dauern in die Playout-Uhr.
 - **On air x:00:00-x:00:59:** EIN unteilbarer Block: Outro-Zeile der endenden Show (v2.1) -> News-Intro -> Block-Clips. Fall A (Songgrenze in der Minute) -> breaks-Queue am Songrand; Fall B -> news-Queue exakt um x:00:00 (Fade ~2 s), danach Resume an gemerkter Position oder Skip bei Rest <= 30 s / Programmwechsel (1.5). Die Uhr-Insertion deckt den ganzen Block ab (Resume: inkl. Song-Rest).
-- **Dedup-Regel:** dieselbe Story aus mehreren Quellen = eine Meldung, die relevantere/zeitnaehere Quelle gewinnt. Der Ledger merkt sich die Schlagzeilen der letzten Stunden (mit Host-Attribution), damit die :00-News nicht die :00-News von vor drei Stunden nacherzaehlen. Generator-seitiges Story-Dedupe (M0.5.7, On-Air-Fund 18.12.): Die News-Zeilen (`kind=news`) der letzten 6 h aus dem Ledger wandern als `already_reported`-Liste in den News-User-Prompt („OLD NEWS - do NOT retell"), NUR die News-Zeilen, keine Host-Lines; die 5-Gramm-Validierung gegen `recent_lines` aller Arten bleibt als Backstop scharf.
+- **Dedup-Regel:** dieselbe Story aus mehreren Quellen = eine Meldung, die relevantere/zeitnaehere Quelle gewinnt. Der Ledger merkt sich die Schlagzeilen der letzten Stunden (mit Host-Attribution), damit die :00-News nicht die :00-News von vor drei Stunden nacherzaehlen. Generator-seitiges Story-Dedupe (M0.5.7, On-Air-Fund 18.12.): Die News-Zeilen (`kind=news`) der letzten 6 h aus dem Ledger wandern als `already_reported`-Liste in den News-User-Prompt („OLD NEWS - do NOT retell"), NUR die News-Zeilen, keine Host-Lines; die 5-Gramm-Validierung gegen `recent_lines` aller Arten bleibt als Backstop scharf. M0.5.9 (zweiter On-Air-Fund 18.12.): Beide Seiten der 5-Gramm-Pruefung werden vor dem Vergleich um die bewusst GLEICHBLEIBENDEN Floskeln bereinigt (voice.strip_fixed_phrases: News-Sign-off „More music right here on …", Zeitcheck-Opener „It's N o'clock, the news:", alle Running-Gag-Phrasen aller Hosts) - der Sign-off steht wortidentisch am Ende JEDES Bulletins und killte sonst nach der ersten erfolgreichen News des Tages jedes Folge-Bulletin am letzten Block; Gag-Einsaetze kollidierten analog mit dem Vorfenster. Story-Inhalt bleibt voll scharf.
 
 ### 4.5 Podcast-Pipeline
 

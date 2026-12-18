@@ -470,6 +470,79 @@ class TestValidateLine(unittest.TestCase):
         self.assertFalse(ok)
 
 
+# ------------------------------------------------------ Feste Floskeln (M0.5.9)
+
+class TestFixedPhrases(unittest.TestCase):
+    """M0.5.9, On-Air-Fund 18.12.2026: Persona-Festeinrichtung (News-
+    Sign-off, Zeitcheck, Running-Gag-Phrasen) darf die Wiederholungs-
+    pruefung NICHT ausloesen - sonst stirbt jedes Folge-Bulletin am
+    Sign-off und Host-Lines mit Gags aus einem frueheren Fenster
+    werden verworfen. Story-Inhalt bleibt scharf."""
+
+    def ctx(self, **kw):
+        base = {"type": "backannounce",
+                "past": ["AC/DC - Highway to Hell"],
+                "upcoming": ["Tame Impala - The Less I Know The Better"],
+                "next_show": ""}
+        base.update(kw)
+        return base
+
+    def test_strip_fixed_phrases(self):
+        t = voice.strip_fixed_phrases(
+            "It's 5 o'clock, the news: Hello. More music right here "
+            "on The B-Side.")
+        self.assertEqual(t, "Hello.")
+        t2 = voice.strip_fixed_phrases(
+            "Slow news hour tonight. More music right after this.")
+        self.assertEqual(t2, "Slow news hour tonight.")
+        t3 = voice.strip_fixed_phrases(
+            "Best song ever, if you ignore all better songs around.",
+            ["if you ignore all better"])
+        self.assertNotIn("ignore", t3)
+
+    def test_all_gag_phrases_alle_hosts(self):
+        ph = voice.all_gag_phrases(STATION)
+        self.assertIn("the coffee machine on floor two", ph)
+        self.assertIn("the espresso counter", ph)
+        self.assertEqual(voice.all_gag_phrases(None), [])
+
+    def test_gag_wiederholung_erlaubt(self):
+        # Derselbe Gag in alter und neuer Zeile: mit den Phrasen im
+        # Kontext kein "5-Wort-Wiederholung"-Verwurf mehr.
+        gag = "if you ignore all better"
+        ctx = self.ctx(gag_phrases=[gag])
+        recent = ["That was Dreams by Fleetwood Mac, the best one, "
+                  "if you ignore all better ones around here."]
+        line = ("That was Highway to Hell from AC/DC, a classic, "
+                "if you ignore all better classics out there.")
+        ok, why = voice.validate_line(line, ctx, recent)
+        self.assertTrue(ok, why)
+
+    def test_ohne_gag_phrases_bleibt_scharf(self):
+        # Ohne Kontext-Phrasen verhaelt sich die Pruefung wie bisher.
+        gag = "if you ignore all better"
+        ctx = self.ctx()
+        recent = ["That was Dreams by Fleetwood Mac, the best one, "
+                  "if you ignore all better ones around here."]
+        line = ("That was Highway to Hell from AC/DC, a classic, "
+                "if you ignore all better classics out there.")
+        ok, _ = voice.validate_line(line, ctx, recent)
+        self.assertFalse(ok)
+
+    def test_story_wiederholung_mit_gag_still_scharf(self):
+        # Gag weggestrippt, aber die STORY dahinter wiederholt sich
+        # trotzdem -> Verwurf.
+        gag = "if you ignore all better"
+        ctx = self.ctx(gag_phrases=[gag])
+        recent = ["That was Highway to Hell from AC/DC, a classic, "
+                  "if you ignore all better classics out there."]
+        line = ("That was Highway to Hell from AC/DC, a classic, "
+                "the true classic, if you ignore all better ones.")
+        ok, why = voice.validate_line(line, ctx, recent)
+        self.assertFalse(ok)
+        self.assertIn("Wiederholung", why)
+
+
 # ------------------------------------------------------ Marker-Statemachine
 
 class TestMarkerIO(unittest.TestCase):
@@ -667,27 +740,28 @@ class TestVoiceTickRolling(unittest.TestCase):
         self.assertEqual(ins[0]["key"], "2027-01-15T14:02_backannounce")
         self.assertEqual(ins[0]["after_idx"], 0)
         self.assertEqual(ins[0]["duration_s"], 12.0)
-        # 3) Kette: echte Ausspielzeit 14:02:52-14:03:04 + 10 min =
-        #    14:13:04; Insertion verschiebt spaetere Grenzen um 4 s ->
-        #    erste Luecke danach 14:14:24 (idx 4). Der Push-Tick baut
+        # 3) Kette: echte Ausspielzeit 14:03:00-14:03:12 (M0.5.9: Clip
+        #    am TROCKENEN Songrand, volle 12 s) + 10 min = 14:13:12;
+        #    Insertion verschiebt spaetere Grenzen um ihre vollen 12 s
+        #    -> erste Luecke danach 14:14:40 (idx 4). Der Push-Tick baut
         #    die Uhr NEU (sonst plaene die Kette an derselben Grenze
         #    sofort eine zweite Zeile) und plant sie direkt mit.
-        m = self.env.marker("backannounce", dt(14, 14, 24))
+        m = self.env.marker("backannounce", dt(14, 14, 40))
         self.assertEqual(m["status"], "planned")
         self.assertEqual(m["idx"], 4)
         self.assertEqual(mrend.call_count, 1)
         self.env.tick(dt(14, 3, 30))
-        m = self.env.marker("backannounce", dt(14, 14, 24))
+        m = self.env.marker("backannounce", dt(14, 14, 40))
         self.assertEqual(m["status"], "planned")
         # 4) Adoption: aktiver planned-Marker wird gerendert, sobald
         #    der Lead erreicht ist (kein zweiter Planner-Lauf noetig).
         self.env.tick(dt(14, 9))
-        m = self.env.marker("backannounce", dt(14, 14, 24))
+        m = self.env.marker("backannounce", dt(14, 14, 40))
         self.assertEqual(m["status"], "rendered")
         self.assertEqual(mrend.call_count, 2)
-        # 5) Push der zweiten Zeile
-        self.env.tick(dt(14, 13, 30))
-        m = self.env.marker("backannounce", dt(14, 14, 24))
+        # 5) Push der zweiten Zeile (Fenster ab 14:14:40 - 60 s)
+        self.env.tick(dt(14, 13, 45))
+        m = self.env.marker("backannounce", dt(14, 14, 40))
         self.assertEqual(m["status"], "pushed")
         self.assertEqual(mpush.call_count, 2)
         ins = clock.load_insertions(self.env.state, DAY.isoformat())
@@ -695,11 +769,11 @@ class TestVoiceTickRolling(unittest.TestCase):
                          ["2027-01-15T14:02_backannounce",
                           "2027-01-15T14:14_backannounce"])
         # 6) Idempotenz: kein dritter Render/Push; die Kette plant die
-        #    naechste Zeile erst nach 10 min ab 14:14:36 vor.
-        self.env.tick(dt(14, 13, 40))
+        #    naechste Zeile erst nach 10 min ab 14:15:00 vor.
+        self.env.tick(dt(14, 13, 50))
         self.assertEqual(mrend.call_count, 2)
         self.assertEqual(mpush.call_count, 2)
-        m3 = self.env.marker("backannounce", dt(14, 25, 56))
+        m3 = self.env.marker("backannounce", dt(14, 26, 28))
         self.assertEqual(m3["status"], "planned")
 
     @mock.patch("src.voice.program_clip_for",

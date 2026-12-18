@@ -278,9 +278,18 @@ def validate_block(text: str, recent_lines: list[str],
         return False, "Projektname on air (SPEC 0)"
     if not _ends_terminal(text):
         return False, "endet mitten im Satz (Truncation)"
-    if text.lower() in [r.lower() for r in recent_lines]:
+    # M0.5.9: Exakt-/N-Gramm-Vergleich ohne die bewusst gleichbleiben-
+    # den Floskeln (Sign-off, Zeitcheck-Opener) - der letzte Block
+    # JEDES Bulletins endet auf dieselbe Sign-off-Zeile und kollidierte
+    # sonst garantiert mit der letzten News im Validierungs-Set
+    # (On-Air-Fund 18.12.2026: nach der ersten erfolgreichen News des
+    # Tages scheiterte jedes Folge-Bulletin am letzten Block). Story-
+    # Inhalt bleibt scharf geprueft.
+    fixed = voice.strip_fixed_phrases(text)
+    fixed_recent = [voice.strip_fixed_phrases(r) for r in recent_lines]
+    if fixed and fixed.lower() in [r.lower() for r in fixed_recent]:
         return False, "exakte Wiederholung"
-    if recent_lines and voice._has_repeat_ngram(text, recent_lines):
+    if fixed_recent and voice._has_repeat_ngram(fixed, fixed_recent):
         return False, "5-Wort-Wiederholung"
     return True, "ok"
 
