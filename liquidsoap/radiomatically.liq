@@ -3,12 +3,17 @@
 #
 # - Musik: Playlist-Datei /onair/playlist.m3u (Director schreibt sie,
 #   watch-mode laedt automatisch neu)
-# - Voice, ZWEI Queues (M0.5.2, SPEC 1.1):
-#     breaks  Host-Breaks 3x pro Stunde. track_sensitive=true: wartet
+# - Voice, ZWEI Queues (M0.5.2; Slot-Logik v2 M0.5.4, SPEC 1.5):
+#     breaks  Host-Breaks + News am Songrand (Fall A) + statische
+#            Clips (Programm-Intro). track_sensitive=true: wartet
 #            das laufende Lied ab - nie eine Schere mitten im Song.
 #            Push per Telnet:  breaks.push /onair/<clip>.mp3
-#     news    Nachrichten (M0.5.3). track_sensitive=false: unterbricht
-#            exakt zur vollen Stunde. Push:  news.push /onair/<clip>.mp3
+#     news    Nachrichten-Block-Clips im Punkt-Interrupt (Fall B,
+#            keine Grenze in der x:00-Minute). track_sensitive=false:
+#            unterbricht exakt um x:00:00 mit ~2 s Fade auf der Musik
+#            (to_news), nach dem Bulletin Resume an gemerkter Position
+#            (from_news) oder Skip-Rest (Director: music.skip).
+#            Push:  news.push /onair/<clip>.mp3
 # - Uebergangsstrategie: Voice vor Musik (fallback), Break-Segues per
 #   fallback-transitions (M0.5.2b, siehe unten). Talk-over-Bett
 #   (Stimme ueber laufender Musik) waere Stufe 2; duck() existiert in
@@ -73,31 +78,55 @@ music = crossfade(
 news   = request.queue(id="news")
 breaks = request.queue(id="breaks")
 
-# Break-Segues (M0.5.2b): Voice blendet kurz ein, das Lied nach der
-# Zeile kommt weich hochgezogen - kein hartes An-/Abschnappen mehr.
-# duck() existiert in 2.4.x NICHT (1.x-Operator, im 2.x-Rewrite
-# gestrichen; gegen Tag v2.4.7 verifiziert). Stattdessen fallback-
-# transitions: die Uebergangsquelle laeuft max. transition_length
-# (Default 5 s), danach uebernimmt sequence-Mechanik den Ziel-Source
-# und laeuft nahtlos weiter (src/libs/switches.liq, operators/switch.ml).
-# Der fade.in-Wrapper wirkt dadurch NUR auf den ersten Track des
-# Uebergangs (die Host-Zeile bzw. das erste Lied danach), nicht auf
-# jeden Song.
+# Break-Segues (M0.5.2b; Slot-Logik v2 M0.5.4): KEIN Fade-IN in den
+# Clip (SPEC 1.5) - Host-Zeile und Programm-Intro-Clip starten trocken,
+# nur NACH dem Clip zieht das Folgende weich hoch. duck() existiert in
+# 2.4.x NICHT (1.x-Operator, im 2.x-Rewrite gestrichen; gegen Tag
+# v2.4.7 verifiziert). Stattdessen fallback-transitions: die
+# Uebergangsquelle laeuft max. transition_length (Default 5 s), danach
+# uebernimmt sequence-Mechanik den Ziel-Source und laeuft nahtlos
+# weiter (src/libs/switches.liq, operators/switch.ml). Der fade.in-
+# Wrapper wirkt dadurch NUR auf den ersten Track des Uebergangs.
 def to_breaks(_, new) =
-  # Host-Zeile sanft einschleifen
-  fade.in(type="sin", duration=0.3, new)
+  # kein Fade-IN: Clip/Zeile startet trocken (Jakobs SPEC-Entscheidung)
+  new
 end
 
 def to_music(_, new) =
-  # Nach der Zeile: Lied weich hochziehen (Radio-Segue)
+  # Nach dem Clip: Lied weich hochziehen (Radio-Segue)
   fade.in(type="sin", duration=3., new)
 end
 
+# News-Transitions (M0.5.4, SPEC 1.5) am AEUSSEREN fallback:
+#   to_news   Punkt-Interrupt um x:00:00 - die Musik wird ~2 s
+#             ausgeblendet, WAHREND die News schon starten (add:
+#             alte Quelle faded, neue laeuft ab Sekunde 0). Der
+#             Director merkt sich die Position am Fade-Ende (Truth)
+#             und setzt nach dem Bulletin mit from_news fort
+#             (kurzes Fade-In). Faellt die Musik-Quelle beim
+#             Abwaehlen still (Freeze, auf der VM verifizieren),
+#             ist der Resume sample-genau gratis.
+#   from_news Rueckkehr zur Musik: kurzes Fade-In (SPEC 1.5) - im
+#             Resume-Fall auf den fortgesetzten Song, nach Skip auf
+#             den naechsten Track.
+def to_news(old, new) =
+  add(normalize=false, [
+    fade.out(type="sin", duration=2., old),
+    new
+  ])
+end
+
+def from_news(_, new) =
+  fade.in(type="sin", duration=1., new)
+end
+
 # --------------------------------------------------------- Zusammenschnitt
-# News zuerst (unterbrechen exakt), dann Breaks (wartet den Song ab),
-# dann Musik. Der innere fallback ist track_sensitive=true: waehrend
-# ein Song laeuft, wandert der Break nicht vor ihn, sondern dahinter.
-radio = mksafe(fallback(track_sensitive=false, [
+# News zuerst (unterbrechen exakt um x:00:00, danach Resume/Skip),
+# dann Breaks (wartet den Song ab), dann Musik. Der innere fallback
+# ist track_sensitive=true: waehrend ein Song laeuft, wandert der
+# Break nicht vor ihn, sondern dahinter.
+radio = mksafe(fallback(track_sensitive=false,
+           transitions=[to_news, from_news], [
   news,
   fallback(track_sensitive=true,
            transitions=[to_breaks, to_music],

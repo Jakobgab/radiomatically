@@ -8,6 +8,7 @@
   diag      Formate gegen Bibliothek + Similarity-Cache diagnostizieren
   simulate  Komplettdurchlauf mit Fake-Bibliothek: kein Infrastrukturbedarf
   show      gespeicherten Tagesplan anzeigen
+  slots     Playout-Uhr + geplante Slots anzeigen (News/Breaks, Debug)
   news      Nachrichten-Zyklus rendern (Probe: kein Push/Marker/Ledger)
   truth     reale Playout-Position (ICY-Wahrheit) anzeigen
   truth-jump  Playout an die Plan-Uhr-Position vorspulen (M3U-Schnitt,
@@ -450,6 +451,75 @@ def cmd_news(args) -> int:
     return 0
 
 
+def cmd_slots(args) -> int:
+    """Playout-Uhr + geplante Slots anzeigen (Debug fuer Slot-Logik v2).
+
+    Zeigt je Stunde: News-Slot (boundary am Songrand / interrupt mit
+    Resume-Entscheidung) und die geplanten Host-Breaks (intro nach
+    News, backannounce :25, outro :57; Fenster +-1 min, +10-Min-Cap).
+    Damit laesst sich on air verifizieren, wo die naechsten Clips
+    landen werden - die Uhr ist deterministisch (Anker = ICY-Wahrheit).
+    """
+    from datetime import datetime
+    from src import clock as clockmod, truth as truthmod, voice
+    from src import news as newsmod
+    config_dir, state_dir = _paths(args)
+    conf = cfg.load_configs(config_dir)
+    station = conf["station"]
+    now = datetime.now(orchestrate.TZ)
+    day = orchestrate.sende_day(now)
+    plan = schedule.load_plan(state_dir, day)
+    if not plan:
+        print(f"Kein Plan fuer {day.isoformat()} - Uhr nicht "
+              "verfuegbar.")
+        return 1
+    clock = clockmod.build_clock(state_dir, plan,
+                                truthmod.load_truth(state_dir), station)
+    if clock is None:
+        print("Kein Wahrheits-Anker (ICY) - Uhr erst nach dem ersten "
+              "Poll verfuegbar.")
+        return 1
+    vconf = voice.voice_conf(station)
+    nconf = newsmod.news_conf(station)
+    flat = orchestrate._flatten(plan)
+    print(f"Playout-Uhr {day.isoformat()} (Position "
+          f"{clock.anchor_pos}/{len(flat) - 1}, Stand "
+          f"{now.strftime('%H:%M:%S')})")
+    for h in range(now.hour, min(now.hour + args.hours, 24)):
+        hour = now.replace(hour=h, minute=0, second=0, microsecond=0)
+        if hour.hour in nconf["hours"]:
+            ns = clockmod.news_slot(clock, hour)
+            mode = ("Rand " + ns["at"].strftime("%H:%M:%S")
+                    if ns["mode"] == "boundary" else "Interrupt "
+                    + hour.strftime("%H:%M:00"))
+            extra = ""
+            if ns["mode"] == "interrupt":
+                extra = (f", Rest {ns['rest_s']:.0f}s"
+                          f" -> {'Resume' if ns.get('resume')
+                                else 'Skip/Neustart'}")
+            print(f"  {hour.strftime('%H')}:00 News: {mode}{extra}")
+        else:
+            print(f"  {hour.strftime('%H')}:00 News: keine (Autopilot)")
+        for btype, minute in sorted(vconf["slots"].items(),
+                                     key=lambda kv: kv[1]):
+            if btype == "intro":
+                continue
+            planned = hour.replace(minute=int(minute))
+            if planned < now:
+                continue
+            slot = clockmod.host_slot(clock, planned,
+                                      int(vconf["window_s"]),
+                                      int(vconf["max_late_s"]))
+            if slot.get("dropped"):
+                print(f"  {planned.strftime('%H:%M')} {btype}: "
+                      f"entfaellt ({slot['dropped']})")
+            else:
+                print(f"  {planned.strftime('%H:%M')} {btype}: "
+                      f"{slot['at'].strftime('%H:%M:%S')} "
+                      f"(Song {slot['idx']})")
+    return 0
+
+
 def cmd_truth(args) -> int:
     from datetime import datetime
     from src import truth as truthmod
@@ -555,6 +625,12 @@ def build_parser():
     p_news.add_argument("--out",
                         help="MP3-Ziel (Default: <state>/probes/news_<ts>.mp3)")
     common(p_news)
+
+    p_slots = sub.add_parser("slots",
+                             help="Playout-Uhr + geplante Slots (News/Breaks)")
+    p_slots.add_argument("--hours", type=int, default=3,
+                          help="Zeitraum ab jetzt (Default: 3 Stunden)")
+    common(p_slots)
 
     p_truth = sub.add_parser("truth",
                              help="Reale Playout-Position anzeigen (Wahrheit)")

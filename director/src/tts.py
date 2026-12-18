@@ -7,6 +7,13 @@ Klasse mit synthesize(text, wav_out) implementieren, hier registrieren.
 Wichtig (Praxistest-Erkenntnis): Engines persistent halten, Modell-
 Gelade-Kosten nicht pro Clip neu bezahlen. synthesize() wird daher am
 Director-Prozess gehalten, nicht pro Aufruf neu instanziiert.
+
+Slot-Logik v2 (M0.5.4): speaker_ref ist PRO REQUEST moeglich (ein
+llama-server bedient beliebig viele Stimmen, SPEC 4.3) - jede Host-
+Definition in station.yaml kann ihre eigene Clone-Referenz haben.
+None = Engine-Default (LLAMACPP_TTS_SPEAKER_REF). Engines ohne
+Cloning (Piper etc.) ignorieren das Argument (tts.synthesize faellt
+bei TypeError auf die alte Signatur zurueck).
 """
 
 import logging
@@ -44,6 +51,13 @@ def get_engine():
     return _engine_instance
 
 
-def synthesize(text: str, wav_out: str) -> str:
-    get_engine().synthesize(text, wav_out)
+def synthesize(text: str, wav_out: str, speaker_ref: str | None = None) -> str:
+    """Text sprechen; speaker_ref (Optional) ueberschreibt pro Request
+    die Engine-Default-Referenz (Host-Wechsel, News-Alternierung)."""
+    eng = get_engine()
+    try:
+        eng.synthesize(text, wav_out, speaker_ref=speaker_ref)
+    except TypeError:
+        # Engine ohne speaker_ref-Parameter (Piper/Kokoro/...): alter Pfad
+        eng.synthesize(text, wav_out)
     return wav_out

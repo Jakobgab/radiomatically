@@ -18,15 +18,24 @@ Ersetzt den v1-Scheduler (planner/clock/library sind GESTRICHEN). Jobs:
 Tier B ist da (M0.5.2): voice_job jede Minute - Host-Breaks 3x pro
 Stunde gegen vm-intelligence (Gemma schreibt, S2-Pro-Cloning spricht,
 Push in die track_sensitive breaks-Queue). Tier C ist da (M0.5.3):
-news_job jede Minute - Nachrichten um :50 rendern (RSS ORF/Tagesschau/
-Standard -> Gemma dedupliziert + uebersetzt, Drei-Block Austria/Europe/
-World -> S2-Pro), um :00 Push in die track_sensitive=false news-Queue
-(unterbricht exakt). Fehler = Logs, Musik laeuft weiter (Jakobs
-Redundanz-Verzicht).
+news_job - Nachrichten um :50 rendern (RSS -> Gemma -> Drei-Block
+Austria/Europe/World), Push x:00-x:01 (M0.5.4: Bloecke als GETRENNTE
+Clips mit logischer Host-Alternierung, boundary am Songrand ODER
+Punkt-Interrupt mit Resume/Skip, SPEC 1.5).
+
+Slot-Logik v2 (M0.5.4): voice_job UND news_job laufen im 10-Sekunden-
+Takt. Nicht die Tick-Uhrzeit entscheidet, sondern die Playout-Uhr
+(src/clock.py: echte Songdauern + Insertionen, Anker = ICY-Wahrheit):
+Freie Punkte sind Songgrenzen, Slots wandern im +-1-Minuten-Fenster
+zur naechsten Grenze, +10-Minuten-Cap = entfaellt. Renders laufen
+sequentiell im Render-Worker-Thread (dispatch): Ein teurer Gemma/S2-
+Lauf (bis ~5 min) blockiert nie einen faelligen Push. Fehler = Logs,
+Musik laeuft weiter (Jakobs Redundanz-Verzicht).
 """
 
 import logging
 import os
+import queue as _queue
 import threading
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -158,44 +167,89 @@ def truth_job():
         _write_now_playing(now)
 
 
-def voice_job():
-    """Jede Minute: faellige Host-Breaks rendern/pushen (M0.5.2, SPEC 1.1).
+class RenderWorker:
+    """Sequenzieller Worker fuer teure LLM-/TTS-Laeufe (M0.5.4).
 
-    3 Breaks pro Stunde (intro/backannounce/outro), Lead-Fenster rendert
-    vor dem Slot, Push im Slot + Grace. Show-Politik + Album-Disziplin
-    (M0.5.2d): Die erlaubten Typen kommen aus format.breaks (formats.
-    yaml), lange Tracks verschieben Renders an den Song-Rand. Fehler =
-    Logs, Musik laeuft weiter. Tier B gegen vm-intelligence ist teuer
-    (~70 s Gemma-Swap + ~30-60 s TTS), deshalb sequentiell im Tick, nie
-    parallel.
+    voice/news dispatchen hierher: Gemma-Chat + S2-TTS + ffmpeg dauern
+    bis ~5 min. Der Worker laeuft EIN Thread (Tier B/C gegen
+    vm-intelligence nie parallel, M0.5.2-Entscheidung bleibt), Key-
+    Dedupe verhindert Doppel-Dispatch desselben Slots, und ein Tick
+    blockiert nie auf den Worker (fire and forget, Marker am Slot
+    steuern Retry/Stale).
+    """
+
+    def __init__(self):
+        self.q = _queue.Queue()
+        self.inflight = set()
+        self._lock = threading.Lock()
+
+    def dispatch(self, key, fn):
+        with self._lock:
+            if key in self.inflight:
+                return False
+            self.inflight.add(key)
+        self.q.put((key, fn))
+        return True
+
+    def start(self):
+        t = threading.Thread(target=self._run, daemon=True,
+                             name="render-worker")
+        t.start()
+        return t
+
+    def _run(self):
+        while True:
+            key, fn = self.q.get()
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001 - Musik laeuft weiter
+                log.warning("Render-Worker %s: %s", key, exc)
+            finally:
+                with self._lock:
+                    self.inflight.discard(key)
+
+
+worker = RenderWorker()
+
+
+def voice_job():
+    """Alle 10 s: faellige Host-Breaks pushen/rendern (M0.5.4, SPEC 1.5).
+
+    Slots auf der Playout-Uhr (Songgrenzen, +-1-Minuten-Fenster, 10-Min-
+    Cap): intro nach den News, backannounce :25, outro :57 (Defaults,
+    station.yaml voice.slots). Show-Politik bleibt: format.breaks
+    (formats.yaml) entscheidet, welche Typen eine Show bekommt. Renders
+    im Render-Worker (dispatch), Pushes IMMER zuerst im Tick.
     """
     from src import voice
     try:
         conf = _conf()
         voice.voice_tick(datetime.now(TZ), conf["station"],
                          S.STATE_DIR, S.ONAIR_DIR, _ledger(),
-                         formats_cfg=conf["formats"])
+                         formats_cfg=conf["formats"],
+                         dispatch=worker.dispatch)
     except Exception as exc:  # noqa: BLE001 - Musik laeuft weiter
         log.warning("Voice-Tick fehlerhaft: %s", exc)
 
 
 def news_job():
-    """Jede Minute: faellige News rendern (:50 Lead) / pushen (:00).
+    """Alle 10 s: faellige News pushen/rendern (:50 Lead, x:00-x:01 on
+    air, M0.5.4, SPEC 1.5).
 
-    Nachrichten unterbrechen exakt zur vollen Stunde (news-Queue,
-    track_sensitive=false, SPEC 1.1/4.4): deutsche RSS-Quellen (ORF/
-    Tagesschau/Standard) -> Gemma dedupliziert und uebersetzt ins
-    Drei-Block-Format Austria/Europe/World -> S2-Pro-TTS -> ffmpeg
-    -16 LUFS. Nachts (Default 0-5 Uhr) Autopilot ohne News
-    (station.yaml news.first_hour/last_hour). Fehler = Logs, Musik
-    laeuft weiter.
+    Drei-Block-Bulletin (Austria/Europe/World) als getrennte Clips,
+    Host-Stimmen alternieren logisch (IMMER Host 1 zuerst). Push je
+    nach Playout-Uhr: Songgrenze in der x:00-Minute = boundary (breaks-
+    Queue, kein Schnitt), sonst Punkt-Interrupt (news-Queue, Fade ~2 s,
+    danach Resume an gemerkter Position oder Skip bei Rest <= 30 s /
+    Programmwechsel). Feeds via NEWS_FEEDS (.env, einzige Quelle).
     """
     from src import news
     try:
         conf = _conf()
         news.news_tick(datetime.now(TZ), conf["station"],
-                        S.STATE_DIR, S.ONAIR_DIR, _ledger(),
-                        formats_cfg=conf["formats"])
+                       S.STATE_DIR, S.ONAIR_DIR, _ledger(),
+                       formats_cfg=conf["formats"],
+                       dispatch=worker.dispatch)
     except Exception as exc:  # noqa: BLE001 - Musik laeuft weiter
         log.warning("News-Tick fehlerhaft: %s", exc)
 
@@ -235,12 +289,16 @@ def main():
     scheduler.add_job(now_playing_job,
                       CronTrigger(minute="*/5", timezone=TZ),
                       id="now_playing")
-    # Tier B: Host-Breaks (render im Lead-Fenster vor dem Slot, Push im
-    # Slot; leere Ticks kosten nichts, sie finden nur keine due Slots).
-    scheduler.add_job(voice_job, CronTrigger(minute="*", timezone=TZ),
+    # Tier B: Host-Breaks (M0.5.4: 10-Sekunden-Takt - Slots sitzen auf
+    # Songgrenzen der Playout-Uhr, Sekunden zaehlen; Pushes laufen im
+    # Tick, Renders im Worker).
+    scheduler.add_job(voice_job,
+                      CronTrigger(second="*/10", timezone=TZ),
                       id="voice_breaks")
-    # Tier C: News (render :50, Push :00 exakt unterbrechend; M0.5.3).
-    scheduler.add_job(news_job, CronTrigger(minute="*", timezone=TZ),
+    # Tier C: News (M0.5.4: 10-Sekunden-Takt - boundary-Pushes vor dem
+    # Songrand, Interrupt exakt um x:00:00; render :50 im Worker).
+    scheduler.add_job(news_job,
+                      CronTrigger(second="*/10", timezone=TZ),
                       id="news_hour")
     # Wahrheit (M0.5.2c): ICY-Poll - reale Position, Next-up, Heilung
     # nach Liquidsoap-Neustarts.
@@ -252,6 +310,7 @@ def main():
     ensure_on_air()
     truth_job()
     now_playing_job()
+    worker.start()
 
     log.info("Director v2 startet (STATE_DIR=%s, ONAIR_DIR=%s, "
              "MUSIC_DIR=%s, Config=%s)", S.STATE_DIR, S.ONAIR_DIR,

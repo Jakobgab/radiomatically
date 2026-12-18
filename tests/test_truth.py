@@ -299,13 +299,17 @@ class TestKontext(unittest.TestCase):
         self.assertEqual(truth.advance_estimate(flat, 5, 10000.0),
                          len(flat) - 1)
 
-    def test_context_intro_aus_truth(self):
-        now = dt(6, 57)
-        slot = now + timedelta(minutes=6)
-        ctx = voice.context_for_break(self.plan, slot, "intro",
-                                      truth_state={"position": 5},
-                                      now=now)
+    def test_context_intro_aus_uhr_indices(self):
+        # v2 (M0.5.4): Der Tick sucht die Ziel-Grenze auf der Playout-
+        # Uhr (advance_estimate wie der alte Truth-Kontext) und uebergibt
+        # den Song-Index direkt - der Kontext kennt keine Uhr-Rechnung
+        # mehr, nur noch "was laeuft real davor/danach".
+        flat = orchestrate._flatten(self.plan)
+        slot = dt(6, 57) + timedelta(minutes=6)
         # advance_estimate(5, 360 s): 50+100=150, +100=250, +100=350 -> 8
+        idx = truth.advance_estimate(flat, 5, 360.0)
+        self.assertEqual(idx, 8)
+        ctx = voice.context_for_break(flat, slot, idx, "intro")
         self.assertEqual(ctx["upcoming"],
                          ["Artist 09 - Song 09", "Artist 10 - Song 10"])
         self.assertEqual(ctx["show"], "The Early Shift")
@@ -319,20 +323,18 @@ class TestKontext(unittest.TestCase):
         self.assertTrue(ok, why)
 
     def test_context_backannounce_past(self):
-        now = dt(6, 20)
-        slot = now + timedelta(minutes=5)
-        ctx = voice.context_for_break(self.plan, slot, "backannounce",
-                                      truth_state={"position": 5},
-                                      now=now)
+        flat = orchestrate._flatten(self.plan)
+        slot = dt(6, 20) + timedelta(minutes=5)
+        idx = truth.advance_estimate(flat, 5, 300.0)
+        ctx = voice.context_for_break(flat, slot, idx, "backannounce")
         self.assertEqual(len(ctx["past"]), 2)
         self.assertTrue(all("- Song" in p for p in ctx["past"]))
 
     def test_context_outro_am_echten_fensterrand(self):
         # M0.5.2c6: Position 29 = letzter Morning-Song, Song 30 startet
         # das Afternoon-Fenster -> echter Handover mit Opening-Songs
-        ctx = voice.context_for_break(self.plan, dt(11, 57), "outro",
-                                      truth_state={"position": 29},
-                                      now=dt(11, 57))
+        flat = orchestrate._flatten(self.plan)
+        ctx = voice.context_for_break(flat, dt(11, 57), 29, "outro")
         self.assertEqual(ctx["next_show"], "The Album Hour")
         self.assertEqual(ctx["upcoming"][0], "Artist 30 - Song 30")
 
@@ -341,19 +343,26 @@ class TestKontext(unittest.TestCase):
         # noch Stunden weiter -> KEIN Handover (sonst klebt der Prompt
         # den Namen des naechsten Dayparts an die Songs der naechsten
         # Stunde: "handing the keys over to The Night Shift...")
-        ctx = voice.context_for_break(self.plan, dt(7, 57), "outro",
-                                      truth_state={"position": 15},
-                                      now=dt(7, 55))
+        flat = orchestrate._flatten(self.plan)
+        ctx = voice.context_for_break(flat, dt(7, 57), 15, "outro")
         self.assertEqual(ctx["show"], "The Early Shift")
         self.assertEqual(ctx["next_show"], "")
         self.assertTrue(ctx["upcoming"])
 
     def test_context_fallback_plan_uhr(self):
-        # Ohne Truth: bisheriges Verhalten (Plan-Uhr)
-        ctx = voice.context_for_break(self.plan, dt(7, 3), "intro")
+        # Ohne Truth: Playout-Uhr faellt auf die Plan-Uhr zurueck
+        # (build_clock-Anker = letzter geplanter Start), der Slot sucht
+        # die naechste Grenze - der Kontext bleibt indexbasiert.
+        from src import clock as clockmod
+        flat = orchestrate._flatten(self.plan)
+        c = clockmod.build_clock(self.state, self.plan, None, None)
+        slot = clockmod.host_slot(c, dt(7, 3))
+        self.assertEqual(slot["idx"], 5)
+        ctx = voice.context_for_break(flat, slot["at"], slot["idx"],
+                                       "intro")
         self.assertEqual(ctx["show"], "The Early Shift")
-        # 07:03: Block A der Stunde 7 (07:05) steht bevor
-        self.assertEqual(ctx["upcoming"][0], "Artist 05 - Song 05")
+        self.assertEqual(ctx["upcoming"],
+                         ["Artist 06 - Song 06", "Artist 07 - Song 07"])
 
 
 class TestJump(unittest.TestCase):

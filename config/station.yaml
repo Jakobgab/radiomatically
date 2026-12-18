@@ -1,4 +1,4 @@
-# Stations-Grundwerte (SPEC 4.7)
+# Stations-Grundwerte (SPEC 4.7, Slot-Logik v2: SPEC 1.5)
 # Sendername on air: The B-Side (Jakobs Entscheidung, 18.12.2026).
 # Radiomatically bleibt NUR Projekt-/Repo-Name (SPEC 0, never-on-air-Guard
 # in persona.py); geaendert wird der Sendername genau hier.
@@ -9,34 +9,63 @@ persona_style: "american"
 
 audio:
   speech_lufs: -16        # Sprachclips; Musik bleibt unangetastet (SPEC 5)
-  crossfade_s: 8
+  crossfade_s: 8          # nominale Crossfade-Ueberlappung der Playout-Uhr
 
 hour_anchors:
-  news_at: "00:00"        # Nachrichten exakt zur vollen Stunde (SPEC 1.1)
+  news_at: "00:00"        # News-Fenster x:00:00-x:00:59 (SPEC 1.5)
   news_render_lead_min: 10   # Render um :50 fuer :00 (SPEC 4.1 Tier C)
   weather_render_lead_min: 20
 
-news:                      # Nachrichten (M0.5.3); Slot = hour_anchors.news_at
+news:                      # Nachrichten (M0.5.4: Block-Clips, 2 News-Hosts)
   first_hour: 6            # News 06:00 bis 23:00; nachts Autopilot ohne News
   last_hour: 23            # (quiet_hours der Breaks betreffen News nicht)
-  push_grace_min: 3        # Push-Nachholfenster, falls der Tick rueckt
   max_chars: 900           # ~42-50 s Sprache (SPEC 4.4)
-  album_defer_max_s: 300   # M0.5.2d: Album-Schonung - NUR Shows mit news_defer
-                           # in formats.yaml: laeuft der Track noch laenger als
-                           # dieser Wert, entfaellt die Stunde (Skip); laeuft er
-                           # noch <= 300 s, warten die News am Song-Rand
+  intro_clip: "news-intro.mp3"   # statisches News-Intro (Jakobs Produktion,
+                           # <onair>/imaging/; fehlt: Bulletin ohne Intro)
+  min_rest_resume_s: 30    # 30-Sekunden-Regel: Song-Rest <= 30 s nach
+                           # Interrupt verwerfen statt fortsetzen
+  pre_push_s: 60           # boundary-Push fruehestens 60 s vor dem Songrand
 
+voice:                    # Host-Breaks (Slot-Logik v2, SPEC 1.5, M0.5.4)
+  slots:                   # Planminuten der fixen Slots je Stunde; intro
+    backannounce: 25       # sitzt am Stunden-Anfang NACH den News (keine
+    outro: 57              # Planminute mehr, Anker = News-Ende)
+  default_breaks: [intro, backannounce, outro]  # fuer Shows ohne eigene
+                           # breaks-Liste in formats.yaml
+  render_lead_min: 6       # vor dem Ziel rendern (Gemma ~25 s + S2 + ffmpeg)
+  quiet_hours: [23, 0, 1]  # NUR Fallback, wenn zum Slot keine Show aufloesbar
+  max_chars: 320           # Validierungsobergrenze je Zeile
+  slot_window_s: 60        # Slot sucht die naechste Songgrenze im
+                           # [Planzeit-60 s, Planzeit+60 s]-Fenster
+  max_late_min: 10         # spaeter als Planzeit+10 min -> Slot entfaellt
+  pre_push_s: 60           # Push fruehestens 60 s vor der Songgrenze
+  program_intro_clip: "programm-intro.mp3"   # Stations-Fallback fuer
+                           # Shows ohne eigenes format.intro_clip
 
-voice:                    # Host-Breaks (SPEC 1.1, M0.5.2)
-  breaks: {intro: 3, backannounce: 25, outro: 57}   # Minute je Typ
-  default_breaks: [intro, backannounce, outro]  # M0.5.2d: fuer Shows ohne eigene breaks-Liste
-                           # in formats.yaml - grundsaetzlich ALLE Typen, nur Shows nehmen aus
-  render_lead_min: 6      # vor dem Slot rendern (Gemma ~25 s + S2 + ffmpeg)
-  push_grace_min: 3       # Push-Nachholfenster, falls der Minute-Tick rutscht
-  max_defer_min: 30        # M0.5.2d: Nachzieh-Fenster fuer Album-Deferrals (langer Track
-                           # schiebt Render/Push an den Song-Rand, spaetestens hier endet es)
-  quiet_hours: [23, 0, 1] # NUR noch Fallback (M0.5.2d), wenn zum Slot keine Show aufloesbar
-  max_chars: 320          # Validierungsobergrenze je Zeile
+hosts:                     # Host-Verwaltung (v2, SPEC 1.5)
+  default_host: "marlow"  # Task/Show ohne Angabe laeuft auf diesem Host
+  news_hosts: ["marlow", "june"]   # News-Host 1 + 2, logische Alternierung
+                           # (IMMER Host 1 zuerst, je Stunde neu; identisch
+                           # waere erlaubt)
+  definitions:
+    marlow:
+      speaker_ref: ""      # leer = Engine-Default-Stimme (Env LLAMACPP_TTS_
+                           # SPEAKER_REF); sonst Clone-Referenz je Host
+      personality: >
+        Marlow, the late-night voice of the station. Dry wit, thinks in
+        vinyl, never in a hurry. Delivers every line like he has all
+        the time in the world and knows exactly which song is coming
+        next.
+      running_gags:        # max. 1x pro Sendung je Gag (Jakobs Default,
+        - "the coffee machine on floor two"   # programm-, nicht tages-
+        - "the vinyl is happier in the dark"  # bezogen; Ledger zaehlt)
+    june:
+      speaker_ref: ""
+      personality: >
+        June, the morning-drive energy. Quick, warm, slightly too
+        caffeinated, celebrates the little things in a news day.
+      running_gags:
+        - "the espresso counter at studio B"
 
 rules:
   song_cooldown_h: 8

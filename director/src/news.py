@@ -1,33 +1,41 @@
-"""News-Job (M0.5.3, SPEC 4.4/1.1): Nachrichten exakt zur vollen Stunde.
+"""News-Job v2 (Slot-Logik v2, M0.5.4, SPEC 1.5/4.4).
 
-Die news-Queue im Playout ist track_sensitive=false (radiomatically.
-liq): Sie unterbricht das laufende Lied exakt zum Push - anders als die
-Break-Queue wartet sie nicht. Deshalb ist der Push-Slot die volle Stunde
-(station.yaml hour_anchors.news_at, Default "00:00"), gerendert wird im
-Lead-Fenster davor (news_render_lead_min, Default :50).
+Nachrichten laufen IMMER zwischen x:00:00 und x:00:59:
 
-Pipeline (Tier C, SPEC 4.2, sequentiell durch Variante A):
+  Fall A (Grace-Treffer): Eine Songgrenze liegt in der x:00-Minute ->
+  die News starten exakt dort. Nichts wird geschnitten; die Clips gehen
+  in die breaks-Queue (track_sensitive) und laufen am Songrand.
 
-  Minuten-Tick -> RSS-Feeds (NEWS_FEEDS: ORF/Tagesschau/Standard, deutsche
-  Schlagzeilen) -> Gemma dedupliziert + uebersetzt in ein englisches
-  Drei-Block-Bulletin (persona.NEWS_SYSTEM_PROMPT, 42-50 s Sprache)
-  -> Validierung -> S2-Pro-Render mit Host-Stimme -> ffmpeg -16 LUFS
-  -> Marker + Ledger-Eintrag (kind="news", damit Host-Breaks News-Zeilen
-  nicht nachplappern) -> Telnet news.push.
+  Fall B (Punkt-Interrupt): Keine Grenze in der Minute -> exakt um
+  x:00:00 mit kurzem Fade (~2 s, .liq-Transition to_news) in die news-
+  Queue (track_sensitive=false). Der unterbrochene Song wird GEMERKT
+  (Position am Fade-Ende) und nach dem Bulletin fortgesetzt (kurzes
+  Fade-In) - AUSSER: (a) Rest <= 30 s -> Rest verworfen (music.skip
+  waehrend der News, der naechste Song kommt direkt), (b) Programm-
+  wechsel zur Stunde -> keine Fortsetzung, die neue Show startet
+  (Skip wie (a), SPEC 1.5).
 
-Fehler = diese Stunde hat keine News, Musik laeuft weiter (Jakobs
-Redundanz-Verzicht, SPEC 0): Feed-/Render-Exceptions bleiben unmarkiert
-und duerfen im Lead-Fenster erneut versuchen; Validierungsfehler werden
-als "failed" markiert und nicht wiederholt.
+Das Bulletin ist kein ein Clip mehr: Die Blöcke (Austria/Europe/
+World) werden als GETRENNTE Clips gerendert, die Stimme alterniert
+logisch - IMMER News-Host 1 zuerst, dann 2, 1, 2 ... egal welche und
+wie viele Bloecke existieren; jede Stunde beginnt neu mit Host 1
+(Jakobs Entscheidung 18.12.2026). Das News-Intro (frueher Chime, eine
+statische Datei von Jakob) laeuft vor dem ersten Block.
 
-Dieses Modul ist Sandbox-testbar: Netzwerk-Teile (RSS/LLM/TTS/ffmpeg/
-Telnet) werden lazy importiert bzw. als fetcher-Parameter injiziert.
+Alle Dauern (Intro + Bloecke) gehen exakt in die Playout-Uhr
+(src/clock.py, Insertion am Push) - das Stunden-Intro dahinter wird
+damit vorausberechenbar.
+
+News_defer/Album-Schonung ist ENTFERNT (abgesegnt): News werden
+erzwungen, Interrupt + Resume machen den Eingriff ertraeglich.
+Fehler = diese Stunde hat keine News, Musik laeuft weiter (SPEC 0).
 """
 
 import html
 import logging
 import os
 import re
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from urllib.request import Request, urlopen
@@ -39,97 +47,76 @@ log = logging.getLogger("radiomatically.news")
 
 NEWS_TYPE = "news"
 DEFAULT_RENDER_LEAD_MIN = 10
-DEFAULT_GRACE_MIN = 3
 DEFAULT_FIRST_HOUR = 6     # News 06:00-23:00; nachts Autopilot ohne News
 DEFAULT_LAST_HOUR = 23
-NEWS_MIN_CHARS = 150       # Zeit-Check + 3-4 Kurzmeldungen
+NEWS_MIN_CHARS = 150       # Zeit-Check + 3-4 Kurzmeldungen (gesamt)
 NEWS_MAX_CHARS = 900       # ~42-50 s Sprache (SPEC 4.4)
-NEWS_CLIP_MIN_S = 15.0
+BLOCK_MIN_CHARS = 40       # je Block (Zeit-Check faellt in Block 1)
+BLOCK_MAX_CHARS = 500
+NEWS_CLIP_MIN_S = 15.0     # Gesamt-Fenster (Intro + Bloecke)
 NEWS_CLIP_MAX_S = 75.0
-NEWS_BOUNDARY_EPS_S = 45   # Restlaufzeit darunter: exakter Push (SPEC 1.1)
+BLOCK_CLIP_MIN_S = 3.0     # je Block-Clip
+BLOCK_CLIP_MAX_S = 45.0
+DEFAULT_MIN_REST_RESUME_S = 30   # 30-Sekunden-Regel (SPEC 1.5)
+DEFAULT_PRE_PUSH_S = 60.0
+SKIP_SETTLE_S = 2.0        # nach Interrupt-Push: Queue uebernehmen lassen
+RENDER_STALE_S = 900
 FEED_TIMEOUT_S = 15
 FEED_UA = ("radiomatically/0.5 (+homelab radio; "
            "github.com/Jakobgab/radiomatically)")
 FEED_USER_AGENT = FEED_UA
+BLOCK_SEP = "%%%"          # Trennzeile zwischen den Bulletin-Teilen
 
 
 # ---------------------------------------------------------------- Config
 
 def news_conf(station_cfg: dict | None) -> dict:
-    """News-Einstellungen aus station.yaml mit Defaults (SPEC 4.7).
-
-    Push-Slot kommt aus hour_anchors.news_at ("HH:MM" -> Minute des
-    Slots, Stunde = jede); Render-Lead aus news_render_lead_min.
-    """
+    """News-Einstellungen aus station.yaml mit Defaults (SPEC 4.7/1.5)."""
     cfg = station_cfg or {}
     anchors = cfg.get("hour_anchors") or {}
     news = cfg.get("news") or {}
-    try:
-        push_minute = int(str(anchors.get("news_at", "00:00"))
-                           .split(":")[1])
-    except (ValueError, IndexError):
-        push_minute = 0
     first = int(news.get("first_hour", DEFAULT_FIRST_HOUR))
     last = int(news.get("last_hour", DEFAULT_LAST_HOUR))
     return {
-        "push_minute": push_minute,
         "lead": int(anchors.get("news_render_lead_min",
-                                DEFAULT_RENDER_LEAD_MIN)),
-        "grace": int(news.get("push_grace_min", DEFAULT_GRACE_MIN)),
+                                 DEFAULT_RENDER_LEAD_MIN)) * 60,
         "hours": set(range(min(first, last), max(first, last) + 1)),
         "max_chars": int(news.get("max_chars", NEWS_MAX_CHARS)),
         "num_items": int(news.get("num_items") or S.NEWS_NUM_ITEMS),
-        # M0.5.2d: Album-Schonung - nur Shows mit news_defer: true
-        # (formats.yaml). Restlaufzeit des Tracks entscheidet am Push.
-        "album_defer_max_s": int(news.get("album_defer_max_s", 300)),
+        "intro_clip": str(news.get("intro_clip") or ""),
+        "min_rest_resume_s": float(news.get("min_rest_resume_s",
+                                            DEFAULT_MIN_REST_RESUME_S)),
+        "pre_push_s": float(news.get("pre_push_s", DEFAULT_PRE_PUSH_S)),
     }
 
 
 # ---------------------------------------------------------------- Slots
 
-def _next_slot(now: datetime, minute: int) -> datetime:
-    """Naechstes Vorkommen von :minute ab jetzt (bei Treffer: jetzt)."""
+def _planned_hour(day, hour_abs: int) -> datetime:
+    return datetime(day.year, day.month, day.day, hour_abs % 24, 0,
+                    tzinfo=orchestrate.TZ) + timedelta(days=hour_abs // 24)
+
+
+def due_news_hours(now: datetime, conf: dict, state_dir: str) -> list:
+    """Stunden, deren Bulletin JETZT gerendert werden muss (Lead-Fenster
+    vor der vollen Stunde)."""
     now = orchestrate._vienna(now)
-    delta = (minute - now.minute) % 60
-    return (now + timedelta(minutes=delta)).replace(second=0, microsecond=0)
-
-
-def due_news_render(now: datetime, conf: dict,
-                    has_marker) -> list[datetime]:
-    """Der News-Slot, dessen Bulletin JETZT gerendert werden muss.
-
-    Lead-Fenster wie bei den Host-Breaks: future = Minuten bis zum
-    Push-Slot, faellig bei 0 < future <= lead. Ausserhalb der
-    konfigurierten Stunden (Default 6-23) keine News.
-    """
-    minute = conf["push_minute"]
-    slot = _next_slot(now, minute)
-    future = (minute - now.minute) % 60
-    if not (0 < future <= conf["lead"]):
-        return []
-    if slot.hour not in conf["hours"]:
-        return []
-    if has_marker(slot):
-        return []
-    return [slot]
-
-
-def due_news_push(now: datetime, conf: dict,
-                  get_marker) -> list[tuple[datetime, dict]]:
-    """Gerenderte Bulletins, die JETZT in die news-Queue gehoeren
-    (Slot-Treffer plus Grace-Fenster fuer versetzte Ticks)."""
-    minute = conf["push_minute"]
-    past = (now.minute - minute) % 60
-    if past > conf["grace"]:
-        return []
-    slot = (now - timedelta(minutes=past)).replace(second=0, microsecond=0)
-    if slot.hour not in conf["hours"]:
-        return []
-    marker = get_marker(slot)
-    if marker and marker.get("status") == "rendered" and not marker.get(
-            "pushed"):
-        return [(slot, marker)]
-    return []
+    out = []
+    for h_abs in (now.hour, now.hour + 1):
+        slot = _planned_hour(orchestrate.sende_day(now), h_abs)
+        if slot.hour not in conf["hours"]:
+            continue
+        if not (slot - timedelta(seconds=conf["lead"] + 120) <= now
+                <= slot + timedelta(seconds=60)):
+            continue
+        marker = voice.read_marker(state_dir, NEWS_TYPE, slot)
+        if marker and marker.get("status") in ("rendered", "pushed",
+                                               "skipped", "failed"):
+            continue
+        if voice._rendering_fresh(marker, now):
+            continue
+        out.append(slot)
+    return out
 
 
 # ---------------------------------------------------------------- Feeds
@@ -174,14 +161,9 @@ def fetch_headlines(urls: list[str], num_items: int,
     """Schlagzeilen je Feed: [(block, label, [titel, ...]), ...].
 
     Ein toter Feed wirft nicht: er wird geloggt und uebersprungen, die
-    anderen Feeds liefern trotzdem Material (Redundanz-Verzicht gilt
-    NIE gegen die ganze Stunde: 0 Feeds = 0 News). Label = Domain,
-    Block = block_for_url (Drei-Block-Format).
-
-    Cross-Feed-Dedupe: Die Tagesschau-Feeds ueberlappen sich (Europa-
-    Meldungen laufen auch im Auslands-Feed) - identische Titel (case-
-    fold) verschwinden, der Feed, der sie ZUERST geliefert hat, behaelt
-    sie. Reihenfolge der Feeds = Reihenfolge in NEWS_FEEDS.
+    anderen Feeds liefern trotzdem Material. Label = Domain,
+    Block = block_for_url (Drei-Block-Format). Cross-Feed-Dedupe
+    (casefold, zuerst liefernder Feed behaelt).
     """
     out = []
     seen = set()
@@ -224,24 +206,21 @@ def _format_items(feed_titles: list[tuple]) -> str:
     return "\n\n".join(parts)
 
 
-# ---------------------------------------------------------------- Prompt
-
 def context_for_news(slot: datetime, feed_titles: list[tuple]) -> dict:
     """Prompt-Kontext: gesprochene Stunde + geordnete Schlagzeilen."""
     slot = orchestrate._vienna(slot)
     return {"hour": slot.hour % 12 or 12, "items": _format_items(feed_titles)}
 
 
-def generate_news(ctx: dict) -> str:
-    """Bulletin-Text via Gemma (Reasoning: max_tokens hoch, nur content).
+def generate_bulletin(ctx: dict) -> str:
+    """Bulletin-Rohtext via Gemma (Reasoning: max_tokens hoch, nur content).
 
     8192 statt der Break-2048: Der News-Task (mehrere Meldungen
     uebersetzen + ordnen) denkt LAenger, als 4096 hergeben - On-Air-
     Fund 18.12. 23:00: Das Reasoning schluettelte am Weltblock das
-    Budget auf, der Bulletin-Text endete mitten im Satz ("Meanwhile,
-    in ..."), TTS sprach den halben Text, Musik lief einfach weiter.
-    chat() wirft seit M0.5.3h bei finish_reason=length, deshalb ist
-    ein zu kleines Budget hier laut statt stumm.
+    Budget auf, der Bulletin-Text endete mitten im Satz. chat() wirft
+    bei finish_reason=length, ein zu kleines Budget ist laut statt
+    stumm.
     """
     from src import hostlines
     text = hostlines.chat(
@@ -251,39 +230,36 @@ def generate_news(ctx: dict) -> str:
     return text
 
 
-# ---------------------------------------------------------------- Validate
+# --------------------------------------------------------------- Blocks
 
-# Ein sendbares Bulletin endet auf Satzzeichen (. ! ?), ggf. gefolgt von
-# schliessenden Anfuehrungszeichen/Klammern.
-_TERMINAL_END = re.compile(r"[.!?][\"'\u201d\u2019)]*\s*$")
+def split_blocks(text: str) -> list[str]:
+    """Bulletin in seine Teile zerlegen (Trenner: Zeile '%%%')."""
+    parts = []
+    for raw in re.split(r"(?m)^\s*%%%\s*$", text or ""):
+        part = raw.strip().strip('"').strip()
+        if part:
+            parts.append(part)
+    return parts
 
 
 def _ends_terminal(text: str) -> bool:
-    return bool(_TERMINAL_END.search(text or ""))
+    return bool(re.search(r"[.!?][\"'\u201d\u2019)]*\s*$", text or ""))
 
 
-def validate_news(text: str, recent_lines: list[str],
-                  max_chars: int = NEWS_MAX_CHARS) -> tuple[bool, str]:
-    """Bulletin-Validierung: Laenge, kein Markdown/URL, keine Wiederholung."""
-    text = (text or "").strip().strip('"').strip()
-    if not text:
-        return False, "leer"
-    if len(text) < NEWS_MIN_CHARS:
-        return False, f"zu kurz ({len(text)} < {NEWS_MIN_CHARS})"
+def validate_block(text: str, recent_lines: list[str],
+                   max_chars: int = BLOCK_MAX_CHARS,
+                   min_chars: int = BLOCK_MIN_CHARS) -> tuple[bool, str]:
+    """Validierung eines Bulletin-Blocks (v2: je Clip)."""
+    if len(text) < min_chars:
+        return False, f"zu kurz ({len(text)} < {min_chars})"
     if len(text) > max_chars:
         return False, f"zu lang ({len(text)} > {max_chars})"
     if any(tok in text for tok in ("*", "#", "[", "]", "http://",
-                                   "https://", "www.")):
+                                   "https://", "www.", BLOCK_SEP)):
         return False, "Markdown/URL-Reste"
     if persona.PROJECT_NAME.lower() in text.lower():
-        # SPEC 0: Der Projektname ist NIE der Sendername - ein Bulletin,
-        # das ihn nennt, ist FALSCH, egal wie der Sender heissen wird.
         return False, "Projektname on air (SPEC 0)"
     if not _ends_terminal(text):
-        # M0.5.3h: Ein Bulletin, das mitten im Satz aufhoert, ist
-        # abgeschnitten (Gemma-Budget) - genau das lief 18.12. 23:00
-        # on air ("Meanwhile, in ..." -> Musik). Letzte Verteidigung,
-        # falls finish_reason fehlt oder ein anderer Pfad liefert.
         return False, "endet mitten im Satz (Truncation)"
     if text.lower() in [r.lower() for r in recent_lines]:
         return False, "exakte Wiederholung"
@@ -292,186 +268,329 @@ def validate_news(text: str, recent_lines: list[str],
     return True, "ok"
 
 
+def validate_news(blocks: list[str], recent_lines: list[str],
+                  max_chars: int = NEWS_MAX_CHARS) -> tuple[bool, str]:
+    """Bulletin-Gesamt-Validierung (Laenge, Satzende je Block)."""
+    if not blocks:
+        return False, "leer"
+    total = sum(len(b) for b in blocks)
+    if total < NEWS_MIN_CHARS:
+        return False, f"zu kurz gesamt ({total} < {NEWS_MIN_CHARS})"
+    if total > max_chars:
+        return False, f"zu lang gesamt ({total} > {max_chars})"
+    for i, b in enumerate(blocks):
+        ok, why = validate_block(b, recent_lines)
+        if not ok:
+            return False, f"Block {i + 1}: {why}"
+    return True, "ok"
+
+
+def assign_hosts(blocks: list[str], host_pair: tuple) -> list[str]:
+    """Logische Alternierung: IMMER Host 1 zuerst, dann 2, 1, 2 ...
+    egal welche Bloecke existieren (SPEC 1.5)."""
+    return [host_pair[i % 2] for i in range(len(blocks))]
+
+
 # ---------------------------------------------------------------- Render
 
-def render_news(slot: datetime, ctx: dict, recent_lines: list[str],
-                 ledger, state_dir: str, onair_dir: str,
-                 max_chars: int = NEWS_MAX_CHARS) -> dict | None:
-    """Ein Bulletin schreiben, rendern, sendefertig ablegen.
+def render_news_blocks(blocks: list[str], hosts: list[str], slot: datetime,
+                       state_dir: str, onair_dir: str,
+                       station_cfg: dict | None) -> list[dict]:
+    """Bloecke einzeln rendern: TTS mit je Host-Referenz -> ffmpeg-16-LUFS.
 
-    None = verworfen (Aufrufer schreibt failed-Marker). Dauer-Fenster
-    bewusst weiter als bei Breaks (15-75 s, Ziel 42-50 s laut Prompt).
+    Rueckgabe [{text, clip, duration_s, host}]; wirft bei TTS/ffmpeg-
+    Fehler (Aufrufer: unmarkiert = Retry).
     """
     from src import audio, tts
-
-    text = generate_news(ctx)
-    ok, why = validate_news(text, recent_lines, max_chars)
-    if not ok:
-        log.warning("News-Bulletin %s verworfen: %s (%r)", slot, why,
-                    text[:80])
-        return None
-
     day = slot.date().isoformat()
-    rel = os.path.join("voice", day, f"{slot.strftime('%H%M')}_{NEWS_TYPE}")
-    wav_out = os.path.join(state_dir, "voice", "raw", rel + ".wav")
-    mp3_out = os.path.join(onair_dir, rel + ".mp3")
-
-    tts.synthesize(text, wav_out)
-    dur = voice.wav_duration_s(wav_out)
-    if dur is None or not (NEWS_CLIP_MIN_S <= dur <= NEWS_CLIP_MAX_S):
-        log.warning("News-Clip %s unplausibel (%ss) -> verworfen",
-                    slot, dur)
-        return None
-    audio.voice_chain(wav_out, mp3_out)
-    ledger.add_line(text, kind=NEWS_TYPE)
-    return {"status": "rendered", "type": NEWS_TYPE,
-            "slot": slot.isoformat(), "text": text,
-            "clip": os.path.join("/onair", rel + ".mp3"),
-            "duration_s": round(dur, 1), "pushed": False}
-
-
-def push_news(marker: dict, queue_id: str = "news") -> None:
-    """Clip in eine Voice-Queue (news = unterbricht exakt; M0.5.2d:
-    queue_id="breaks" fuer die Album-Schonung - track_sensitive, die
-    News laufen dann am Song-Rand statt mitten in den Epik)."""
-    from src import queue
-    queue.push_clip(marker["clip"], queue_id=queue_id)
+    out = []
+    for i, (text, host) in enumerate(zip(blocks, hosts)):
+        rel = os.path.join("voice", day,
+                           f"{slot.strftime('%H%M')}_{NEWS_TYPE}_b{i + 1}")
+        wav_out = os.path.join(state_dir, "voice", "raw", rel + ".wav")
+        mp3_out = os.path.join(onair_dir, rel + ".mp3")
+        tts.synthesize(text, wav_out,
+                       speaker_ref=voice.speaker_ref_for(station_cfg, host))
+        dur = voice.wav_duration_s(wav_out)
+        if dur is None or not (BLOCK_CLIP_MIN_S <= dur <= BLOCK_CLIP_MAX_S):
+            raise RuntimeError(
+                f"News-Block {i + 1} unplausibel ({dur}s)")
+        audio.voice_chain(wav_out, mp3_out)
+        out.append({"text": text, "host": host,
+                    "clip": os.path.join("/onair", rel + ".mp3"),
+                    "duration_s": round(dur, 1)})
+    return out
 
 
-def news_track_protection(now: datetime, formats_cfg: dict | None,
-                          state_dir: str, conf: dict) -> tuple[str, float]:
-    """Album-Schonung fuer den News-Push (M0.5.2d).
+def news_intro_clip(station_cfg: dict | None, onair_dir: str,
+                    duration_fn=None) -> tuple[str | None, float]:
+    """Statisches News-Intro (frueher Chime; Jakobs Produktion, SPEC 1.5).
+    None = nicht konfiguriert/Datei fehlt -> Bulletin ohne Intro."""
+    from src import clock as clockmod
+    name = news_conf(station_cfg)["intro_clip"]
+    if not name:
+        return None, 0.0
+    rel = os.path.join("imaging", name)
+    path = os.path.join(onair_dir, rel)
+    if not os.path.exists(path):
+        log.warning("News-Intro-Clip fehlt: %s (Bulletin ohne Intro)",
+                    path)
+        return None, 0.0
+    dur = (duration_fn or clockmod.clip_duration_s)(path)
+    if not dur or dur <= 0:
+        return None, 0.0
+    return os.path.join("/onair", rel), dur
 
-    Nur Shows mit news_defer: true in formats.yaml (Album-/Progshows)
-    und nur mit bekannter Restlaufzeit des laufenden Tracks:
-      "exact"  Restlaufzeit <= 45 s oder keine Truth: exakter Push
-               (SPEC 1.1 - News treffen die volle Stunde)
-      "defer"  Rest <= album_defer_max_s: Push in die BREAKS-Queue
-               (track_sensitive) - die News laufen am Song-Rand,
-               maximal album_defer_max_s spaeter, OHNE den Epik
-               anzuschneiden
-      "skip"   Rest laenger: diese Stunde ohne News (SPEC 0: Fehler =
-               Musik laeuft weiter - lieber keine News als 15 Minuten
-               mitten in "Echoes" schneiden)
-    Standard-Verhalten ohne Flag/Truth/Plan bleibt exakt.
+
+def _news_slot_for(state_dir: str, station_cfg: dict, slot: datetime,
+                   onair_dir: str, intro_dur: float,
+                   blocks_dur: float) -> dict:
+    """News-Slot + Resume-/Skip-Entscheidung aus der Playout-Uhr (SPEC 1.5).
+
+    Rueckgabe: {mode, at, idx, rest_s, resume, program_change}. Wird beim
+    RENDER berechnet (die Uhr ist deterministisch; zwischen :50 und :00
+    verschiebt die Wahrheit Grenzen nur um Sekunden - der Push waehlt
+    die Queue danach, die track_sensitive-Queue nimmt die echte Grenze).
     """
-    if not formats_cfg:
-        return "exact", 0.0
-    from src import orchestrate, schedule, voice as voicemod
-    from src import truth as truthmod
-    day = orchestrate.sende_day(now)
+    from src import clock as clockmod
+    from src import schedule, truth as truthmod
+    day = orchestrate.sende_day(slot)
     plan = schedule.load_plan(state_dir, day)
     if not plan:
-        return "exact", 0.0
-    truth_state = truthmod.load_truth(state_dir)
+        return {"mode": "interrupt", "at": slot, "idx": None,
+                "rest_s": 0.0, "resume": False, "program_change": False}
     flat = orchestrate._flatten(plan)
-    remaining = truthmod.remaining_s(flat, truth_state, now)
-    if remaining is None:
-        return "exact", 0.0
-    win = voicemod._slot_window(plan, truth_state, now, now)
-    fmt = ((formats_cfg.get("formats") or {}).get(win.get("format"))
-           or {})
-    if not fmt.get("news_defer"):
-        return "exact", 0.0
-    if remaining <= NEWS_BOUNDARY_EPS_S:
-        return "exact", 0.0
-    if remaining <= conf["album_defer_max_s"]:
-        return "defer", remaining
-    return "skip", remaining
+    truth_state = truthmod.load_truth(state_dir)
+    clock = clockmod.build_clock(state_dir, plan, truth_state, station_cfg)
+    if clock is None:
+        return {"mode": "interrupt", "at": slot, "idx": None,
+                "rest_s": 0.0, "resume": False, "program_change": False}
+    ns = clockmod.news_slot(clock, slot)
+    if ns["mode"] == "boundary":
+        return {"mode": "boundary", "at": ns["at"], "idx": ns["idx"],
+                "rest_s": 0.0, "resume": False, "program_change": False}
+    idx = ns.get("idx")
+    rest = float(ns.get("rest_s") or 0.0)
+    program_change = False
+    if idx is not None and 0 <= idx + 1 < len(flat):
+        old_win = flat[idx][3] or {}
+        new_win = flat[idx + 1][3] or {}
+        program_change = new_win.get("key") != old_win.get("key")
+    resume = (not program_change
+              and rest > news_conf(station_cfg)["min_rest_resume_s"])
+    return {"mode": "interrupt", "at": slot, "idx": idx, "rest_s": rest,
+            "resume": resume, "program_change": program_change}
+
+
+def render_news_job(slot: datetime, station_cfg: dict, state_dir: str,
+                    onair_dir: str, ledger, now: datetime,
+                    fetcher=None) -> dict:
+    """Ein komplettes Bulletin-Set schreiben, rendern, Slot berechnen.
+
+    Wirft bei Feed-/LLM-/TTS-Fehlern (Aufrufer laesst den Marker am
+    "rendering" haengen? Nein: Status zurueck auf geplant fuer den
+    Retry). Validierungsfehler -> failed-Marker (kein Retry, SPEC 0).
+    """
+    from src import clock as clockmod
+    conf = news_conf(station_cfg)
+    fetch = fetcher or fetch_headlines
+    if not S.NEWS_FEEDS:
+        # Jakobs Regel (18.12.): NEWS_FEEDS in .env ist die EINZIGE
+        # Quelle, ohne Eintrag keine News - aber die Stunde bekommt einen
+        # Skip-Marker, damit das Stunden-Intro (das an den News haengt)
+        # trotzdem planbar ist (Anker = volle Stunde).
+        voice.write_marker(state_dir, NEWS_TYPE, slot,
+                           {"status": "skipped", "type": NEWS_TYPE,
+                            "slot": slot.isoformat(),
+                            "target": slot.isoformat(),
+                            "reason": "NEWS_FEEDS nicht konfiguriert",
+                            "pushed": False})
+        log.warning("News %s uebersprungen: NEWS_FEEDS nicht "
+                    "konfiguriert (.env)", slot)
+        return {}
+    feed_titles = fetch(S.NEWS_FEEDS, conf["num_items"])
+    if not feed_titles:
+        raise RuntimeError("keine Schlagzeilen aus den Feeds")
+    ctx = context_for_news(slot, feed_titles)
+    ctx["station_name"] = persona.speakable_station_name(station_cfg)
+    host1, host2 = voice.news_host_ids(station_cfg)
+    raw = generate_bulletin(ctx)
+    blocks = split_blocks(raw)
+    recent = (ledger.recent_lines(12)
+              if hasattr(ledger, "recent_lines") else [])
+    ok, why = validate_news(blocks, recent, max_chars=conf["max_chars"])
+    if not ok:
+        log.warning("News-Bulletin %s verworfen: %s (%r)", slot, why,
+                    raw[:80])
+        voice.write_marker(state_dir, NEWS_TYPE, slot,
+                           {"status": "failed", "type": NEWS_TYPE,
+                            "slot": slot.isoformat(),
+                            "target": slot.isoformat(),
+                            "reason": why, "pushed": False})
+        return {}
+    hosts = assign_hosts(blocks, (host1, host2))
+    rendered = render_news_blocks(blocks, hosts, slot, state_dir,
+                                  onair_dir, station_cfg)
+    for r in rendered:
+        ledger.add_line(r["text"], kind=NEWS_TYPE, host=r["host"])
+    intro_clip, intro_dur = news_intro_clip(station_cfg, onair_dir)
+    total = intro_dur + sum(r["duration_s"] for r in rendered)
+    if not (NEWS_CLIP_MIN_S <= total <= NEWS_CLIP_MAX_S):
+        log.warning("News-Gesamtlaenge %s unplausibel (%.1f s) -> "
+                    "verworfen", slot, total)
+        voice.write_marker(state_dir, NEWS_TYPE, slot,
+                           {"status": "failed", "type": NEWS_TYPE,
+                            "slot": slot.isoformat(),
+                            "target": slot.isoformat(),
+                            "reason": f"Gesamtlaenge {total:.0f}s unplausibel",
+                            "pushed": False})
+        return {}
+    ns = _news_slot_for(state_dir, station_cfg, slot, onair_dir,
+                        intro_dur, total)
+    marker = {"status": "rendered", "type": NEWS_TYPE,
+              "slot": slot.isoformat(), "target": ns["at"].isoformat(),
+              "mode": ns["mode"], "idx": ns["idx"],
+              "rest_s": round(ns["rest_s"], 1), "resume": ns["resume"],
+              "program_change": ns["program_change"],
+              "blocks": rendered, "intro_clip": intro_clip,
+              "intro_dur": round(intro_dur, 1),
+              "total_dur": round(total, 1), "pushed": False}
+    voice.write_marker(state_dir, NEWS_TYPE, slot, marker)
+    log.info("News %s gerendert: %d Bloecke (Hosts %s), %.1f s, Modus %s",
+             slot, len(rendered), hosts, total, ns["mode"])
+    return marker
+
+
+# ---------------------------------------------------------------- Push
+
+def _push_news_set(marker: dict, queue_id: str) -> None:
+    """Intro + Block-Clips in der Reihenfolge in die Queue (FIFO)."""
+    from src import queue
+    if marker.get("intro_clip"):
+        queue.push_clip(marker["intro_clip"], queue_id=queue_id)
+    for b in marker.get("blocks") or []:
+        queue.push_clip(b["clip"], queue_id=queue_id)
+
+
+def _news_push_due(marker: dict, now: datetime, conf: dict) -> tuple:
+    """(due, late): Push-Fenster je Modus (SPEC 1.5).
+
+    boundary: Queue-Eintrag vor dem Rand (pre_push_s), nach dem Rand
+    kein Push mehr (der Clip laeuft sonst am FALSCHEN, naechsten Rand).
+    interrupt: exakt zur vollen Stunde, bis x:00:59 (Grace-Minute).
+    """
+    target = orchestrate._vienna(datetime.fromisoformat(marker["target"]))
+    if marker.get("mode") == "boundary":
+        return (target - timedelta(seconds=conf["pre_push_s"]) <= now
+                <= target + timedelta(seconds=15),
+                now > target + timedelta(seconds=15))
+    return (target <= now <= target + timedelta(seconds=59),
+            now > target + timedelta(seconds=59))
+
+
+def _skip_rest_now() -> None:
+    """Rest des unterbrochenen Songs verwerfen: music.skip waehrend der
+    News - die (eingefrorene) Playlist-Quelle springt auf den naechsten
+    Track, nach dem Bulletin startet er direkt (keine 2-Rest-Sekunden)."""
+    from src import queue
+    time.sleep(SKIP_SETTLE_S)
+    queue.skip_source("music")
 
 
 # ---------------------------------------------------------------- Tick
 
 def news_tick(now: datetime, station_cfg: dict, state_dir: str,
               onair_dir: str, ledger, fetcher=None,
-              formats_cfg: dict | None = None) -> None:
-    """Minuten-Job fuer main.py: faellige Pushes und Renders abarbeiten.
+              formats_cfg: dict | None = None,
+              dispatch=None) -> None:
+    """10-Sekunden-Job fuer main.py: faellige Pushes und Renders.
 
-    PUSHES ZUERST (M0.5.2c5-Lektion): Der Push kostet Millisekunden und
-    darf nie hinter einen teuren Render ruecken. Renders brauchen keine
-    Plan-Datei - News laufen auch ohne gebauten Musiktag.
-
-    M0.5.2d: ALBUM-SCHONUNG. Shows mit news_defer: true (formats.yaml)
-    muessen die vollen Stunden nicht mitten in einen langen Track
-    schneiden: news_track_protection() entscheidet am Push zwischen
-    exakt (Standard, SPEC 1.1), Song-Rand (breaks-Queue) und Skip.
+    PUSHES ZUERST (M0.5.2c5-Lektion). Renders ueber `dispatch` (main.py:
+    Worker-Thread) - der :50-Render (RSS + Gemma + 2-3x S2 + ffmpeg,
+    inkl. Kaltswap bis ~5 min) darf nie einen faelligen Push blocken.
     """
+    from src import clock as clockmod
     now = orchestrate._vienna(now)
     conf = news_conf(station_cfg)
-    fetch = fetcher or fetch_headlines
+    dispatch = dispatch or (lambda key, fn: fn())
+    day = orchestrate.sende_day(now)
+    day_iso = None
 
-    # 1) Push im Slot/Grace-Fenster (dringend: JETZT faellig)
-    for slot, marker in due_news_push(
-            now, conf, lambda s: voice.read_marker(state_dir, NEWS_TYPE, s)):
-        mode, rem = news_track_protection(now, formats_cfg, state_dir, conf)
-        if mode == "skip":
-            # M0.5.2d: Der Epik laeuft noch zu lang - diese Stunde ohne
-            # News, statt 15 Minuten mitten in den Track zu schneiden.
-            log.info("News %s uebersprungen (Album-Schonung): Track "
-                     "laeuft noch %.0f s", slot, rem)
-            marker["status"] = "skipped"
-            voice.write_marker(state_dir, NEWS_TYPE, slot, marker)
+    # 1) Pushes: gerenderte Bulletins im Ziel-Fenster
+    for h_abs in (now.hour, now.hour + 1):
+        slot = _planned_hour(day, h_abs)
+        marker = voice.read_marker(state_dir, NEWS_TYPE, slot)
+        if not (marker and marker.get("status") == "rendered"
+                and not marker.get("pushed")):
             continue
-        queue_id = "breaks" if mode == "defer" else "news"
+        due, late = _news_push_due(marker, now, conf)
+        if not due or late:
+            if late:
+                marker["status"] = "skipped"
+                marker["reason"] = "Ziel-Fenster verpasst (x:00-x:01)"
+                voice.write_marker(state_dir, NEWS_TYPE, slot, marker)
+                log.info("News %s verfallen: Ziel-Fenster verpasst",
+                         slot)
+            continue
+        queue_id = "breaks" if marker.get("mode") == "boundary" else "news"
         try:
-            push_news(marker, queue_id=queue_id)
+            _push_news_set(marker, queue_id)
         except Exception as exc:  # noqa: BLE001 - retry naechster Tick
-            log.warning("News-Push %s fehlgeschlagen (%s), retry naechster "
-                        "Tick", slot, exc)
+            log.warning("News-Push %s fehlgeschlagen (%s), retry",
+                        slot, exc)
             continue
+        day_iso = marker.get("day") or orchestrate.sende_day(slot).isoformat()
+        try:
+            clockmod.add_insertion(
+                state_dir, day_iso, f"{slot.strftime('%H%M')}_{NEWS_TYPE}",
+                int(marker.get("idx") or 0),
+                float(marker.get("total_dur") or 0), NEWS_TYPE,
+                f"news {marker.get('mode')}")
+        except Exception as exc:  # noqa: BLE001 - Uhr darf Push nie fressen
+            log.warning("Uhr-Insertion News %s fehlgeschlagen (%s)",
+                        slot, exc)
+        if queue_id == "news" and not marker.get("resume"):
+            # 30-Sekunden-Regel oder Programmwechsel: Rest/Song verwerfen,
+            # der naechste Track (neue Show bzw. naechstes Element) startet
+            # direkt nach dem Bulletin.
+            try:
+                _skip_rest_now()
+                marker["skipped_rest"] = True
+            except Exception as exc:  # noqa: BLE001 - Musik laeuft weiter
+                log.warning("music.skip nach News-Interrupt fehlgeschlagen "
+                            "(%s) - Rest spielt nach dem Bulletin aus", exc)
+        marker["status"] = "pushed"
         marker["pushed"] = True
-        marker["pushed_at"] = orchestrate._vienna(
-            datetime.now()).isoformat()
-        if mode == "defer":
-            marker["deferred_queue"] = queue_id
-            voice.write_marker(state_dir, NEWS_TYPE, slot, marker)
-            log.info("News %s auf den Album-Rand verschoben (Track laeuft "
-                     "noch %.0f s, breaks-Queue, am Song-Rand on air)",
-                     slot, rem)
-        else:
-            voice.write_marker(state_dir, NEWS_TYPE, slot, marker)
-            log.info("News %s on air via Queue (%.1f s)", slot,
-                     marker.get("duration_s", 0.0))
+        marker["pushed_at"] = now.isoformat()
+        voice.write_marker(state_dir, NEWS_TYPE, slot, marker)
+        log.info("News %s on air via %s-Queue (%.1f s, Modus %s, Resume=%s)",
+                 slot, queue_id, float(marker.get("total_dur") or 0),
+                 marker.get("mode"), bool(marker.get("resume")))
 
-    # 2) Render im Lead-Fenster (RSS holen, Gemma schreiben, S2 sprechen)
-    for slot in due_news_render(
-            now, conf, lambda s: voice.read_marker(state_dir, NEWS_TYPE, s)):
-        if not S.NEWS_FEEDS:
-            # Jakobs Regel (18.12.): NEWS_FEEDS in .env ist die EINZIGE
-            # Quelle, es gibt keinen Code-Default - ohne Eintrag gibt es
-            # keine News. Ein Warn-Log je faelligem Slot reicht (kein
-            # Minuten-Spam, kein Marker, nichts zu pushen).
-            log.warning("News %s uebersprungen: NEWS_FEEDS nicht "
-                        "konfiguriert (.env)", slot)
-            return
-        try:
-            feed_titles = fetch(S.NEWS_FEEDS, conf["num_items"])
-        except Exception as exc:  # noqa: BLE001 - unmarkiert: Retry
-            log.warning("News-Feeds %s fehlgeschlagen (%s), retry naechster "
-                        "Tick", slot, exc)
-            continue
-        if not feed_titles:
-            log.warning("News %s: keine Schlagzeilen aus den Feeds, retry "
-                        "naechster Tick", slot)
-            continue
-        recent = (ledger.recent_lines(12)
-                  if hasattr(ledger, "recent_lines") else [])
-        ctx = context_for_news(slot, feed_titles)
-        ctx["station_name"] = persona.speakable_station_name(station_cfg)
-        try:
-            marker = render_news(slot, ctx, recent, ledger,
-                                 state_dir, onair_dir,
-                                 max_chars=conf["max_chars"])
-        except Exception as exc:  # noqa: BLE001 - unmarkiert: Retry
-            log.warning("News-Render %s fehlgeschlagen (%s), retry naechster "
-                        "Tick", slot, exc)
-            continue
-        if marker is None:
-            voice.write_marker(state_dir, NEWS_TYPE, slot,
-                               {"status": "failed", "type": NEWS_TYPE,
-                                "slot": slot.isoformat(), "pushed": False})
-        else:
-            voice.write_marker(state_dir, NEWS_TYPE, slot, marker)
+    # 2) Renders im Lead-Fenster (RSS -> Gemma -> S2 je Block -> ffmpeg)
+    for slot in due_news_hours(now, conf, state_dir):
+        marker = voice.read_marker(state_dir, NEWS_TYPE, slot)
+        m = marker or {}
+        m.update({"status": "rendering", "type": NEWS_TYPE,
+                  "slot": slot.isoformat(), "pushed": False,
+                  "dispatched_at": now.isoformat()})
+        voice.write_marker(state_dir, NEWS_TYPE, slot, m)
+
+        def job(slot=slot):
+            try:
+                render_news_job(slot, station_cfg, state_dir, onair_dir,
+                                ledger, orchestrate._vienna(
+                                    datetime.now()), fetcher)
+            except Exception as exc:  # noqa: BLE001 - Retry naechster Tick
+                log.warning("News-Render %s fehlgeschlagen (%s), retry",
+                            slot, exc)
+                m0 = voice.read_marker(state_dir, NEWS_TYPE, slot)
+                if m0 and m0.get("status") == "rendering":
+                    m0["status"] = "planned"
+                    voice.write_marker(state_dir, NEWS_TYPE, slot, m0)
+
+        dispatch(f"{day.isoformat()}:{slot.strftime('%H%M')}:{NEWS_TYPE}",
+                 job)
 
 
 # ---------------------------------------------------------------- Probe
@@ -483,16 +602,15 @@ def render_probe(station_cfg: dict | None = None,
                  fetcher=None) -> tuple[str, str]:
     """Ein voller News-Zyklus on demand (Probe, NIE on air).
 
-    Feeds -> Gemma -> S2-Pro -> ffmpeg. KEIN Queue-Push, KEIN Marker,
-    KEIN Ledger-Eintrag: Der laufende Betrieb bleibt unberuehrt (nur der
-    llama.cpp-Modell-Swap auf vm-intelligence wird geteilt - die Probe
-    laedt Gemma/S2, genau wie ein echter Render). Validierung wird nur
-    geloggt, nicht durchgesetzt: Eine Probe soll auch anhoerbar sein,
-    wenn sie knapp zu kurz oder zu lang gerietet.
+    Feeds -> Gemma -> S2-Pro je Block (beide News-Hosts abwechselnd) ->
+    ffmpeg -16 LUFS. KEIN Queue-Push, KEIN Marker, KEIN Ledger-Eintrag:
+    Der laufende Betrieb bleibt unberuehrt (nur der llama.cpp-Modell-
+    Swap wird geteilt). Validierung wird nur geloggt, nicht durchgesetzt.
 
-    Rueckgabe: (bulletin_text, mp3_pfad).
+    Rueckgabe: (bulletin_text_mit_Trennern, mp3_pfad).
     """
     from src import audio, tts
+    from src import clock as clockmod
     if not S.NEWS_FEEDS:
         raise RuntimeError("NEWS_FEEDS nicht konfiguriert (.env) - "
                            "News sind deaktiviert")
@@ -505,19 +623,32 @@ def render_probe(station_cfg: dict | None = None,
                            "(alle tot oder leer)")
     ctx = context_for_news(now, feed_titles)
     ctx["station_name"] = persona.speakable_station_name(station_cfg)
-    text = generate_news(ctx)
-    ok, why = validate_news(text, [])
+    raw = generate_bulletin(ctx)
+    blocks = split_blocks(raw)
+    ok, why = validate_news(blocks, [])
     if not ok:
         log.warning("Probe-Bulletin waere on air verworfen: %s", why)
+    host1, host2 = voice.news_host_ids(station_cfg)
+    hosts = assign_hosts(blocks, (host1, host2))
+    state = state_dir or S.STATE_DIR
     if out_path is None:
         out_path = os.path.join(
             S.STATE_DIR, "probes",
             f"news_{now.strftime('%Y%m%d_%H%M%S')}.mp3")
-    state = state_dir or S.STATE_DIR
-    rel = os.path.join("probes", f"news_{now.strftime('%Y%m%d_%H%M%S')}")
-    wav_out = os.path.join(state, "voice", "raw", rel + ".wav")
-    tts.synthesize(text, wav_out)
-    audio.voice_chain(wav_out, out_path)
-    dur = voice.wav_duration_s(wav_out)
-    log.info("News-Probe: %.1f s -> %s", dur or 0.0, out_path)
-    return text, out_path
+    day = now.date().isoformat()
+    merged = []
+    for i, (text, host) in enumerate(zip(blocks, hosts)):
+        rel = os.path.join("probes",
+                           f"news_{now.strftime('%Y%m%d_%H%M%S')}_b{i + 1}")
+        wav_out = os.path.join(state, "voice", "raw", rel + ".wav")
+        tts.synthesize(text, wav_out,
+                       speaker_ref=voice.speaker_ref_for(station_cfg, host))
+        merged.append((wav_out, text, host))
+        log.info("Probe-Block %d/%d (Host %s): %s", i + 1, len(blocks),
+                 host, text[:60])
+    # Preview-Output = erster Block als MP3 (anhoerbar), Text zeigt alles
+    audio.voice_chain(merged[0][0], out_path)
+    dur = voice.wav_duration_s(merged[0][0])
+    log.info("News-Probe: %d Bloecke, Block 1 = %.1f s -> %s",
+             len(blocks), dur or 0.0, out_path)
+    return "\n%%%\n".join(b[1] for b in merged), out_path

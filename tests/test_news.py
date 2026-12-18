@@ -1,821 +1,589 @@
-"""Tests fuer src/news.py (M0.5.3: News exakt zur vollen Stunde, Logik).
+"""Tests fuer src/news.py (Slot-Logik v2, M0.5.4, SPEC 1.5).
 
-Netzwerk bleibt draussen: RSS-Parsing gegen Fake-XML, urlopen und die
-Render/Push-Pipeline (Gemma/TTS/ffmpeg/Telnet) werden gemockt, der
-Tick laeuft mit echten Markern + echtem Ledger gegen ein Temp-State.
+News IMMER x:00:00-x:00:59: Fall A (Songgrenze in der Minute, breaks-
+Queue) vs. Fall B (Punkt-Interrupt, news-Queue, Resume/Skip nach der
+30-Sekunden-Regel). Bulletin als GETRENNTE Block-Clips, Host-Stimmen
+wechseln logisch (IMMER Host 1 zuerst, jede Stunde neu). Netzwerk
+(RSS/Gemma/S2/ffmpeg/Telnet) bleibt draussen: Feeds via Fetcher-
+Injektion, LLM/TTS per Monkeypatch, Queues per Mock.
 """
 
 import json
 import os
 import sys
 import tempfile
-import types
 import unittest
-import wave
 from datetime import date, datetime, timedelta
 from unittest import mock
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "director"))
 
-# Sandbox hat evtl. kein requests (Director-Image hat es): Stub reicht,
-# hostlines.chat wird in den Tests ohnehin gemonmockt.
-try:
-    import requests  # noqa: F401
-except ImportError:
-    sys.modules["requests"] = types.ModuleType("requests")
-
-from src import hostlines  # noqa: E402
-from src import ledger as ledgermod  # noqa: E402
-from src import news, persona, schedule, voice  # noqa: E402
-
-# NEWS_FEEDS hat KEINEN Code-Default mehr (Jakobs Regel: .env ist die
-# einzige Quelle). Die Tests setzen die Feeds deshalb explizit - genau
-# wie es in Produktion die .env tut.
-TEST_FEEDS = [
-    "https://rss.orf.at/oesterreich.xml",
-    "https://www.tagesschau.de/ausland/europa/index~rss2.xml",
-    "https://www.tagesschau.de/ausland/index~rss2.xml",
-]
-news.S.NEWS_FEEDS = TEST_FEEDS
+import config  # noqa: E402
+from src import news, persona, queue, schedule, voice  # noqa: E402
+from src.ledger import Ledger  # noqa: E402
 
 TZ = ZoneInfo("Europe/Vienna")
 DAY = date(2027, 1, 15)
+S = config.S
 
 
 def dt(h, m, s=0):
     return datetime(DAY.year, DAY.month, DAY.day, h, m, s, tzinfo=TZ)
 
 
-BULLETIN = ("It's three o'clock, the news. Austria's government meets "
-            "today in Vienna to discuss the new budget for the coming "
-            "year. In Europe, talks about the energy market continue in "
-            "Brussels. And the world weather service reports a cold front "
-            "moving in. More music right here on the station.")
-
-RSS_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0"><channel><title>Testfeed</title>
-<item><title>Budget: Regierung einigt sich auf Neuheit &amp;#214;kostrom</title></item>
-<item><title>Zeitungsstreit in Wien geht weiter</title></item>
-<item><title>Wetterfront zieht auf &amp;#246;stlich zu</title></item>
-</channel></rss>"""
-
-ATOM_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
-<feed xmlns="http://www.w3.org/2005/Atom">
-<entry><title>Brussels talks continue</title></entry>
-<entry><title>Cold front incoming</title></entry>
-</feed>"""
+def song(artist, title, dur):
+    return {"artist": artist, "title": title, "duration_s": dur}
 
 
-class _Resp:
-    def __init__(self, data):
-        self._data = data
-
-    def read(self):
-        return self._data
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
+# Grenzen (Plan - 8 s Overlap): 14:03:00, 14:25:00, 14:57:00, 15:37:24
+SONGS = [song("Fleetwood Mac", "Dreams", 188.0),
+         song("AC/DC", "Highway to Hell", 1328.0),
+         song("Tame Impala", "The Less I Know The Better", 1928.0),
+         song("Eagles", "Take It Easy", 2432.0)]
 
 
-def _fake_tts(text, wav_out):
-    os.makedirs(os.path.dirname(wav_out), exist_ok=True)
-    with wave.open(wav_out, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(8000)
-        w.writeframes(b"\0" * 2 * 8000 * 30)      # 30 s: im News-Fenster
+def fake_plan(songs=None):
+    return {
+        "date": DAY.isoformat(),
+        "windows": [{
+            "key": "afternoon", "format": "drive",
+            "format_name": "The Afternoon Drive", "mood": "rock",
+            "start_hour": 14, "end_hour": 18,
+            "hours": [{"hour": 14, "day_offset": 0, "blocks": [
+                {"start": "14:00", "songs": songs or SONGS}]}],
+        }],
+    }
 
+
+def plan_mit_grenz_minute(songs=None):
+    """Variante mit Songgrenze bei 15:00:30 (Fall A)."""
+    songs = list(songs or SONGS)
+    songs[2] = song("Tame Impala", "The Less I Know The Better",
+                    1928.0 + 28)   # endet 15:00:30 statt 14:57:00
+    # Song 2 startet 14:25:00, laeuft 1956-8=1948 s -> Ende 15:00:28?
+    # Korrekt: 14:25:00 + 1956 - 8 = 15:00:28... siehe Erwartung im Test
+    return fake_plan(songs)
+
+
+STATION = {
+    "station_name": "The B-Side",
+    "audio": {"crossfade_s": 8},
+    "news": {},
+    "hosts": {
+        "default_host": "marlow",
+        "news_hosts": ["marlow", "june"],
+        "definitions": {"marlow": {"speaker_ref": "spk1"},
+                        "june": {"speaker_ref": "spk2"}},
+    },
+}
+
+
+class NewsEnv:
+    """State-Dir mit Plan + Wahrheit + Ledger fuer Slot-Tests."""
+
+    def __init__(self, plan=None):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.tmp.name, "state")
+        self.onair = os.path.join(self.tmp.name, "onair")
+        os.makedirs(self.state, exist_ok=True)
+        os.makedirs(self.onair, exist_ok=True)
+        self.plan = plan or fake_plan()
+        os.makedirs(schedule.plans_dir(self.state), exist_ok=True)
+        with open(schedule.plan_path(self.state, DAY), "w",
+                  encoding="utf-8") as f:
+            json.dump(self.plan, f)
+        with open(os.path.join(self.state, "truth.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump({"position": 0,
+                       "pos_at": dt(14, 0).isoformat()}, f)
+        self.ledger = Ledger(os.path.join(self.state, "ledger.json"))
+
+    def marker(self, slot):
+        return voice.read_marker(self.state, "news", slot)
+
+    def write_marker(self, slot, marker):
+        voice.write_marker(self.state, "news", slot, marker)
+
+    def close(self):
+        self.tmp.cleanup()
+
+
+# ---------------------------------------------------------------- Config
 
 class TestNewsConf(unittest.TestCase):
     def test_defaults(self):
-        c = news.news_conf({})
-        self.assertEqual(c["push_minute"], 0)
-        self.assertEqual(c["lead"], 10)
-        self.assertEqual(c["grace"], 3)
-        self.assertEqual(c["hours"], set(range(6, 24)))
-        self.assertEqual(c["max_chars"], 900)
-        self.assertGreaterEqual(c["num_items"], 1)
+        conf = news.news_conf(None)
+        self.assertEqual(conf["lead"], 600)
+        self.assertIn(6, conf["hours"])
+        self.assertNotIn(5, conf["hours"])
+        self.assertIn(23, conf["hours"])
+        self.assertNotIn(0, conf["hours"])
+        self.assertEqual(conf["min_rest_resume_s"], 30.0)
+        self.assertEqual(conf["pre_push_s"], 60.0)
+        self.assertEqual(conf["intro_clip"], "")
 
-    def test_news_at_und_fenster(self):
-        c = news.news_conf({
-            "hour_anchors": {"news_at": "00:30",
-                             "news_render_lead_min": 7},
-            "news": {"first_hour": 7, "last_hour": 9,
-                     "push_grace_min": 2, "max_chars": 500,
-                     "num_items": 5},
-        })
-        self.assertEqual(c["push_minute"], 30)
-        self.assertEqual(c["lead"], 7)
-        self.assertEqual(c["grace"], 2)
-        self.assertEqual(c["hours"], {7, 8, 9})
-        self.assertEqual(c["max_chars"], 500)
-        self.assertEqual(c["num_items"], 5)
+    def test_override(self):
+        conf = news.news_conf({
+            "hour_anchors": {"news_render_lead_min": 5},
+            "news": {"first_hour": 7, "last_hour": 21,
+                     "intro_clip": "chime.mp3",
+                     "min_rest_resume_s": 45, "pre_push_s": 90}})
+        self.assertEqual(conf["lead"], 300)
+        self.assertEqual(conf["hours"], set(range(7, 22)))
+        self.assertEqual(conf["intro_clip"], "chime.mp3")
+        self.assertEqual(conf["min_rest_resume_s"], 45.0)
+        self.assertEqual(conf["pre_push_s"], 90.0)
 
 
-class TestDueSlots(unittest.TestCase):
-    def setUp(self):
-        self.conf = news.news_conf({})
-
-    def test_render_im_lead_fenster(self):
-        self.assertEqual(news.due_news_render(dt(14, 50), self.conf,
-                                               lambda s: False),
-                         [dt(15, 0)])
-        self.assertEqual(news.due_news_render(dt(14, 59), self.conf,
-                                               lambda s: False),
-                         [dt(15, 0)])
-
-    def test_render_ausserhalb(self):
-        # vor dem Lead-Fenster, im Slot selbst und mit Marker
-        self.assertEqual(news.due_news_render(dt(14, 49), self.conf,
-                                              lambda s: False), [])
-        self.assertEqual(news.due_news_render(dt(14, 40), self.conf,
-                                              lambda s: False), [])
-        self.assertEqual(news.due_news_render(dt(15, 0), self.conf,
-                                              lambda s: False), [])
-        self.assertEqual(news.due_news_render(dt(14, 50), self.conf,
-                                              lambda s: True), [])
-
-    def test_render_nachts_gesperrt(self):
-        self.assertEqual(news.due_news_render(dt(2, 50), self.conf,
-                                              lambda s: False), [])
-        # 23:50 -> Slot 0:00 (naechster Tag): nachts gesperrt
-        self.assertEqual(news.due_news_render(dt(23, 50), self.conf,
-                                              lambda s: False), [])
-
-    def test_push_im_slot_und_grace(self):
-        m = {"status": "rendered", "pushed": False}
-        get = lambda s: dict(m)
-        self.assertEqual(len(news.due_news_push(dt(15, 0), self.conf, get)), 1)
-        self.assertEqual(len(news.due_news_push(dt(15, 3), self.conf, get)), 1)
-        self.assertEqual(news.due_news_push(dt(15, 4), self.conf, get), [])
-
-    def test_push_nur_ungepushte_und_erfolgreiche(self):
-        for marker in ({"status": "rendered", "pushed": True},
-                       {"status": "failed", "pushed": False}):
-            get = lambda s: dict(marker)
-            self.assertEqual(news.due_news_push(dt(15, 0), self.conf, get), [])
-
-    def test_push_nachts_gesperrt(self):
-        m = {"status": "rendered", "pushed": False}
-        get = lambda s: dict(m)
-        self.assertEqual(news.due_news_push(dt(3, 0), self.conf, get), [])
-
+# ----------------------------------------------------------------- Feeds
 
 class TestFeeds(unittest.TestCase):
-    def test_rss_und_doppeltes_escapen(self):
-        titles = news._feed_titles(RSS_XML)
-        # &amp;#214; im XML -> nach Parse &#214; -> html.unescape = Oe
-        self.assertIn("Budget: Regierung einigt sich auf Neuheit \u00d6kostrom",
-                      titles)
-        self.assertEqual(len(titles), 3)
-
-    def test_atom(self):
-        titles = news._feed_titles(ATOM_XML)
-        self.assertEqual(titles, ["Brussels talks continue",
-                                  "Cold front incoming"])
-
-    def test_fetch_dead_feed_wird_uebersprungen(self):
-        def boom(req, timeout):
-            raise OSError("kein Netz")
-        with mock.patch.object(news, "urlopen", boom):
-            self.assertEqual(news.fetch_headlines(
-                ["https://rss.orf.at/oesterreich.xml"], 8), [])
-
-    def test_fetch_kappt_pro_feed(self):
-        def fake_urlopen(req, timeout):
-            return _Resp(RSS_XML)
-        with mock.patch.object(news, "urlopen", fake_urlopen):
-            feeds = news.fetch_headlines(["https://rss.orf.at/x.xml"], 2)
-        self.assertEqual(feeds, [("AUSTRIA", "rss.orf.at",
-                                  ["Budget: Regierung einigt sich auf "
-                                   "Neuheit \u00d6kostrom",
-                                   "Zeitungsstreit in Wien geht weiter"])])
-
-    def test_context_format(self):
-        ctx = news.context_for_news(dt(15, 0), [
-            ("AUSTRIA", "rss.orf.at", ["A", "B"]),
-            ("WORLD", "www.tagesschau.de", ["C"]),
-        ])
-        self.assertEqual(ctx["hour"], 3)
-        # Bloecke gegliedert, in BLOCK_ORDER-Reihenfolge
-        self.assertIn("[AUSTRIA - rss.orf.at]", ctx["items"])
-        self.assertIn("[WORLD - www.tagesschau.de]", ctx["items"])
-        self.assertIn("- A", ctx["items"])
-        self.assertLess(ctx["items"].index("[AUSTRIA"),
-                        ctx["items"].index("[WORLD"))
-
-    def test_block_zuordnung(self):
+    def test_block_for_url(self):
         self.assertEqual(news.block_for_url(
-            "https://rss.orf.at/oesterreich.xml"), "AUSTRIA")
+            "https://rss.orf.at/news.xml"), "AUSTRIA")
         self.assertEqual(news.block_for_url(
             "https://www.tagesschau.de/ausland/europa/index~rss2.xml"),
             "EUROPE")
         self.assertEqual(news.block_for_url(
             "https://www.tagesschau.de/ausland/index~rss2.xml"), "WORLD")
-        self.assertEqual(news.block_for_url("https://x.example/feed"),
-                         "WORLD")
 
-    def test_dedupe_ueber_feeds(self):
-        """Tagesschau-Feeds ueberlappen sich: identische Titel nur 1x,
-        der zuerst liefernde Feed behaelt sie."""
-        xml_orf = (b"<rss version='2.0'><channel>"
-                   b"<item><title>Titel Eins</title></item></channel></rss>")
-        xml_dup = (b"<rss version='2.0'><channel>"
-                   b"<item><title>titel eins</title></item>"
-                   b"<item><title>Titel Zwei</title></item>"
-                   b"</channel></rss>")
+    def test_feed_titles_rss_atom(self):
+        rss = (b'<?xml version="1.0"?><rss version="2.0"><channel>'
+               b'<item><title>Zeile eins &amp;amp; zwei</title>'
+               b'</item></channel></rss>')
+        # Doppel-Escapes (M0.5.2c4): html.unescape nach dem XML-Parse
+        self.assertEqual(news._feed_titles(rss),
+                         ["Zeile eins & zwei"])
+        atom = (b'<?xml version="1.0"?><feed xmlns="http://www.w3.org/'
+                b'2005/Atom"><entry><title>Atom-Titel</title></entry>'
+                b'</feed>')
+        self.assertEqual(news._feed_titles(atom), ["Atom-Titel"])
 
-        def fake_urlopen(req, timeout):
-            return _Resp(xml_orf if "orf" in req.full_url else xml_dup)
+    def test_fetch_headlines_dedupe_und_toleranz(self):
+        rss = (b'<?xml version="1.0"?><rss version="2.0"><channel>'
+               b'<item><title>A</title></item>'
+               b'<item><title>a</title></item>'
+               b'<item><title>B</title></item>'
+               b'</channel></rss>')
+        with mock.patch("src.news.urlopen") as mu:
+            ctx = mock.mock_open(read_data=rss)
+            mu.return_value.__enter__.return_value.read = lambda: rss
+            out = news.fetch_headlines(
+                ["https://rss.orf.at/news.xml",
+                 "https://tot.example/feed.xml"], 5)
+        # toter Feed wird uebersprungen, Cross-Feed-Dedupe (casefold)
+        self.assertEqual(out, [("AUSTRIA", "rss.orf.at", ["A", "B"])])
 
-        with mock.patch.object(news, "urlopen", fake_urlopen):
-            feeds = news.fetch_headlines(
-                ["https://rss.orf.at/x.xml",
-                 "https://www.tagesschau.de/ausland/index~rss2.xml"], 8)
-        self.assertEqual(feeds, [
-            ("AUSTRIA", "rss.orf.at", ["Titel Eins"]),
-            ("WORLD", "www.tagesschau.de", ["Titel Zwei"]),
-        ])
-
-    def test_news_prompt_drei_bloecke(self):
-        """Der System-Prompt pinnt das Drei-Block-Format (SPEC 4.4)."""
-        for block in ("AUSTRIA", "EUROPE", "WORLD"):
-            self.assertIn(block, persona.news_system_prompt(""))
+    def test_format_items_blockordnung(self):
+        items = [("WORLD", "t.example", ["W1"]),
+                 ("AUSTRIA", "rss.orf.at", ["A1", "A2"]),
+                 ("EUROPE", "e.example", ["E1"])]
+        txt = news._format_items(items)
+        pos_a = txt.index("AUSTRIA")
+        pos_e = txt.index("EUROPE")
+        pos_w = txt.index("WORLD")
+        self.assertLess(pos_a, pos_e)
+        self.assertLess(pos_e, pos_w)
 
 
-class TestValidateNews(unittest.TestCase):
-    def test_ok(self):
-        ok, why = news.validate_news(BULLETIN, [])
+# ---------------------------------------------------------------- Blocks
+
+class TestBlocks(unittest.TestCase):
+    def test_split_blocks(self):
+        raw = ("Zeit fuer News.\n%%%\nEuropa meldet.\n\n%%%\n  "
+               "Welt-Block.\n\n(nochein Satz.)")
+        self.assertEqual(news.split_blocks(raw),
+                         ["Zeit fuer News.", "Europa meldet.",
+                          "Welt-Block.\n\n(nochein Satz.)"])
+        self.assertEqual(news.split_blocks(""), [])
+        self.assertEqual(news.split_blocks("  \n%%%\n "),
+                         [])
+
+    def test_validate_block(self):
+        ok, why = news.validate_block(
+            "It is three o clock and here is the first headline today.",
+            [])
         self.assertTrue(ok, why)
+        self.assertFalse(news.validate_block("kurz", [])[0])
+        self.assertFalse(news.validate_block("x" * 600, [])[0])
+        # Markdown/URL/Projektname/Trenner
+        self.assertFalse(news.validate_block(
+            "**fett** " + "Wort " * 20 + "am Ende.", [])[0])
+        self.assertFalse(news.validate_block(
+            "Siehe https://x.at fuer mehr " + "Details " * 10 + "heute.",
+            [])[0])
+        self.assertFalse(news.validate_block(
+            "Radiomatically plays the news now " + "fuer " * 10 + "dich.",
+            [])[0])
+        # Satzende fehlt (Truncation)
+        self.assertFalse(news.validate_block(
+            "Und so weiter geht die Meldung von heute " * 2 + "und",
+            [])[0])
+        # Wiederholung
+        recent = ["It is three o clock and here is the first headline "
+                  "today again."]
+        self.assertFalse(news.validate_block(
+            "It is three o clock and here is the first headline today.",
+            recent)[0])
 
-    def test_zu_kurz_und_zu_lang(self):
-        self.assertFalse(news.validate_news("zu kurz", [])[0])
-        self.assertFalse(news.validate_news("x" * 901, [])[0])
+    def test_validate_news_gesamt(self):
+        b = ["Erster Block mit Zeit und Meldung fuer heute." * 2,
+             "Zweiter Block mit einer europaeischen Meldung heute." * 2,
+             "Dritter Block mit der Welt und allem was heute kam." * 2]
+        ok, why = news.validate_news(b, [])
+        self.assertTrue(ok, why)
+        self.assertFalse(news.validate_news([], [])[0])
+        # zu kurz gesamt
+        self.assertFalse(news.validate_news(["Nur ein winziger."], [])[0])
+        # Block-Validierung schlaegt durch
+        bad = list(b)
+        bad[1] = bad[1] + " und jetzt kommt noch sehr viel mehr Text " * 30
+        self.assertFalse(news.validate_news(bad, [])[0])
 
-    def test_markdown_und_url(self):
-        for bad in ("**breaking** news " + "word " * 30,
-                    "read more at https://example.com " + "word " * 20):
-            self.assertFalse(news.validate_news(bad, [])[0])
+    def test_assign_hosts_alternierung(self):
+        h = news.assign_hosts(["a", "b", "c", "d"], ("H1", "H2"))
+        self.assertEqual(h, ["H1", "H2", "H1", "H2"])
+        # IMMER Host 1 zuerst, egal wie viele Bloecke (Jakob 18.12.)
+        self.assertEqual(news.assign_hosts(["a"], ("H1", "H2")), ["H1"])
+        self.assertEqual(news.assign_hosts(["a", "b"], ("H1", "H1")),
+                         ["H1", "H1"])   # identisches Paum erlaubt
 
-    def test_wiederholung(self):
-        self.assertFalse(news.validate_news(BULLETIN, [BULLETIN])[0])
-        repeat = BULLETIN.replace("three", "four")
-        self.assertFalse(news.validate_news(repeat, [BULLETIN])[0])
 
-    def test_mitten_im_satz_verworfen(self):
-        """M0.5.3h: Ein Bulletin, das mitten im Satz aufhoert, ist
-        abgeschnitten (Gemma-Budget, 18.12. 23:00 on air) und geht
-        NIE mehr on air - auch wenn die Laenge zufaellig passt."""
-        cut = ("It's eleven o'clock, the news. In Austria, the government "
-               "meets in Vienna to discuss the new budget for next year "
-               "and the debate about the energy market continues in "
-               "Brussels. Meanwhile, in")
-        self.assertGreaterEqual(len(cut), news.NEWS_MIN_CHARS)
-        ok, why = news.validate_news(cut, [])
-        self.assertFalse(ok)
-        self.assertIn("Truncation", why)
+# ----------------------------------------------------------------- Slots
 
-    def test_satzzeichen_enden_ok(self):
-        base = ("It's three o'clock, the news. Austria's government "
-                "meets today in Vienna to discuss the new budget for "
-                "the coming year. In Europe, talks about the energy "
-                "market continue in Brussels. And the world weather "
-                "service reports a cold front moving in")
-        for end in (".", "!", "?", '."', '”.'):
-            ok, why = news.validate_news(base + end, [])
-            self.assertTrue(ok, why)
+class TestDueHours(unittest.TestCase):
+    def setUp(self):
+        self.env = NewsEnv()
+        self.addCleanup(self.env.close)
+        self.conf = news.news_conf(STATION)
 
+    def test_lead_fenster_und_marker(self):
+        # 13:50 (Lead 10 min + 120 s Vorlauf): 14-Uhr-News faellig
+        due = news.due_news_hours(dt(13, 50), self.conf, self.env.state)
+        self.assertEqual([d.hour for d in due], [14])
+        # 13:47: noch nicht (Lead-Fenster oeffnet 13:48)
+        due = news.due_news_hours(dt(13, 47), self.conf, self.env.state)
+        self.assertEqual(due, [])
+        # gerendert -> nicht mehr faellig
+        self.env.write_marker(dt(14, 0), {"status": "rendered",
+                                          "pushed": False})
+        due = news.due_news_hours(dt(13, 50), self.conf, self.env.state)
+        self.assertEqual(due, [])
+        # rendering frisch -> nicht neu losschicken
+        self.env.write_marker(dt(14, 0), {
+            "status": "rendering", "pushed": False,
+            "dispatched_at": dt(13, 50).isoformat()})
+        due = news.due_news_hours(dt(13, 50, 10), self.conf,
+                                  self.env.state)
+        self.assertEqual(due, [])
+        # rendering stale, ABER hinter dem Slot-Fenster (+60 s):
+        # kein Retry mehr - die Stunde hat keine News (SPEC 0),
+        # Musik laeuft weiter
+        due = news.due_news_hours(dt(14, 5), self.conf, self.env.state)
+        self.assertEqual(due, [])
+        # keine News-Stunde (nachts): nie faellig
+        due = news.due_news_hours(dt(1, 50), self.conf, self.env.state)
+        self.assertEqual(due, [])
+
+
+class TestPushDue(unittest.TestCase):
+    def setUp(self):
+        self.conf = news.news_conf(STATION)
+
+    def test_boundary_fenster(self):
+        m = {"mode": "boundary", "target": dt(15, 0, 30).isoformat()}
+        self.assertFalse(news._news_push_due(
+            m, dt(15, 0, 30) - timedelta(seconds=61), self.conf)[0])
+        self.assertTrue(news._news_push_due(
+            m, dt(15, 0, 30) - timedelta(seconds=60), self.conf)[0])
+        # nach dem Rand: kein Push mehr (wuerde am FALSCHEN Rand landen)
+        due, late = news._news_push_due(
+            m, dt(15, 0, 46), self.conf)
+        self.assertFalse(due)
+        self.assertTrue(late)
+
+    def test_interrupt_fenster(self):
+        m = {"mode": "interrupt", "target": dt(15, 0).isoformat()}
+        self.assertFalse(news._news_push_due(
+            m, dt(14, 59, 59), self.conf)[0])
+        self.assertTrue(news._news_push_due(
+            m, dt(15, 0), self.conf)[0])
+        self.assertTrue(news._news_push_due(
+            m, dt(15, 0, 59), self.conf)[0])
+        due, late = news._news_push_due(m, dt(15, 1, 0), self.conf)
+        self.assertFalse(due)
+        self.assertTrue(late)
+
+
+class TestNewsSlot(unittest.TestCase):
+    def setUp(self):
+        self.env = NewsEnv()
+        self.addCleanup(self.env.close)
+
+    def slot(self, hour=15):
+        return news._news_slot_for(self.env.state, STATION, dt(hour, 0),
+                                   self.env.onair, 0.0, 45.0)
+
+    def test_fall_b_interrupt_mit_resume(self):
+        # Grenze 15:37:24 weit weg -> Interrupt um 15:00, Rest > 30 s
+        ns = self.slot()
+        self.assertEqual(ns["mode"], "interrupt")
+        self.assertEqual(ns["at"], dt(15, 0))
+        self.assertEqual(ns["idx"], 3)
+        # 15:00 - Start(3)=14:57:00 -> 180 s in den Song; Rest 2432-8-180
+        self.assertAlmostEqual(ns["rest_s"], 2244.0, places=6)
+        self.assertTrue(ns["resume"])
+        self.assertFalse(ns["program_change"])
+
+    def test_fall_b_rest_immer_gross(self):
+        # Invariante: Ein Rest <= 30 s hiesse, der Song endet in der
+        # x:00-Minute - dann gewinnt Fall A (Grenze). Bei Interrupt ist
+        # der Rest also IMMER > Grace; die 30-Sekunden-Regel greift nur
+        # als Sicherheitsnetz, wenn die echte Grenze von der Uhr abweicht.
+        ns = self.slot()
+        self.assertGreater(ns["rest_s"], 60.0)
+
+    def test_fall_b_programmwechsel_kein_resume(self):
+        # Naechster Song gehoert zu einer anderen Show: kein Resume
+        plan = fake_plan()
+        win2 = dict(plan["windows"][0])
+        win2["key"] = "evening"
+        win2["format"] = "evening"
+        plan["windows"].append({
+            "key": "evening", "format": "evening",
+            "format_name": "The Evening Drive", "mood": "rock",
+            "start_hour": 15, "end_hour": 18,
+            "hours": [{"hour": 15, "day_offset": 0, "blocks": [
+                {"start": "15:40", "songs": [song("Queen", "Bohemian "
+                                                  "Rhapsody", 300.0)]}]}]})
+        self.env.plan = plan
+        with open(schedule.plan_path(self.env.state, DAY), "w",
+                  encoding="utf-8") as f:
+            json.dump(self.env.plan, f)
+        ns = self.slot()
+        self.assertFalse(ns["resume"])
+        self.assertTrue(ns["program_change"])
+
+    def test_fall_a_grenze_in_grace_minute(self):
+        # Songgrenze in der x:00-Minute: Boundary, kein Interrupt
+        songs = list(SONGS)
+        # Song 2 endet 14:25:00 + 2136 s = 15:00:36 (Grace-Minute)
+        songs[2] = song("Tame Impala", "The Less I Know The Better",
+                        2144.0)
+        self.env.plan = fake_plan(songs)
+        with open(schedule.plan_path(self.env.state, DAY), "w",
+                  encoding="utf-8") as f:
+            json.dump(self.env.plan, f)
+        ns = self.slot()
+        self.assertEqual(ns["mode"], "boundary")
+        self.assertEqual(ns["idx"], 2)
+        # 14:25:00 + 2144 - 8 = 15:00:36 (Grace-Minute)
+        self.assertEqual(ns["at"], dt(15, 0, 36))
+        self.assertFalse(ns["resume"])
+
+    def test_ohne_plan_interrupt(self):
+        os.remove(schedule.plan_path(self.env.state, DAY))
+        ns = self.slot()
+        self.assertEqual(ns["mode"], "interrupt")
+        self.assertIsNone(ns["idx"])
+
+
+# ---------------------------------------------------------------- Render
+
+BULLETIN = ("It is three o clock on The B-Side, time for the news from "
+            "Austria first thing this hour and the headlines worth your "
+            "time from Vienna today.\n"
+            "%%%\n"
+            "Across Europe, the headlines from the continent tonight "
+            "with the stories that matter from Brussels and beyond "
+            "today as well.\n"
+            "%%%\n"
+            "And around the world now, the international headlines of "
+            "the hour plus the weather outlook for tomorrow morning "
+            "in Vienna.")
+
+
+class TestRenderJob(unittest.TestCase):
+    def setUp(self):
+        self.env = NewsEnv()
+        self.addCleanup(self.env.close)
+
+    @mock.patch("src.news.news_intro_clip",
+                return_value=("/onair/imaging/news-intro.mp3", 4.0))
+    @mock.patch("src.news.render_news_blocks")
+    @mock.patch("src.news.generate_bulletin", return_value=BULLETIN)
+    @mock.patch.object(S, "NEWS_FEEDS",
+                       ["https://rss.orf.at/news.xml"])
+    def test_render_schreibt_marker(self, mgen, mblocks, mintro):
+        mblocks.return_value = [
+            {"text": "Block 1", "host": "marlow",
+             "clip": "/onair/voice/.../b1.mp3", "duration_s": 18.0},
+            {"text": "Block 2", "host": "june",
+             "clip": "/onair/voice/.../b2.mp3", "duration_s": 17.0},
+            {"text": "Block 3", "host": "marlow",
+             "clip": "/onair/voice/.../b3.mp3", "duration_s": 16.0}]
+        marker = news.render_news_job(dt(15, 0), STATION, self.env.state,
+                                      self.env.onair, self.env.ledger,
+                                      dt(14, 50),
+                                      fetcher=lambda urls, n: [
+                                          ("AUSTRIA", "rss.orf.at",
+                                           ["A1"])])
+        self.assertEqual(marker["status"], "rendered")
+        # Host-Alternierung: IMMER Host 1 zuerst
+        self.assertEqual([b["host"] for b in marker["blocks"]],
+                         ["marlow", "june", "marlow"])
+        # Intro + Bloecke in der Gesamtdauer
+        self.assertEqual(marker["total_dur"], 55.0)
+        self.assertEqual(marker["intro_clip"],
+                         "/onair/imaging/news-intro.mp3")
+        # Fall B (keine Grenze in der 15:00-Minute): Interrupt + Resume
+        self.assertEqual(marker["mode"], "interrupt")
+        self.assertTrue(marker["resume"])
+        self.assertFalse(marker["pushed"])
+        # Ledger: je Block eine Zeile mit Host-Attribution, kind=news
+        lines = self.env.ledger.data["recent_lines"]
+        self.assertEqual(len(lines), 3)
+        self.assertEqual({l["kind"] for l in lines}, {"news"})
+        self.assertEqual([l["host"] for l in lines],
+                         ["marlow", "june", "marlow"])
+
+    @mock.patch("src.news.generate_bulletin", return_value=BULLETIN)
+    @mock.patch.object(S, "NEWS_FEEDS",
+                       ["https://rss.orf.at/news.xml"])
+    def test_validierungsfehler_failed_marker(self, mgen):
+        # Zu kurz gesamt -> failed-Marker (kein Retry, SPEC 0)
+        mgen.return_value = "Nur ein Klapps."
+        out = news.render_news_job(dt(15, 0), STATION, self.env.state,
+                                   self.env.onair, self.env.ledger,
+                                   dt(14, 50),
+                                   fetcher=lambda urls, n: [
+                                       ("AUSTRIA", "rss.orf.at", ["A1"])])
+        self.assertEqual(out, {})
+        m = self.env.marker(dt(15, 0))
+        self.assertEqual(m["status"], "failed")
+        self.assertEqual(m["target"], dt(15, 0).isoformat())
+
+    @mock.patch.object(S, "NEWS_FEEDS", [])
+    def test_ohne_feeds_skipped_marker(self):
+        # NEWS_FEEDS leer: Skip-Marker MIT target (das Stunden-Intro
+        # haengt an den News und braucht den Anker)
+        out = news.render_news_job(dt(15, 0), STATION, self.env.state,
+                                   self.env.onair, self.env.ledger,
+                                   dt(14, 50))
+        self.assertEqual(out, {})
+        m = self.env.marker(dt(15, 0))
+        self.assertEqual(m["status"], "skipped")
+        self.assertEqual(m["target"], dt(15, 0).isoformat())
+        self.assertIn("NEWS_FEEDS", m["reason"])
+
+    @mock.patch.object(S, "NEWS_FEEDS",
+                       ["https://rss.orf.at/news.xml"])
+    def test_feed_toter_wirft(self):
+        # Keine Schlagzeilen -> Exception -> Aufrufer (Tick) retry
+        with self.assertRaises(RuntimeError):
+            news.render_news_job(dt(15, 0), STATION, self.env.state,
+                                 self.env.onair, self.env.ledger,
+                                 dt(14, 50),
+                                 fetcher=lambda urls, n: [])
+
+
+# ------------------------------------------------------------------- Tick
 
 class TestNewsTick(unittest.TestCase):
-    """Tick mit echter Marker/Ledger-Logik, Pipeline gemockt."""
-
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state = os.path.join(self.tmp.name, "state")
-        self.onair = os.path.join(self.tmp.name, "onair")
-        os.makedirs(self.state)
-        os.makedirs(self.onair)
-        self.ledger = ledgermod.Ledger(
-            os.path.join(self.state, "ledger.json"))
-        self.feeds = [("AUSTRIA", "rss.orf.at",
-                       ["Schlagzeile A", "Schlagzeile B"]),
-                      ("WORLD", "www.tagesschau.de",
-                       ["Europa-Schlagzeile"])]
-        self.pushed = []
-        self.chain_out = []
+        self.env = NewsEnv()
+        self.addCleanup(self.env.close)
 
-    def tearDown(self):
-        self.tmp.cleanup()
+    def rendered(self, slot, **kw):
+        m = {"status": "rendered", "type": "news", "pushed": False,
+             "slot": slot.isoformat(),
+             "target": kw.pop("target", slot).isoformat(),
+             "blocks": [{"text": "B1", "host": "marlow",
+                         "clip": "/onair/b1.mp3", "duration_s": 20.0},
+                        {"text": "B2", "host": "june",
+                         "clip": "/onair/b2.mp3", "duration_s": 20.0}],
+             "intro_clip": None, "total_dur": 40.0}
+        m.update(kw)
+        self.env.write_marker(slot, m)
+        return m
 
-    def _patches(self, bulletin=BULLETIN):
-        mk_chain = mock.patch("src.audio.voice_chain",
-                              side_effect=lambda i, o: self.chain_out.append(o))
-        mk_push = mock.patch("src.queue.push_clip",
-                            side_effect=lambda clip, queue_id="news":
-                            self.pushed.append((clip, queue_id)))
-        mk_tts = mock.patch("src.tts.synthesize", side_effect=_fake_tts)
-        mk_gen = mock.patch.object(news, "generate_news",
-                                   side_effect=lambda ctx: bulletin)
-        return mk_chain, mk_push, mk_tts, mk_gen
-
-    def _fetch(self, urls, num_items):
-        return self.feeds
-
-    def _tick(self, now, bulletin=BULLETIN, fetch=None,
-              formats_cfg=None):
-        with mock.patch.object(news, "fetch_headlines",
-                               side_effect=fetch or self._fetch):
-            c, p, t, g = self._patches(bulletin)
-            with c, p, t, g:
-                news.news_tick(now, {}, self.state, self.onair,
-                               self.ledger, formats_cfg=formats_cfg)
-
-    def test_render_dann_push(self):
-        # :50 -> Bulletin fuer den 15:00-Slot wird gerendert
-        self._tick(dt(14, 50))
-        m = voice.read_marker(self.state, "news", dt(15, 0))
-        self.assertIsNotNone(m)
-        self.assertEqual(m["status"], "rendered")
-        self.assertFalse(m["pushed"])
-        self.assertEqual(m["clip"],
-                         "/onair/voice/2027-01-15/1500_news.mp3")
-        self.assertEqual(self.pushed, [])          # noch nicht gepusht
-        # Ledger hat die News-Zeile (Breaks sehen sie via recent_lines)
-        self.assertIn(BULLETIN, self.ledger.recent_lines(20))
-        # :00 -> Push in die news-Queue
-        self._tick(dt(15, 0))
-        m = voice.read_marker(self.state, "news", dt(15, 0))
+    @mock.patch("src.queue.push_clip")
+    def test_fall_a_push_in_breaks_queue(self, mqpush):
+        slot = dt(15, 0)
+        self.rendered(slot, mode="boundary", target=dt(15, 0, 30),
+                      idx=2)
+        news.news_tick(dt(15, 0, 30) - timedelta(seconds=10), STATION,
+                       self.env.state, self.env.onair, self.env.ledger)
+        m = self.env.marker(slot)
+        self.assertEqual(m["status"], "pushed")
         self.assertTrue(m["pushed"])
-        self.assertEqual(self.pushed,
-                         [("/onair/voice/2027-01-15/1500_news.mp3", "news")])
-        # kein Doppelpush im Grace-Fenster
-        self._tick(dt(15, 2))
-        self.assertEqual(len(self.pushed), 1)
+        # Beide Block-Clips in die breaks-Queue (FIFO)
+        self.assertEqual(mqpush.call_count, 2)
+        for call in mqpush.call_args_list:
+            self.assertEqual(call.kwargs["queue_id"], "breaks")
+        # Uhr-Insertion am Songrand
+        from src import clock as clockmod
+        ins = clockmod.load_insertions(self.env.state, DAY.isoformat())
+        self.assertEqual(len(ins), 1)
+        self.assertEqual(ins[0]["after_idx"], 2)
+        self.assertEqual(ins[0]["duration_s"], 40.0)
 
-    def test_feed_toth_kein_marker_retry(self):
-        def dead(urls, n):
-            raise OSError("kein Netz")
-        self._tick(dt(14, 50), fetch=dead)
-        self.assertIsNone(voice.read_marker(self.state, "news", dt(15, 0)))
-        # naechster Tick mit lebenden Feeds rendert dann doch
-        self._tick(dt(14, 51))
-        m = voice.read_marker(self.state, "news", dt(15, 0))
-        self.assertEqual(m["status"], "rendered")
+    @mock.patch("src.queue.skip_source")
+    @mock.patch("src.queue.push_clip")
+    def test_fall_b_resume_kein_skip(self, mqpush, mskip):
+        slot = dt(15, 0)
+        self.rendered(slot, mode="interrupt", idx=3, rest_s=2244.0,
+                      resume=True)
+        news.news_tick(dt(15, 0, 5), STATION, self.env.state,
+                       self.env.onair, self.env.ledger)
+        m = self.env.marker(slot)
+        self.assertEqual(m["status"], "pushed")
+        for call in mqpush.call_args_list:
+            self.assertEqual(call.kwargs["queue_id"], "news")
+        self.assertFalse(mskip.called)     # Song setzt fort
 
-    def test_leere_feeds_kein_marker(self):
-        self._tick(dt(14, 50), fetch=lambda u, n: [])
-        self.assertIsNone(voice.read_marker(self.state, "news", dt(15, 0)))
+    @mock.patch("time.sleep")
+    @mock.patch("src.queue.skip_source")
+    @mock.patch("src.queue.push_clip")
+    def test_fall_b_30s_regel_skip(self, mqpush, mskip, _msleep):
+        slot = dt(15, 0)
+        self.rendered(slot, mode="interrupt", idx=3, rest_s=12.0,
+                      resume=False)
+        news.news_tick(dt(15, 0, 5), STATION, self.env.state,
+                       self.env.onair, self.env.ledger)
+        m = self.env.marker(slot)
+        self.assertEqual(m["status"], "pushed")
+        self.assertTrue(m.get("skipped_rest"))
+        mskip.assert_called_once_with("music")
 
-    def test_invalides_bulletin_failed_marker(self):
-        self._tick(dt(14, 50), bulletin="zu kurz")
-        m = voice.read_marker(self.state, "news", dt(15, 0))
-        self.assertEqual(m["status"], "failed")
-        # failed wird nicht wiederholt
-        self._tick(dt(14, 51))
-        m = voice.read_marker(self.state, "news", dt(15, 0))
-        self.assertEqual(m["status"], "failed")
-        # und nichts wird gepusht
-        self._tick(dt(15, 0))
-        self.assertEqual(self.pushed, [])
-
-    def test_abgeschnittenes_bulletin_failed_marker(self):
-        """M0.5.3h: Verteidigung fuer den Fall, dass chat() die Truncation
-        nicht sieht (finish_reason fehlt): validate_news wirft den
-        mitten im Satz endenden Text raus - failed statt Halb-Bulletin
-        on air (18.12. 23:00)."""
-        cut = ("It's eleven o'clock, the news. In Austria, the "
-               "government meets in Vienna to discuss the new budget "
-               "for next year and the debate about the energy market "
-               "continues in Brussels. Meanwhile, in")
-        self.assertGreaterEqual(len(cut), news.NEWS_MIN_CHARS)
-        self._tick(dt(14, 50), bulletin=cut)
-        m = voice.read_marker(self.state, "news", dt(15, 0))
-        self.assertEqual(m["status"], "failed")
-        self._tick(dt(15, 0))
-        self.assertEqual(self.pushed, [])
-
-    def test_push_fehler_retry(self):
-        self._tick(dt(14, 50))
-        with mock.patch.object(news, "fetch_headlines",
-                               side_effect=self._fetch):
-            c, p, t, g = self._patches()
-            with c, t, g, mock.patch("src.queue.push_clip",
-                                     side_effect=OSError("telnet weg")):
-                news.news_tick(dt(15, 0), {}, self.state, self.onair,
-                               self.ledger)
-        m = voice.read_marker(self.state, "news", dt(15, 0))
-        self.assertFalse(m["pushed"])           # Marker unangetastet
-        # naechster Tick pusht erfolgreich nach
-        self._tick(dt(15, 1))
-        m = voice.read_marker(self.state, "news", dt(15, 0))
-        self.assertTrue(m["pushed"])
-
-    def test_album_defer_news_am_songrand(self):
-        # M0.5.2d: Echoes laeuft um 15:00 noch 260 s -> News gehen in
-        # die breaks-Queue (track_sensitive) und laufen am Song-Rand,
-        # statt den Epik exakt zur vollen Stunde anzuschneiden
-        os.makedirs(schedule.plans_dir(self.state), exist_ok=True)
-        with open(schedule.plan_path(self.state, DAY), "w",
-                  encoding="utf-8") as f:
-            json.dump(album_news_plan(), f)
-        pos_at = dt(15, 0) - timedelta(seconds=500 - 260)
-        with open(os.path.join(self.state, "truth.json"), "w",
-                  encoding="utf-8") as f:
-            json.dump({"position": 0,
-                       "pos_at": pos_at.isoformat()}, f)
-        self._tick(dt(14, 50), formats_cfg=DEFEER_FMTS)
-        m = voice.read_marker(self.state, "news", dt(15, 0))
-        self.assertEqual(m["status"], "rendered")
-        self._tick(dt(15, 0), formats_cfg=DEFEER_FMTS)
-        self.assertEqual(self.pushed, [(m["clip"], "breaks")])
-        m = voice.read_marker(self.state, "news", dt(15, 0))
-        self.assertTrue(m["pushed"])
-        self.assertEqual(m["deferred_queue"], "breaks")
-
-    def test_album_skip_stunde_ohne_news(self):
-        # M0.5.2d: Track laeuft um 15:00 noch 500 s (mehr als der
-        # Song-Rand erlaubt) -> diese Stunde KEINE News, Marker skip
-        os.makedirs(schedule.plans_dir(self.state), exist_ok=True)
-        with open(schedule.plan_path(self.state, DAY), "w",
-                  encoding="utf-8") as f:
-            json.dump(album_news_plan(), f)
-        with open(os.path.join(self.state, "truth.json"), "w",
-                  encoding="utf-8") as f:
-            json.dump({"position": 0,
-                       "pos_at": dt(15, 0).isoformat()}, f)
-        self._tick(dt(14, 50), formats_cfg=DEFEER_FMTS)
-        self._tick(dt(15, 0), formats_cfg=DEFEER_FMTS)
-        self.assertEqual(self.pushed, [])
-        m = voice.read_marker(self.state, "news", dt(15, 0))
+    @mock.patch("src.queue.push_clip")
+    def test_zu_spaet_skipped(self, mqpush):
+        slot = dt(15, 0)
+        self.rendered(slot, mode="interrupt", idx=3, resume=False)
+        news.news_tick(dt(15, 2), STATION, self.env.state,
+                       self.env.onair, self.env.ledger)
+        m = self.env.marker(slot)
         self.assertEqual(m["status"], "skipped")
+        self.assertFalse(mqpush.called)
 
-    def test_nachts_kein_news(self):
-        self._tick(dt(2, 50))
-        self._tick(dt(3, 0))
-        self.assertIsNone(voice.read_marker(self.state, "news", dt(3, 0)))
-        self.assertEqual(self.pushed, [])
-
-
-class TestRenderProbe(unittest.TestCase):
-    """Probe-Zyklus: volle Pipeline, aber ohne Marker/Ledger/Queue."""
-
-    def test_probe_rendert_ohne_marker(self):
-        with tempfile.TemporaryDirectory() as d:
-            state = os.path.join(d, "state")
-            os.makedirs(state)
-            out = os.path.join(d, "probe.mp3")
-            feeds = [("AUSTRIA", "rss.orf.at",
-                     ["Schlagzeile A", "Schlagzeile B"])]
-            with mock.patch("src.audio.voice_chain",
-                            side_effect=lambda i, o: o), \
-                 mock.patch("src.tts.synthesize",
-                            side_effect=_fake_tts), \
-                 mock.patch.object(news, "generate_news",
-                                   side_effect=lambda ctx: BULLETIN):
-                text, path = news.render_probe(
-                    {}, out_path=out, now=dt(15, 0), state_dir=state,
-                    fetcher=lambda u, n: feeds)
-            self.assertEqual(text, BULLETIN)
-            self.assertEqual(path, out)
-            # Probe beruehrt den laufenden Betrieb nicht: kein Marker
-            self.assertIsNone(voice.read_marker(state, "news", dt(15, 0)))
-
-    def test_probe_ohne_feeds(self):
-        with self.assertRaises(RuntimeError):
-            news.render_probe({}, now=dt(15, 0),
-                              fetcher=lambda u, n: [])
-
-    def test_probe_ungefaellige_laenge_wird_nur_geloggt(self):
-        with tempfile.TemporaryDirectory() as d:
-            state = os.path.join(d, "state")
-            os.makedirs(state)
-            out = os.path.join(d, "probe.mp3")
-            feeds = [("AUSTRIA", "rss.orf.at", ["A"])]
-            with mock.patch("src.audio.voice_chain",
-                            side_effect=lambda i, o: o), \
-                 mock.patch("src.tts.synthesize",
-                            side_effect=_fake_tts), \
-                 mock.patch.object(news, "generate_news",
-                                   side_effect=lambda ctx: "zu kurz"):
-                text, path = news.render_probe(
-                    {}, out_path=out, now=dt(15, 0), state_dir=state,
-                    fetcher=lambda u, n: feeds)
-            # Probe verwirft NICHT: auch "zu kurz" wird angehoerbar
-            self.assertEqual(text, "zu kurz")
-            self.assertEqual(path, out)
-
-
-class TestGemmasLeereAntwort(unittest.TestCase):
-    """M0.5.3b: Leere LLM-Antwort (reasoning-Budget ausgeschöpft) ist
-    ein KLARER Fehler statt stummer TTS-400er-Kaskade (Probe 18.12.:
-    content leer -> S2 /tts HTTP 400)."""
-
-    class _Resp:
-        def __init__(self, content, finish_reason=None):
-            self._content = content
-            self._finish = finish_reason
-
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {"choices": [{"message": {"content": self._content},
-                                 "finish_reason": self._finish}]}
-
-    def test_chat_leer_raise(self):
-        with mock.patch.object(hostlines.requests, "post",
-                               return_value=self._Resp(""),
-                               create=True):
-            with self.assertRaises(hostlines.LLMError):
-                hostlines.chat("system", "user", max_tokens=4096)
-
-    def test_chat_ok(self):
-        with mock.patch.object(hostlines.requests, "post",
-                               return_value=self._Resp("  text  ",
-                                                       "stop"),
-                               create=True):
-            self.assertEqual(hostlines.chat("s", "u"), "text")
-
-    def test_chat_abgeschnitten_raise(self):
-        """M0.5.3h: finish_reason=length = Antwort bei max_tokens MITTEN
-        im Satz abgeschnitten (On-Air-Fund 18.12. 23:00: Bulletin endete
-        bei "Meanwhile, in ..."). KEIN sendbarer Text, klarer Fehler."""
-        with mock.patch.object(
-                hostlines.requests, "post",
-                return_value=self._Resp("Meanwhile, in", "length"),
-                create=True):
-            with self.assertRaises(hostlines.LLMError) as cm:
-                hostlines.chat("system", "user", max_tokens=4096)
-        self.assertIn("abgeschnitten", str(cm.exception))
-
-    def test_chat_timeout_aus_config(self):
-        """LLM-Timeout ist konfigurierbar (LLAMA_TIMEOUT_S, Default 240
-        statt hartkodiert 120: Kaltswap + Reasoning passen rein)."""
-        captured = {}
-
-        def fake_post(url, json=None, timeout=None):
-            captured["timeout"] = timeout
-            return self._Resp("text")
-
-        with mock.patch.object(hostlines.requests, "post",
-                               side_effect=fake_post, create=True):
-            hostlines.chat("s", "u")
-        self.assertEqual(captured["timeout"], hostlines.S.LLAMA_TIMEOUT_S)
-        self.assertGreaterEqual(captured["timeout"], 240)
-
-    def test_generate_news_budget_8192(self):
-        captured = {}
-
-        def fake_chat(system, user, max_tokens=300):
-            captured["max_tokens"] = max_tokens
-            return BULLETIN
-
-        with mock.patch.object(hostlines, "chat", side_effect=fake_chat):
-            text = news.generate_news({"hour": 3, "items": "- a"})
-        self.assertEqual(text, BULLETIN)
-        # 8192 statt 4096 (M0.5.3h): Gemma-Reasoning schluettelte bei
-        # 4096 mitten im Bulletin-Text das Budget auf (18.12. 23:00).
-        self.assertEqual(captured["max_tokens"], 8192)
-
-    def test_leere_antwort_im_tick_unmarkiert(self):
-        # Live-Pfad: LLMError aus generate_news -> Render-Exception ->
-        # KEIN Marker, der naechste Tick probiert erneut (wie Feed-tot).
-        with tempfile.TemporaryDirectory() as d:
-            state = os.path.join(d, "state")
-            onair = os.path.join(d, "onair")
-            os.makedirs(state)
-            os.makedirs(onair)
-            ledger = ledgermod.Ledger(os.path.join(state, "ledger.json"))
-            feeds = [("AUSTRIA", "rss.orf.at", ["Schlagzeile A"])]
-            with mock.patch.object(news, "fetch_headlines",
-                                  side_effect=lambda u, n: feeds), \
-                 mock.patch.object(hostlines, "chat",
-                                   side_effect=hostlines.LLMError(
-                                       "leere LLM-Antwort")):
-                news.news_tick(dt(14, 50), {}, state, onair, ledger)
-            self.assertIsNone(voice.read_marker(state, "news", dt(15, 0)))
-
-
-class TestOhneFeedsKonfiguriert(unittest.TestCase):
-    """Jakobs Regel (18.12.): NEWS_FEEDS in .env ist die EINZIGE Quelle,
-    kein Code-Default - ohne Eintrag gibt es keine News."""
-
-    def test_tick_ohne_feeds_kein_marker_kein_fetch(self):
-        with tempfile.TemporaryDirectory() as d:
-            state = os.path.join(d, "state")
-            onair = os.path.join(d, "onair")
-            os.makedirs(state)
-            os.makedirs(onair)
-            ledger = ledgermod.Ledger(os.path.join(state, "ledger.json"))
-            calls = []
-
-            def spy_fetch(urls, n):
-                calls.append(urls)
-                return [("AUSTRIA", "rss.orf.at", ["A"])]
-
-            with mock.patch.object(news.S, "NEWS_FEEDS", []):
-                news.news_tick(dt(14, 50), {}, state, onair, ledger,
-                               fetcher=spy_fetch)
-            # Fetch wird gar nicht erst versucht, kein Marker, kein Push
-            self.assertEqual(calls, [])
-            self.assertIsNone(voice.read_marker(state, "news", dt(15, 0)))
-
-    def test_probe_ohne_feeds_klare_meldung(self):
-        with mock.patch.object(news.S, "NEWS_FEEDS", []):
-            with self.assertRaises(RuntimeError) as cm:
-                news.render_probe({}, now=dt(15, 0))
-        self.assertIn("nicht konfiguriert", str(cm.exception))
-
-
-class TestSendernameSPEC0(unittest.TestCase):
-    """SPEC 0: Radiomatically ist NUR der Projektname - on air darf er
-    NIE fallen. Der Sendername kommt aus station.yaml; solange er dort
-    STATION_NAME_TBD/leer ist, wird gar kein Name gesprochen."""
-
-    def test_speakable_station_name(self):
-        self.assertEqual(persona.speakable_station_name(
-            {"station_name": "STATION_NAME_TBD"}), "")
-        self.assertEqual(persona.speakable_station_name({}), "")
-        self.assertEqual(persona.speakable_station_name(
-            {"station_name": "  Radio Aurora  "}), "Radio Aurora")
-
-    def test_prompts_ohne_projektnamen(self):
-        for prompt in (persona.host_system_prompt(""),
-                       persona.news_system_prompt("")):
-            self.assertNotIn(persona.PROJECT_NAME, prompt)
-        self.assertIn("never mention any station name",
-                      persona.host_system_prompt(""))
-        self.assertIn("never mention any station name",
-                      persona.news_system_prompt(""))
-        self.assertIn("More music right after this",
-                      persona.news_system_prompt(""))
-
-    def test_prompts_mit_sendernamen(self):
-        self.assertIn("Radio Aurora", persona.host_system_prompt(
-            "Radio Aurora"))
-        self.assertIn("Radio Aurora", persona.news_system_prompt(
-            "Radio Aurora"))
-        self.assertNotIn(persona.PROJECT_NAME,
-                         persona.news_system_prompt("Radio Aurora"))
-
-    def test_validate_verwirft_projektnamen(self):
-        bad = BULLETIN + " Right here on Radiomatically."
-        ok, why = news.validate_news(bad, [])
-        self.assertFalse(ok)
-        self.assertIn("SPEC 0", why)
-
-    def test_tick_injiziert_station_name(self):
-        with tempfile.TemporaryDirectory() as d:
-            state = os.path.join(d, "state")
-            onair = os.path.join(d, "onair")
-            os.makedirs(state)
-            os.makedirs(onair)
-            ledger = ledgermod.Ledger(os.path.join(state, "ledger.json"))
-            seen = {}
-
-            def fake_gen(ctx):
-                seen["station_name"] = ctx.get("station_name")
-                return BULLETIN
-
-            feeds = [("AUSTRIA", "rss.orf.at", ["A"])]
-            with mock.patch.object(news, "fetch_headlines",
-                                  side_effect=lambda u, n: feeds), \
-                 mock.patch.object(news, "generate_news",
-                                   side_effect=fake_gen), \
-                 mock.patch("src.tts.synthesize", side_effect=_fake_tts), \
-                 mock.patch("src.audio.voice_chain",
-                            side_effect=lambda i, o: o):
-                news.news_tick(dt(14, 50),
-                               {"station_name": "Radio Aurora"},
-                               state, onair, ledger)
-            self.assertEqual(seen["station_name"], "Radio Aurora")
-            # TBD -> leer: kein Name im Kontext
-            with mock.patch.object(news, "fetch_headlines",
-                                  side_effect=lambda u, n: feeds), \
-                 mock.patch.object(news, "generate_news",
-                                   side_effect=fake_gen), \
-                 mock.patch("src.tts.synthesize", side_effect=_fake_tts), \
-                 mock.patch("src.audio.voice_chain",
-                            side_effect=lambda i, o: o):
-                news.news_tick(dt(15, 50),
-                               {"station_name": "STATION_NAME_TBD"},
-                               state, onair, ledger)
-            self.assertEqual(seen["station_name"], "")
+    @mock.patch("src.news.render_news_job")
+    def test_dispatch_render_einmal(self, mjob):
+        # Render im Lead-Fenster genau einmal dispatchen
+        dispatched = []
+        news.news_tick(dt(13, 50, 30), STATION, self.env.state,
+                       self.env.onair, self.env.ledger,
+                       dispatch=lambda key, fn: dispatched.append(key))
+        self.assertEqual(len(dispatched), 1)
+        self.assertIn("1400:news", dispatched[0])
+        m = self.env.marker(dt(14, 0))
+        self.assertEqual(m["status"], "rendering")
+        # naechster Tick: rendering frisch -> kein Doppel-Dispatch
+        news.news_tick(dt(13, 50, 40), STATION, self.env.state,
+                       self.env.onair, self.env.ledger,
+                       dispatch=lambda key, fn: dispatched.append(key))
+        self.assertEqual(len(dispatched), 1)
 
 
 if __name__ == "__main__":
     unittest.main()
-
-def album_news_plan():
-    """M0.5.2d: Fenster 15-16 Uhr, Format album_hour, Stunde startet
-    mit 'Echoes' (500 s) - der Album-Fall fuer die News-Schonung."""
-    return {
-        "date": DAY.isoformat(),
-        "windows": [{
-            "key": "afternoon", "format": "album_hour",
-            "format_name": "The Album Hour", "mood": "epic",
-            "start_hour": 15, "end_hour": 16,
-            "hours": [{"hour": 15, "day_offset": 0, "blocks": [
-                {"start": "15:00", "songs": [
-                    {"artist": "Pink Floyd", "title": "Echoes",
-                     "duration_s": 500.0},
-                    {"artist": "AC/DC", "title": "Highway to Hell",
-                     "duration_s": 200.0},
-                    {"artist": "Steely Dan", "title": "Deacon Blues",
-                     "duration_s": 300.0},
-                ]}]}],
-        }],
-    }
-
-
-DEFEER_FMTS = {"formats": {"album_hour": {"news_defer": True}}}
-
-
-class TestAlbumNewsProtection(unittest.TestCase):
-    """news_track_protection (M0.5.2d): exakt / Song-Rand / Skip.
-
-    Nur Shows mit news_defer: true und nur mit bekannter Restlaufzeit:
-    <= 45 s Rest = exakt (SPEC 1.1), <= 300 s = Song-Rand (breaks-
-    Queue), laenger = Stunde ohne News statt Epik anschnitzen."""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state = os.path.join(self.tmp.name, "state")
-        os.makedirs(self.state)
-        self.conf = news.news_conf({})   # album_defer_max_s: 300
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def _write_album_state(self, remaining):
-        """Plan + Truth: Echoes (500 s) laeuft um 15:00 noch `remaining` s."""
-        os.makedirs(schedule.plans_dir(self.state), exist_ok=True)
-        with open(schedule.plan_path(self.state, DAY), "w",
-                  encoding="utf-8") as f:
-            json.dump(album_news_plan(), f)
-        pos_at = dt(15, 0) - timedelta(seconds=500 - remaining)
-        with open(os.path.join(self.state, "truth.json"), "w",
-                  encoding="utf-8") as f:
-            json.dump({"position": 0,
-                       "pos_at": pos_at.isoformat()}, f)
-
-    def test_grenzen_exact_defer_skip(self):
-        now = dt(15, 0)
-        # Rest 45 s (Epsilon): exakt - News treffen die volle Stunde
-        self._write_album_state(45)
-        self.assertEqual(
-            news.news_track_protection(now, DEFEER_FMTS, self.state,
-                                       self.conf),
-            ("exact", 0.0))
-        # Rest 260 s: Song-Rand (am Track-Ende, nicht mitten drin)
-        self._write_album_state(260)
-        self.assertEqual(
-            news.news_track_protection(now, DEFEER_FMTS, self.state,
-                                       self.conf),
-            ("defer", 260.0))
-        # Rest 300 s: obere Grenze des Song-Rands
-        self._write_album_state(300)
-        self.assertEqual(
-            news.news_track_protection(now, DEFEER_FMTS, self.state,
-                                       self.conf)[0],
-            "defer")
-        # Rest 500 s: lieber Stunde ohne News als Epik schneiden
-        self._write_album_state(500)
-        self.assertEqual(
-            news.news_track_protection(now, DEFEER_FMTS, self.state,
-                                       self.conf),
-            ("skip", 500.0))
-
-    def test_ohne_flag_ohne_truth_ohne_plan_immer_exact(self):
-        self._write_album_state(500)
-        now = dt(15, 0)
-        # Show OHNE news_defer-Flag: SPEC 1.1, exakt schneiden
-        noflag = {"formats": {"album_hour": {}}}
-        self.assertEqual(
-            news.news_track_protection(now, noflag, self.state,
-                                       self.conf),
-            ("exact", 0.0))
-        # keine formats_cfg
-        self.assertEqual(
-            news.news_track_protection(now, None, self.state, self.conf),
-            ("exact", 0.0))
-        # keine Truth (Position unbekannt)
-        with open(os.path.join(self.state, "truth.json"), "w",
-                  encoding="utf-8") as f:
-            json.dump({"position": None}, f)
-        self.assertEqual(
-            news.news_track_protection(now, DEFEER_FMTS, self.state,
-                                       self.conf),
-            ("exact", 0.0))
-        # kein Plan
-        state2 = os.path.join(self.tmp.name, "state2")
-        os.makedirs(state2)
-        self.assertEqual(
-            news.news_track_protection(now, DEFEER_FMTS, state2,
-                                       self.conf),
-            ("exact", 0.0))
-

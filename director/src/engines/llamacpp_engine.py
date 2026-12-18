@@ -34,6 +34,11 @@ Env:
                               GET /v1/models, z. B. "s2pro". Leer lassen
                               nur bei einem DEDICATEDEN TTS-Server (der
                               hat genau ein Modell geladen).
+
+Slot-Logik v2 (M0.5.4): synthesize() nimmt speaker_ref PRO REQUEST
+entgegen (None = Env-Default). Ein Router/Server bedient so beliebig
+viele Stimmen (Hosts aus station.yaml, News-Alternierung) ohne
+VRAM-Mehrbedarf.
 """
 
 import base64
@@ -57,7 +62,7 @@ def make_engine(voice_cfg: str):
         voice = voice_cfg.strip()   # Piper-Pfad (/voices/...) ist kein gueltiger Fallback
     speed = os.environ.get("LLAMACPP_TTS_SPEED", "").strip()
     loudness = os.environ.get("LLAMACPP_TTS_LOUDNESS", "").strip()
-    speaker_ref = os.environ.get("LLAMACPP_TTS_SPEAKER_REF", "").strip()
+    speaker_ref_env = os.environ.get("LLAMACPP_TTS_SPEAKER_REF", "").strip()
     model = os.environ.get("LLAMACPP_TTS_MODEL", "").strip()
 
     def _read_audio(resp, url: str) -> bytes:
@@ -105,11 +110,15 @@ def make_engine(voice_cfg: str):
             return _read_audio(resp, url)
 
     class LlamaCppEngine:
-        def synthesize(self, text: str, wav_out: str) -> str:
+        def synthesize(self, text: str, wav_out: str,
+                       speaker_ref: str | None = None) -> str:
+            """speaker_ref (v2): PRO Request ueberschreibbar (Host-Wechsel,
+            News-Alternierung); None/leer = Engine-Default aus der Env."""
+            ref = (speaker_ref or "").strip() or speaker_ref_env
             os.makedirs(os.path.dirname(wav_out), exist_ok=True)
-            if speaker_ref:
-                audio = self._with_speaker_ref(text)
-                label = "ref:" + os.path.basename(speaker_ref)
+            if ref:
+                audio = self._with_speaker_ref(text, ref)
+                label = "ref:" + os.path.basename(ref)
             else:
                 audio = self._plain(text)
                 label = voice or "Server-Default"
@@ -118,7 +127,7 @@ def make_engine(voice_cfg: str):
             log.info("llama.cpp-TTS (%s): %s", label, wav_out)
             return wav_out
 
-        def _with_speaker_ref(self, text: str) -> bytes:
+        def _with_speaker_ref(self, text: str, ref: str) -> bytes:
             """Clone-Stimme: /tts multipart mit speaker_ref, JSON-b64-Rueckfalle."""
             fields = {"input": text}
             if model:
@@ -129,11 +138,11 @@ def make_engine(voice_cfg: str):
                 fields["loudness"] = loudness
             try:
                 return _post_multipart(base + "/tts", fields,
-                                        {"speaker_ref": speaker_ref})
+                                        {"speaker_ref": ref})
             except (urllib.error.HTTPError, RuntimeError, OSError) as e:
                 log.warning("multipart /tts mit speaker_ref fehl (%s) -> "
                             "JSON-Fallback speaker_ref_b64", e)
-            with open(speaker_ref, "rb") as f:
+            with open(ref, "rb") as f:
                 payload = {"input": text,
                            "speaker_ref_b64":
                                base64.b64encode(f.read()).decode()}

@@ -1,6 +1,6 @@
 # Radiomatically: Sendungsstruktur & Senderarchitektur
 
-**v0.3, 17.12.2026.** Jakobs Feedback aus v0.2 ist eingearbeitet (Tagesplan = Zufallsalgorithmus statt KI). Von Jakob abgenommen (17.12.2026). Verbindliche Spezifikation für den Build; Änderungen künftig über dieses Dokument (Version hochzählen).
+**v0.4, 18.12.2026.** Slot-Logik v2 (Abschnitt 1.5, M0.5.4) ist eingearbeitet und von Jakob abgenommen (18.12.2026). Jakobs Feedback aus v0.2 ist eingearbeitet (Tagesplan = Zufallsalgorithmus statt KI). Von Jakob abgenommen (17.12.2026). Verbindliche Spezifikation für den Build; Änderungen künftig über dieses Dokument (Version hochzählen).
 
 ## 0. Fixierte Entscheidungen
 
@@ -9,7 +9,7 @@
 - Stack: **Liquidsoap + Icecast** auf vm-services, **Director** (Python) als Sendeleitung, Musik via NFS von tank.
 - LLM: Gemma-4-12B (llama.cpp) auf vm-intelligence:8080. TTS: **S2 Pro** auf :8083, Host-Stimme = Jakobs Clone-Referenz, per Request (`/tts` + `speaker_ref`).
 - Stationsprache durchgängig **Englisch**, Persona-Stil **amerikanisch**.
-- **News-Voice:** eine feste, eigene Stimme (eigene Referenz), immer dieselbe, distinkt vom Host.
+- **News-Hosts:** genau zwei Hosts aus der Host-Verwaltung (`news_hosts`, identisch waere erlaubt). Das Bulletin sind GETRENNNTE Clips je Block, die Stimmen alternieren LOGISCH: Block 1 spricht IMMER News-Host 1, dann 2, 1, 2 ... egal welche Bloecke existieren; jede Stunde beginnt neu mit Host 1 (Jakobs Entscheidung, 18.12.2026).
 - **Imaging-Stimme (Promo-Voice):** vorgefertigte Audio-Lines für Sendungsnamen („The B-Side Album Hour"), produziert und abgemischt von Jakob (Effekte/Post sind seine Domäne, Support bei Bedarf). Der Director spielt nur Dateien.
 - **VRAM:** sequenzielles Rendering, nie parallel (Abschnitt 4.3).
 - **Keine Redundanz-Maschinerie:** fällt was aus, fallen Ansagen aus; Musik läuft weiter. Der Sender ist privat, Verfügbarkeit ist unkritisch.
@@ -23,12 +23,11 @@ Nachrichten exakt zur vollen Stunde, alles andere füllt definierte Zeitfenster:
 
 | Zeit | Element |
 |---|---|
-| :00:00 | News-Chime + Nachrichten (2-3 min, Blockstruktur s. 4.4) |
-| :03 | Stunden-/Show-Intro (Imaging-Line + Host) |
-| :05 - :25 | Musikblock A |
-| :25 | Back-Announce + ggf. Imaging-Sweeper |
-| :27 - :57 | Musikblock B |
-| :57 | Time/Weather + Teaser |
+| x:00:00-x:00:59 | News (immer! News-Intro + Block-Clips, s. 1.5/4.4) |
+| nach den News | Stunden-Intro (Host-Zeile -> statischer Programm-Intro-Clip -> Song) |
+| Musikblocke | fuellen die Restzeit zwischen den Slots |
+| ~:25 | Back-Announce (sucht die naechste Songgrenze, s. 1.5) |
+| ~:57 | Time/Teaser + Ausblick (Songgrenze, s. 1.5) |
 
 **Host-Breaks (M0.5.2):** Keine Ansage pro Song - auch echte Sender sprechen
 nur 3-4x pro Stunde, dazwischen laufen Music-Sweeps. Drei Break-Typen mit
@@ -36,9 +35,13 @@ eigenem Prompt-Auftrag:
 
 | Slot | Typ | Auftrag |
 |---|---|---|
-| :03 | `intro` | Show begruessen, Vibe setzen, EINEN kommenden Song anreissen (Front-Sell) |
+| Stunden-Anfang | `intro` | Immer NACH den News: Show begruessen/fortsetzen, Vibe setzen, EINEN kommenden Song anreissen; danach der statische Programm-Intro-Clip |
 | :25 | `backannounce` | "That was X by Y" + hoechstens ein kurzer persoenlicher Kommentar + Bruecke zum naechsten Block |
 | :57 | `outro` | Kurzer Time-Check, Ausblick auf die naechste Show (Name oder erster Artist) |
+
+Die Planminute ist ab M0.5.4 nur ein Anker: Der TATSACHLICHE Zeitpunkt
+ist die Songgrenze, die der Planminute am naechsten liegt (Slot-Logik
+v2, Abschnitt 1.5).
 
 - **Rotation:** Ledger-Digest der letzten Lines im Prompt; n-Gramm-Check
   gegen Wiederholungen; Front-Sell/Back-Sell-Mix ergibt sich aus den Typen.
@@ -103,6 +106,96 @@ Blöcke sind Zeitfenster, keine Songlisten. Der Director plant rückwärts von f
 2. **Duration-Matching**: Songfolge per echter Datei-Laufzeiten so wählen, dass die Summe ins Fenster passt (±30 s).
 3. Restzeit: Talk-over über das Song-Intro, sanfter früherer Fade, kurzer Bed als Gummi.
 4. Liquidsoap erzwingt harte Grenzen; News haben Vorrang, notals wird ein Song gefadet.
+
+### 1.5 Slot-Logik v2 (M0.5.4; Jakob-abgenommen 18.12.2026)
+
+Seit M0.5.4 wird fuer jeden geplanten Sprech-Slot der TATSAECHLICHE
+Zeitpunkt vorausberechnet, statt Clips nach Minuten-Takt in Queues zu
+werfen. Verbindliche Regeln:
+
+**Playout-Uhr** (src/clock.py): deterministische Vorausberechnung des
+Tages aus echten Songdauern (Bibliotheks-Scan) und nomineller
+Crossfade-Ueberlappung (`audio.crossfade_s`, wie im Tagesplan). Der
+Anker ist die Wahrheit (ICY, truth.json): Bei jedem Positionswechsel
+re-ankert die Uhr, Drift kann nur innerhalb des laufenden Songs
+entstehen. Jede eingefuegte Sprech-Einheit (News-Intro, News-Bloecke,
+Host-Clip, statischer Programm-Intro-Clip) verschiebt alles Danach um
+Dauer minus einmal Overlap und wird persistiert (state/playclock.json,
+pro Sende-Tag) - nach Director-Neustart baut sich die Uhr deterministisch
+wieder auf. Block-Luecken des Plans bleiben erhalten.
+
+**Slot-Regeln (Host-Breaks):** Geplante Slots je Show (Standard:
+intro am Stunden-Anfang nach den News, backannounce :25, outro :57).
+"Freier Zeitpunkt" = Songgrenze. Suchfenster [Planzeit-1 min,
+Planzeit+1 min]: die naechstliegende Grenze gewinnt; Gleichstand -> die
+spaetere. Keine Grenze im Fenster -> die erste Grenze danach, aber nie
+spaeter als Planzeit+10 min - sonst entfaellt der Slot komplett (News
+ausgenommen).
+
+**Stunden-Intro:** Immer nach den News (News-Ende = fruehester Anker,
+nie davor). Reihenfolge: Host-Zeile -> statischer Programm-Intro-Clip
+-> Song (Jakobs Entscheidung 18.12.2026). Ausnahme: bei News-Interrupt
+mit Programmfortsetzung wird der unterbrochene Song erst zu Ende
+gespielt, DANN das Intro. Die KI weiss, ob das Programm anfaengt
+(Willkommen) oder nur die Stunde weiterlaeuft (KEINE Neu-Vorstellung).
+Bei Shows ohne Host-Zeile (Autopilot) ertont der Programm-Intro-Clip
+trotzdem - allein.
+
+**News:** IMMER zwischen x:00:00 und x:00:59. Liegt eine Songgrenze in
+der x:00-Minute, starten die News exakt dort (Fall A, nichts wird
+geschnitten); sonst exakt um x:00:00 mit kurzem Fade (~2 s, .liq-
+Transition) und Interrupt (Fall B): Die Position am Fade-Ende wird
+gemerkt, nach dem Bulletin setzt der Song exakt dort fort (kurzes
+Fade-In). AUSNAHMEN: (a) Rest <= 30 s (`news.min_rest_resume_s`) ->
+Rest verwerfen, naechstes Element (Sicherheitsnetz gegen Uhr-Abweichung;
+bei sauberer Uhr gewinnt in dem Fall immer Fall A); (b) Programmwechsel
+zur Stunde -> keine Fortsetzung, nach den News startet die neue Show.
+News-Deferral/Album-Schonung ist GESTRICHEN (abgesegnt): News werden
+erzwungen, Interrupt + Resume machen den Eingriff ertraeglich.
+
+**KI-Kontext:** Der Prompt bekommt die exakt berechnete Playout-Uhr-
+Zeit (auf Minute gerundet) UND die Songs, die real davor/danach
+laufen (Uhr-Indizes, nicht Plan-Rechnung).
+
+**Berechnungs-Zeitpunkt:** Der Nachfolge-Slot wird berechnet, sobald
+der vorherige Slot gespielt (oder endgueltig entfallen) ist. Sonderfall
+Intro nach News: Vorausberechnung nach dem :50-News-Render
+(deterministisch aus der Uhr), Push vor News-Ende (Fall A: direkt
+hinter die News-Clips in dieselbe Queue, FIFO; Fall B ohne Resume:
+waehrend der News), Validierung nach dem Abspielen.
+
+**Programm-Intro-Clips (statisch, Jakob produziert):** Ertoenen am
+Programmanfang bzw. bei Programmfortsetzung nach den News, NICHT nach
+normalem Host-Break; im Resume-Fall nach dem fortgesetzten Song.
+Kaskade: format.intro_clip (formats.yaml) -> Stations-Fallback
+voice.program_intro_clip; Ablage in <onair>/imaging/. Kein Fade-IN in
+den Clip (er startet trocken), nur Fade/Crossfade NACH dem Clip in den
+Folgesong; alle Dauern stehen in der Playout-Uhr. Sonderfall 02:00
+(Programmanfang ohne News): Der Clip laeuft am Songrand der alten
+Nacht (der neue Sende-Tag beginnt), Host-Zeile nur, wenn die Show-Politik
+intro erlaubt.
+
+**Host-Verwaltung (station.yaml `hosts:`):** Hosts zentral
+konfiguriert (ID, speaker_ref = Clone-Referenz oder Env-Default,
+Persoenlichkeit, Running Gags). Aufloesung Kaskade: Show-Override je
+Aufgabe (format.hosts.<task>) -> Show-Default (format.host) ->
+Stations-Default (hosts.default_host). TTS speaker_ref PRO REQUEST
+(llamacpp-Engine).
+
+**Ledger v2:** Ein gemeinsames Ledger bleibt; jede Zeile traegt die
+Host-ID. Zwei Prompt-Sichten: eigene Zeilen (Phrasen-Dedupe) + alle
+Zeilen des Senders (thematische Dedupe ueber Hosts hinweg). Running
+Gags kommen aus der Host-Config, das Ledger zaehlt Einsaetze;
+Default-Rhythmus: max. 1x pro Sendung (pro Programm, Datum + Fenster)
+je Gag - verschiedene Gags sind parallel moeglich (Jakobs Entscheidung
+18.12.2026).
+
+**Entfallen (v1-Mechanik):** render_lead-Fenster-Push-Logik,
+push_grace, 30-min-Album-Deferral, Stacking-Guard, news_defer/
+album_defer_max_s, News als EIN Clip, alte Plan-Uhr-Zeitansage.
+Bleiben: Show-Politik (breaks-Listen), Validierung, Ledger,
+Notfall-Verhalten (SPEC 0), News-Render um :50, Neustart-Selbstheilung,
+track_sensitive fuer Breaks.
 
 ## 2. Kontinuität: das Ledger
 
@@ -199,9 +292,10 @@ Ladezeit ~30-60 s pro Wechsel ist im Batch-Betrieb egal (Alles im Voraus, on air
 ### 4.4 News-Pipeline (englisch, Drei-Block-Format)
 
 - **Quellen:** ORF Österreich (`rss.orf.at/oesterreich.xml`), Tagesschau Europa (`tagesschau.de/ausland/europa/index~rss2.xml`), Der Standard International (`derstandard.at/rss/international`).
-- **Verarbeitung :50:** RSS ziehen → Gemma dedupliziert Überschneidungen und sortiert jede Meldung in genau einen Block, übersetzt ins Englische, Nachrichten-Stil (kurz, faktisch, keine Kommentare, keine Wertung): **„Austria:"** (2-3 Meldungen) → **„Europe:"** (2-3) → **„World:"** (2-3). Gesamt 60-90 s.
-- **Voice:** die feste News-Voice (eigene Referenz), gerendert als ein Clip, News-Chime davor.
-- **Dedup-Regel:** dieselbe Story aus mehreren Quellen = eine Meldung, die relevantere/zeitnähere Quelle gewinnt. Der Ledger merkt sich die Schlagzeilen der letzten Stunden, damit die :00-News nicht die :00-News von vor drei Stunden nacherzählen.
+- **Verarbeitung :50:** RSS ziehen -> Gemma (EIN Call, Bloecke durch `%%%`-Trennzeilen getrennt) dedupliziert Ueberschneidungen, sortiert jede Meldung in genau einen Block, uebersetzt ins Englische, Nachrichten-Stil (kurz, faktisch, keine Kommentare, keine Wertung): **Austria** (2-3 Meldungen) -> **Europe** (2-3) -> **World** (2-3). Gesamt-Fenster 15-75 s (je Block 3-45 s), Validierung je Block UND gesamt.
+- **Voice:** GETRENNTE Clips je Block (per-Request speaker_ref), Host-Alternierung logisch - IMMER News-Host 1 zuerst (1.5/SPEC 0). Statisches News-Intro (Jakobs Produktion, <onair>/imaging/) davor; alle Dauern in die Playout-Uhr.
+- **On air x:00:00-x:00:59:** Fall A (Songgrenze in der Minute) -> breaks-Queue am Songrand; Fall B -> news-Queue exakt um x:00:00 (Fade ~2 s), danach Resume an gemerkter Position oder Skip bei Rest <= 30 s / Programmwechsel (1.5).
+- **Dedup-Regel:** dieselbe Story aus mehreren Quellen = eine Meldung, die relevantere/zeitnaehere Quelle gewinnt. Der Ledger merkt sich die Schlagzeilen der letzten Stunden (mit Host-Attribution), damit die :00-News nicht die :00-News von vor drei Stunden nacherzaehlen.
 
 ### 4.5 Podcast-Pipeline
 
@@ -260,9 +354,9 @@ Begründung (Beschluss 15.12.): drei Container statt einem, damit Director-Updat
 ## 6. Noch offen (nur noch Feinheiten)
 
 1. Podcast-Abos: welche 2-3 englischen Podcasts?
-2. News-Voice: zweite Referenz besorgen (gleiche Quelle wie Host-Referenz, „Announcer"-Typus) oder erstmal Host-Stimme für News?
-3. Imaging: Stimm-Rohmaterial für die Promo-Voices (Jakob produziert) — Zeitbedarf abschätzen, bis dahin Imaging-Slots leer lassen oder Host-TTS-Ersatz.
-4. Feinjustierung Ansagedichte nach ersten echten Sendertagen.
+2. Imaging: Stimm-Rohmaterial für die Promo-Voices (Jakob produziert) — Zeitbedarf abschätzen, bis dahin Imaging-Slots leer lassen (News-Intro/Programm-Intro-Clips laufen dann ohne, kein Fehler).
+3. Feinjustierung Ansagedichte nach ersten echten Sendertagen.
+4. On-Air-Verifikation M0.5.4: Liquidsoap-Freeze beim Resume (Song setzt exakt fort), music.skip waehrend der News, News x:00-x:01, Intro-Reihenfolge Host-Zeile -> Clip -> Song.
 
 ## 7. Build-Reihenfolge
 
