@@ -688,7 +688,8 @@ def main():
     fn = {"simulate": cmd_simulate, "plan": cmd_plan, "build": cmd_build,
           "scan": cmd_scan, "simfetch": cmd_simfetch, "diag": cmd_diag,
           "show": cmd_show, "news": cmd_news, "truth": cmd_truth,
-          "truth-jump": cmd_truth_jump, "selftest": cmd_selftest}[args.cmd]
+          "truth-jump": cmd_truth_jump, "slots": cmd_slots,
+          "selftest": cmd_selftest}[args.cmd]
     sys.exit(fn(args))
 
 
