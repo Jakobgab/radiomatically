@@ -165,6 +165,41 @@ class SlotsCmdTest(unittest.TestCase):
                          dt(15, 37, 24).isoformat())
         self.assertEqual(h1["rolling"][0]["idx"], 3)
 
+    def test_policy_verweigerte_grenze_nur_einmal(self):
+        """Regression Anzeige-Bug 18.12.2026: Eine von der Show-Politik
+        verweigerte Grenze (breaks ohne backannounce) darf in der
+        Prognose genau EINMAL auftauchen - die Kette muss zur naechsten
+        Grenze weiterziehen, nicht dieselbe bis zum Guard wiederholen
+        (damals: 60 identische backannounce-Zeilen in der Anzeige)."""
+        global FORMATS
+        orig = FORMATS
+        FORMATS = {"formats": {"drive": {"name": "The Afternoon Drive",
+                                         "breaks": ["outro"]}}}
+        try:
+            env = SlotsEnv()
+            rc, d = env.data("--at", "2027-01-15T14:20", "--hours", "2")
+        finally:
+            FORMATS = orig
+        self.assertEqual(rc, 0)
+        self.assertFalse(d.get("error"))
+        h0 = d["hours"][0]
+        # 14:25:00 verweigert - EXAKT einmal (alt: 60x dieselbe Zeile)
+        refused = [r for r in h0["rolling"]
+                   if r.get("target") == dt(14, 25).isoformat()]
+        self.assertEqual(len(refused), 1)
+        self.assertIs(refused[0].get("allowed"), False)
+        self.assertEqual(refused[0].get("show_format"), "drive")
+        # Kette zieht weiter: 14:57 bleibt unterdrueckt (Block 15:00)
+        sup = [r for r in h0["rolling"] if r.get("suppressed")]
+        self.assertEqual(len(sup), 1)
+        self.assertEqual(sup[0]["target"], dt(14, 57).isoformat())
+        # ... und erreicht die naechste Grenze in der Folgestunde
+        h1 = d["hours"][1]
+        self.assertEqual(len(h1["rolling"]), 1)
+        self.assertEqual(h1["rolling"][0]["target"],
+                         dt(15, 37, 24).isoformat())
+        self.assertIs(h1["rolling"][0].get("allowed"), False)
+
     def test_marker_vorrang_vor_prognose(self):
         """Gerenderter News-Marker friert die Entscheidung ein."""
         env = SlotsEnv()

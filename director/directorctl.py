@@ -660,13 +660,21 @@ def _slots_data(args) -> dict:
                                          day_iso),
               "allowed": allowed,
               "song": _song_info(flat[idx]) if 0 <= idx < len(flat) else None,
-              "show_after": w.get("key", "")}
+              "show_after": w.get("key", ""),
+              "show_format": w.get("format", "")}
         rolling_by_hour.setdefault(_roll_hour(target), []).append(rd)
         if allowed:
             chain_base = target + timedelta(
                 seconds=voice.NOMINAL_LINE_DUR_S)
         else:
-            sim_now = target          # Zeile spielt nicht: Zeit vergeht
+            # Zeile spielt nicht: Zeit vergeht - und zwar strikt UEBER
+            # die Grenze hinaus. boundary_after ist INKLUSIV: ohne den
+            # 1-s-Schritt findet die Suche dieselbe Grenze wieder, die
+            # Prognose haengt bis zum Guard an ihr fest und druckt sie
+            # 60x (Anzeige-Bug 18.12.2026). Der echte Planner ist nicht
+            # betroffen (plant pro Tick genau eine Zeile, verweigerte
+            # Ziele still) - reine Anzeige-Korrektur.
+            sim_now = target + timedelta(seconds=1)
 
     hod_now = now.hour + 24 * days_after
     for k in range(max(int(getattr(args, "hours", 3)), 0)):
@@ -985,7 +993,9 @@ def _print_slots(data: dict, show_songs: bool = True) -> None:
                     f"{song.get('title') or '?'}"
                     + (f", Host {sd['host']}" if sd.get("host") else ""))
             if sd.get("allowed") is False:
-                line += ", SHOW-POLITIK SCHLIESST AUS"
+                line += (", SHOW-POLITIK SCHLIESST AUS (Show: "
+                         + (sd.get("show_format")
+                            or sd.get("show_after") or "?") + ")")
             tag = sd.get("status") or "Prognose"
             print(line + f" [{tag}]")
             if sd.get("status") == "rendered":
