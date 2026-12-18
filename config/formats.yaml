@@ -30,20 +30,24 @@
 #     Format, AudioMuse-Nachbarn tragen es; mehr City Pop = mehr Seeds.
 
 #
-# SHOW-POLITIK (M0.5.2d; Slot-Logik v2 M0.5.4): Jede Show kriegt
+# SHOW-POLITIK (M0.5.2d; Slot-Logik v2.1 Rolling): Jede Show kriegt
 # grundsaetzlich ALLE Host-Breaks (intro/backannounce/outro, station.yaml
 # voice.default_breaks). Nur die Show selbst nimmt sich heraus, was sie
 # nicht will:
 #   breaks: []          kompletter Autopilot, kein Host (Overnight)
-#   breaks: [outro]     nur Stunden-Wrapup (Late Night)
+#   breaks: [outro]     nur Verabschiedung vor den News (Late Night):
+#                       Das Outro ist Teil des untrennbaren Outro+News-
+#                       Blocks, die Show verabschiedet sich selbst (v2.1)
 #   host: "<id>"        Show-Host-Override (station.yaml hosts.)
 #   hosts: {intro: x, backannounce: y, news: z}   Host je Aufgabe
 #   intro_clip: "<datei>"   eigenes Programm-Intro (statisch, Jakobs
 #                       Produktion, <onair>/imaging/; sonst Stations-
 #                       Fallback voice.program_intro_clip)
-# News-Deferral ist GESTRICHEN (M0.5.4, abgesegnt): News laufen IMMER
-# x:00:00-x:00:59 - Songrand in der Minute = dort (nichts wird
-# geschnitten), sonst Punkt-Interrupt mit Resume/Skip (SPEC 1.5).
+# Keine Planminuten mehr (v2.1): backannounce rollt (min. 10 min nach
+# der letzten Sprech-Einheit, erste Songluecke), das Outro haengt
+# unmittelbar vor den News. News laufen IMMER x:00:00-x:00:59 -
+# Songrand in der Minute = dort (nichts wird geschnitten), sonst
+# Punkt-Interrupt mit Resume/Skip (SPEC 1.5).
 
 planner:
   seed_prefix: "radiomatically"
@@ -260,7 +264,7 @@ formats:
 
   late_night_low:
     name: "Late Night Low"
-    breaks: [outro]          # M0.5.2d: Late-Night nur Stunden-Wrapup
+    breaks: [outro]          # v2.1: nur Verabschiedung vor den News
     seeds:
       - "Radiohead - No Surprises"
       - "The Smashing Pumpkins - 1979"
@@ -270,7 +274,7 @@ formats:
 
   the_night_shift:
     name: "The Night Shift"
-    breaks: [outro]          # M0.5.2d: Late-Night nur Stunden-Wrapup
+    breaks: [outro]          # v2.1: nur Verabschiedung vor den News
     seeds:
       - "Empire of the Sun - We Are the People"
       - "Empire of the Sun - Alive"

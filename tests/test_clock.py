@@ -1,9 +1,9 @@
 """Tests fuer src/clock.py (M0.5.4: Playout-Uhr & Slot-Berechnung).
 
 Deterministische Uhr: echte Songdauern, nominale Crossfade-Ueberlappung,
-Insertionen verschieben alles Danach um Dauer-minus-Overlap. Slot-Suche:
-+-1-Minuten-Fenster (Gleichstand -> spaetere Grenze), 10-Minuten-Cap,
-News-Fenster x:00:00-x:00:59 asymmetrisch. Alles reine Logik ohne
+Insertionen verschieben alles Danach um Dauer-minus-Overlap. Rolling-
+Hostlines: boundary_after (erste Grenze ab Zeitpunkt, kein Fenster/Cap),
+News-Fenster x:00:00-x:00:59 asymmetrisch (Block-Semantik). Alles reine Logik ohne
 Netzwerk; mutagen wird nicht gebraucht (statische Clip-Dauern injiziert
 bzw. ungetestet gelassen - Datei-Messung ist Produktionsweg).
 """
@@ -158,60 +158,51 @@ class TestBuildClock(unittest.TestCase):
         return tempfile.mkdtemp()
 
 
-class TestHostSlot(unittest.TestCase):
+class TestBoundaryAfter(unittest.TestCase):
+    """boundary_after: erste Songgrenze ab einem Zeitpunkt (Rolling v2.1).
+
+    Kein Fenster, kein Cap: Ziel IST die naechste Luecke nach der
+    Ausspielzeit der letzten Sprech-Einheit plus min_gap_s.
+    """
+
     def setUp(self):
         # Grenzen bei +172, +364, +564 s ab 14:00 (Overlap 8 s)
         self.c = clock.PlayClock(flat_of(180, 200, 220), 0, BASE,
-                                  overlap_s=8)
+                                 overlap_s=8)
 
-    def test_grenze_im_fenster_gewinnt(self):
-        # Plan 14:03 - Grenzen 14:02:52 (172s) und 14:06:04 (364s)
-        slot = clock.host_slot(self.c, dt(14, 3), window_s=60)
+    def test_erste_grenze_danach(self):
+        # 14:03 = +180 s: Grenze 0 (+172) liegt davor, erste danach +364
+        slot = clock.boundary_after(self.c, dt(14, 3))
+        self.assertEqual(slot["idx"], 1)
+        self.assertEqual(slot["at"], BASE + timedelta(seconds=364))
+
+    def test_grenze_noch_im_ersten_song(self):
+        # 14:01 = +60 s: erste Grenze danach ist noch +172 (Song 0 endet)
+        slot = clock.boundary_after(self.c, dt(14, 1))
         self.assertEqual(slot["idx"], 0)
         self.assertEqual(slot["at"], BASE + timedelta(seconds=172))
 
-    def test_gleichstand_spaetere_grenze(self):
-        # Plan exakt in der Mitte zwischen 14:02:52 und 14:06:04
-        # -> Abstand je 1:56 -> die SPAETERE gewinnt (Jakobs Regel)
-        mid = BASE + timedelta(seconds=(172 + 364) / 2)
-        slot = clock.host_slot(self.c, mid, window_s=180)
-        self.assertEqual(slot["idx"], 1)
-        self.assertEqual(slot["at"], BASE + timedelta(seconds=364))
+    def test_exakt_auf_der_grenze_inklusive(self):
+        # Grenze bei +172 s, not_before exakt darauf -> zaehlt (>=)
+        slot = clock.boundary_after(self.c, BASE + timedelta(seconds=172))
+        self.assertEqual(slot["idx"], 0)
+        self.assertEqual(slot["at"], BASE + timedelta(seconds=172))
 
-    def test_naechstliegende_grenze(self):
-        # Plan 14:05 - Grenze 14:06:04 liegt 64 s weg (im 60-s-Fenster
-        # nur mit max_late-Zuschlag): hier grenze 14:04:40? Nein: praezise
-        # rechnen: 14:05 = 300 s. Fenster [240, 360]. Grenze 364 liegt
-        # knapp dahinter -> erste Grenze danach (im Cap).
-        slot = clock.host_slot(self.c, dt(14, 5), window_s=60)
-        self.assertEqual(slot["idx"], 1)
-        self.assertEqual(slot["at"], BASE + timedelta(seconds=364))
+    def test_kurz_vor_grenze(self):
+        slot = clock.boundary_after(self.c, BASE + timedelta(seconds=171))
+        self.assertEqual(slot["idx"], 0)
+        self.assertEqual(slot["at"], BASE + timedelta(seconds=172))
 
-    def test_cap_entfaellt(self):
-        # Fenster 60 s, erste Grenze danach jenseits von +10 min
-        planned = BASE + timedelta(seconds=564 - 660)
-        # Grenze 3 bei +564 s, Planzeit +(-96)... besser: Planzeit so,
-        # dass +600 s < 564+... -> konstruiere: planned = 14:00,
-        # erste Grenze im Fenster? 172 s > 60 s weg -> erste danach
-        # 172 s <= 600 s -> nimm. Fuer Cap-Test: fenster eng, alle
-        # Grenzen hinter planned+600: planned = BASE-570 s -> erste
-        # Grenze 172-(-570) = 742 s > 600 -> entfaellt.
-        planned = BASE - timedelta(seconds=570)
-        slot = clock.host_slot(self.c, planned, window_s=60, max_late_s=600)
+    def test_keine_grenze_im_horizont(self):
+        # Horizont 1 h, keine Grenze mehr danach (nur 3 Songs)
+        slot = clock.boundary_after(self.c, dt(20, 0), horizon_s=3600)
         self.assertIn("dropped", slot)
 
-    def test_keine_grenze_awkward(self):
-        # alle Grenzen weit weg -> dropped (keine Grenze nach Fenster)
-        c = clock.PlayClock(flat_of(120, 120), 0, BASE, overlap_s=8)
-        slot = clock.host_slot(c, dt(20, 0), window_s=60)
+    def test_horizont_grenzt_candidate(self):
+        # Grenze +564 s liegt knapp ausserhalb eines 500-s-Horizonts
+        slot = clock.boundary_after(
+            self.c, BASE + timedelta(seconds=400), horizon_s=100)
         self.assertIn("dropped", slot)
-
-    def test_earliest_schneidet_fruehere_grenze(self):
-        # earliest verbietet die Grenze bei 172 s; naechstliegende
-        # erlaubte ist 364 s
-        slot = clock.host_slot(self.c, dt(14, 3), window_s=60,
-                               earliest=BASE + timedelta(seconds=200))
-        self.assertEqual(slot["idx"], 1)
 
 
 class TestNewsSlot(unittest.TestCase):

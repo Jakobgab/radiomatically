@@ -475,8 +475,9 @@ def _slots_data(args) -> dict:
     Marker (bereits entschieden) haben Vorrang; alles andere wird
     aus der deterministischen Uhr PROGNOSTIZIERT und als forecast
     markiert. Die Prognose benutzt dieselben Funktionen wie der
-    laufende Director (news._news_slot_for, clock.host_slot,
-    voice._intro_target) - es gibt keine zweite Rechenlogik.
+    laufende Director (news._news_slot_for, clock.boundary_after,
+    voice.next_outro_target, voice._intro_target) - es gibt keine
+    zweite Rechenlogik.
     """
     from datetime import datetime, timedelta
     from src import clock as clockmod, truth as truthmod, voice
@@ -548,16 +549,125 @@ def _slots_data(args) -> dict:
         },
         "news_hours": sorted(nconf["hours"]),
         "news_hosts": list(news_pair),
-        "slot_window_s": vconf["window_s"],
-        "max_late_s": vconf["max_late_s"],
+        "min_gap_s": vconf["min_gap_s"],
+        "outro_gap_s": vconf["outro_gap_s"],
         "min_rest_resume_s": nconf["min_rest_resume_s"],
+        "voice_units": [
+            {"start": _iso(st), "end": _iso(en),
+             "after_idx": int(i.get("after_idx", 0)),
+             "kind": i.get("kind"), "duration_s": i.get("duration_s"),
+             "key": i.get("key")}
+            for st, en, i in voice.voice_units(clock)],
         "hours": [],
     }
     ins_after: dict = {}
     for i in clock.insertions:
         ins_after.setdefault(int(i.get("after_idx", 0)), []).append(i)
 
+    # ----- Rolling-Kette (v2.1) ------------------------------------
+    # Marker haben Vorrang; die Prognose simuliert dieselbe Kette, die
+    # der Director plant: Basis = reale Ausspielzeit der letzten
+    # Sprech-Einheit (+ min_gap_s), Ziel = erste Songgrenze, nomina-
+    # le Zeilendauer NOMINAL_LINE_DUR_S. Unterdrueckte Zeilen (Outro+
+    # News-Block < outro_gap_s spaeter) bleiben sichtbar.
+    rolling_by_hour: dict = {}
+    active_roll = voice._active_backannounce(state_dir, day_iso)
+    active_t = {}
+    for m in active_roll:
+        try:
+            active_t[datetime.fromisoformat(m["target"])] = m
+        except (KeyError, ValueError):
+            continue
+    lu = voice.last_unit(clock, now + timedelta(
+        seconds=voice.ROLLING_HORIZON_S))
+    chain_base = lu[0] if lu else None
+    pend = voice.pending_line_end(state_dir, day, now)
+    if pend is not None and (chain_base is None or pend > chain_base):
+        chain_base = pend
+
+    def _roll_hour(target):
+        # Stunden-Bucket relativ zur AKTUELLEN Stunde (wie der Loop
+        # mit _planned(day, h_abs, 0)); Mitternachts-Wrapp via % 24.
+        return (target.hour - now.hour) % 24
+
+    for m in active_roll:
+        try:
+            mt = datetime.fromisoformat(m["target"])
+        except (KeyError, ValueError):
+            continue
+        rd = {"type": "backannounce", "forecast": False,
+              "status": m.get("status"),
+              "pushed": bool(m.get("pushed")),
+              "target": m.get("target"), "idx": m.get("idx"),
+              "duration_s": m.get("duration_s"),
+              "text": m.get("text"), "reason": m.get("reason")}
+        t = mt
+        if rd.get("idx") is None:
+            # Marker ohne idx: naechste Songgrenze am Target ableiten
+            best_j, best_d = None, None
+            for j in range(len(flat)):
+                d = (clock.end(j) - t).total_seconds()
+                if d >= -60 and (best_d is None or abs(d) < abs(best_d)):
+                    best_j, best_d = j, d
+            rd["idx"] = best_j
+        j = rd.get("idx")
+        if j is not None and 0 <= j < len(flat):
+            rd["song"] = _song_info(flat[j])
+            w = voice.show_after(flat, j)
+            rd["show_after"] = w.get("key", "")
+            rd["host"] = voice.resolve_host(
+                station, formats, w.get("format", ""), "backannounce")
+            rd["allowed"] = "backannounce" in voice.allowed_break_types(
+                formats, flat, j, vconf, mt.hour)
+        rolling_by_hour.setdefault(_roll_hour(mt), []).append(rd)
+
+    hours_n = max(int(getattr(args, "hours", 3)), 0)
     days_after = max((now.date() - day).days, 0)
+    hod_now = now.hour + 24 * days_after
+    chain_end = voice._planned(day, hod_now + hours_n, 0)
+    sim_now, guard = now, 0
+    while guard < 60:
+        guard += 1
+        t_min = max(chain_base + timedelta(seconds=vconf["min_gap_s"])
+                    if chain_base is not None else sim_now, sim_now)
+        slot = clockmod.boundary_after(clock, t_min)
+        if slot.get("dropped") or slot["at"] >= chain_end:
+            break
+        target, idx = slot["at"], slot["idx"]
+        hit = next((mt for mt in active_t if abs((mt - target).total_seconds()) <= 120), None)
+        if hit is not None:
+            chain_base = hit + timedelta(
+                seconds=float(active_t[hit].get("duration_s")
+                              or voice.NOMINAL_LINE_DUR_S))
+            continue
+        outro_at = voice.next_outro_target(clock, nconf, t_min)
+        suppressed = (outro_at is not None and target > outro_at
+                     - timedelta(seconds=vconf["outro_gap_s"]))
+        if suppressed:
+            rd = {"type": "backannounce", "forecast": True,
+                  "target": _iso(target), "idx": idx,
+                  "suppressed": True, "block": _iso(outro_at)}
+            rolling_by_hour.setdefault(_roll_hour(target), []).append(rd)
+            chain_base = outro_at + timedelta(seconds=120)  # Block+Naehe
+            continue
+        w = voice.show_after(flat, idx)
+        allowed = "backannounce" in voice.allowed_break_types(
+            formats, flat, idx, vconf, target.hour)
+        rd = {"type": "backannounce", "forecast": True,
+              "target": _iso(target), "idx": idx,
+              "host": voice.resolve_host(station, formats,
+                                         w.get("format", ""),
+                                         "backannounce"),
+              "allowed": allowed,
+              "song": _song_info(flat[idx]) if 0 <= idx < len(flat) else None,
+              "show_after": w.get("key", "")}
+        rolling_by_hour.setdefault(_roll_hour(target), []).append(rd)
+        if allowed:
+            chain_base = target + timedelta(
+                seconds=voice.NOMINAL_LINE_DUR_S)
+        else:
+            sim_now = target          # Zeile spielt nicht: Zeit vergeht
+
     hod_now = now.hour + 24 * days_after
     for k in range(max(int(getattr(args, "hours", 3)), 0)):
         h_abs = hod_now + k
@@ -570,7 +680,7 @@ def _slots_data(args) -> dict:
                        "name": win.get("show", ""),
                        "mood": win.get("mood", "")},
               "news": {"enabled": False}, "intro": None,
-              "slots": [], "songs": []}
+              "rolling": [], "songs": []}
 
         # ----- News ------------------------------------------------
         if hour_dt.hour in nconf["hours"]:
@@ -634,6 +744,34 @@ def _slots_data(args) -> dict:
                 nd["hosts"] = list(news_pair)
             else:
                 nd["hosts"] = [b.get("host") for b in nd["blocks"]]
+            # ----- Outro (Teil des Blocks, v2.1) ------------------
+            om = voice.read_marker(state_dir, "outro", hour_dt)
+            od = {"status": None, "forecast": True,
+                  "target": nd.get("target")}
+            if om:
+                od = {"status": om.get("status"),
+                      "pushed": bool(om.get("pushed")),
+                      "forecast": False,
+                      "target": om.get("target") or nd.get("target"),
+                      "idx": om.get("idx"),
+                      "duration_s": om.get("duration_s"),
+                      "text": om.get("text"),
+                      "reason": om.get("reason")}
+            elif nd.get("status") in ("failed", "skipped"):
+                od = {"status": "skipped", "forecast": False,
+                      "reason": "entfaellt mit den News"}
+            if od.get("idx") is None and od.get("target") \
+                    and nd.get("idx") is not None:
+                od["idx"] = nd["idx"]      # Block-Rand = Song-Rand
+            j = od.get("idx")
+            if j is not None and 0 <= j < len(flat):
+                od["song"] = _song_info(flat[j])
+                w = (flat[j][3] or {})
+                od["host"] = voice.resolve_host(
+                    station, formats, w.get("format", ""), "outro")
+                od["allowed"] = "outro" in voice.current_break_types(
+                    formats, flat, j, vconf, hour_dt.hour)
+            nd["outro"] = od
             hd["news"] = nd
 
             # ----- Intro (haengt an den News) ----------------------
@@ -665,63 +803,10 @@ def _slots_data(args) -> dict:
                 hd["intro"] = {"status": None, "forecast": True,
                                "reason": "wartet auf News-Render"}
 
-        # ----- Fixe Slots (backannounce/outro) ----------------------
-        for btype, minute in sorted(vconf["slots"].items(),
-                                    key=lambda kv: kv[1]):
-            if btype == "intro":
-                continue
-            planned = voice._planned(day, h_abs, int(minute))
-            sm = voice.read_marker(state_dir, btype, planned)
-            sd = {"type": btype, "planned": _iso(planned),
-                  "past": planned < now}
-            if sm:
-                sd.update({"status": sm.get("status"),
-                           "pushed": bool(sm.get("pushed")),
-                           "forecast": False,
-                           "target": sm.get("target"),
-                           "idx": sm.get("idx"),
-                           "duration_s": sm.get("duration_s"),
-                           "text": sm.get("text"),
-                           "reason": sm.get("reason")})
-            else:
-                slot = clockmod.host_slot(clock, planned,
-                                          window_s=vconf["window_s"],
-                                          max_late_s=vconf["max_late_s"])
-                if slot.get("dropped"):
-                    sd.update({"status": None, "forecast": True,
-                               "dropped": slot["dropped"]})
-                else:
-                    sd.update({"status": None, "forecast": True,
-                               "target": _iso(slot["at"]),
-                               "idx": slot["idx"]})
-            if sd.get("target"):
-                t = datetime.fromisoformat(sd["target"])
-                sd["delta_s"] = round(
-                    (t - planned).total_seconds(), 1)
-            idx = sd.get("idx")
-            if idx is None and sd.get("target"):
-                # Marker ohne idx: die Songgrenze nahe am Target
-                # wiederfinden (Ziele koennen sekundenalt sein)
-                try:
-                    t = datetime.fromisoformat(sd["target"])
-                    best_j, best_d = None, vconf["window_s"]
-                    for j in range(len(flat)):
-                        d = abs((clock.end(j) - t).total_seconds())
-                        if d <= best_d:
-                            best_j, best_d = j, d
-                    idx = best_j
-                except (TypeError, ValueError):
-                    idx = None
-                sd["idx"] = idx
-            if idx is not None and 0 <= idx < len(flat):
-                sd["song"] = _song_info(flat[idx])
-                w = voice.show_after(flat, idx)
-                sd["show_after"] = w.get("key", "")
-                sd["host"] = voice.resolve_host(
-                    station, formats, w.get("format", ""), btype)
-                sd["allowed"] = btype in voice.allowed_break_types(
-                    formats, flat, idx, vconf, planned.hour)
-            hd["slots"].append(sd)
+        # ----- Rolling-Hostlines der Stunde -------------------------
+        hd["rolling"] = sorted(
+            rolling_by_hour.pop(k, []),
+            key=lambda r: r.get("target") or "")
 
         # ----- Songs der Stunde (Playout-Uhr-Zeiten) ---------------
         t0, t1 = hour_dt, hour_dt + timedelta(hours=1)
@@ -790,6 +875,16 @@ def _print_slots(data: dict, show_songs: bool = True) -> None:
     nh = ", ".join(str(x) for x in data["news_hosts"])
     print(f"  News-Stunden: {len(data['news_hours'])}, "
           f"News-Hosts im Wechsel: {nh}")
+    print(f"  Rolling: min. {_mmss(data['min_gap_s'])} Abstand zwischen "
+          f"Hostlines, Unterdrueckung ab "
+          f"{_mmss(data['outro_gap_s'])} vor dem Outro+News-Block")
+    units = data.get("voice_units") or []
+    if units:
+        print(f"  Sprech-Einheiten heute (Uhr): {len(units)}")
+        for u in units:
+            print(f"    {_hms(u['start'])}-{_hms(u['end'])} "
+                  f"{u.get('kind')} {float(u.get('duration_s', 0)):.1f} s "
+                  f"(nach Song {u.get('after_idx')}, {u.get('key')})")
     ins = data["insertions"]
     print(f"  Insertionen heute: {len(ins)}")
     for i in ins:
@@ -826,6 +921,26 @@ def _print_slots(data: dict, show_songs: bool = True) -> None:
                 print(f"  News:   Interrupt {_hms(n['target'])}, "
                       f"Rest {n.get('rest_s', 0):.0f} s -> {reason}")
             tag = "Prognose" if n.get("forecast") else n.get("status")
+            o = n.get("outro") or {}
+            if o:
+                if o.get("status") in ("skipped", "failed"):
+                    print(f"  Outro:  {o.get('status')} "
+                          f"({o.get('reason')})")
+                else:
+                    osong = o.get("song") or {}
+                    otxt = (f", {o['duration_s']:.1f} s"
+                            if o.get("duration_s") else "")
+                    oline = (f"  Outro:  -> {_hms(o.get('target'))}{otxt}"
+                             f" direkt vor den News, Host "
+                             f"{o.get('host') or '?'}")
+                    if o.get("allowed") is False:
+                        oline += ", SHOW-POLITIK SCHLIESST AUS"
+                    print(oline)
+                    if o.get("text"):
+                        txt = o["text"].replace("\n", " ")
+                        if len(txt) > 60:
+                            txt = txt[:57] + "..."
+                        print(f"          | {txt}")
             blocks = n.get("blocks") or []
             if blocks:
                 hosts = ", ".join(str(h) for h in n.get("hosts") or [])
@@ -853,39 +968,34 @@ def _print_slots(data: dict, show_songs: bool = True) -> None:
                     extra = f", {i['duration_s']:.1f} s"
                 print(f"  Intro:  {case} -> {_hms(i.get('target'))}"
                       f"{extra}")
-        for sd in hd["slots"]:
-            label = f"  {sd['type']:<12} {sd['planned'][11:16]}: "
-            if sd.get("dropped"):
-                print(label + f"entfaellt ({sd['dropped']})")
-            elif sd.get("status") in ("skipped", "failed"):
+        for sd in hd["rolling"]:
+            label = f"  backannounce {_hms(sd.get('target'))}: "
+            if sd.get("suppressed"):
+                print(label + f"UNTERDRUECKT (Outro+News-Block "
+                      f"{_hms(sd.get('block'))} < "
+                      f"{data['outro_gap_s']:.0f} s spaeter)")
+                continue
+            if sd.get("status") in ("skipped", "failed"):
                 print(label + f"{sd.get('status')} ({sd.get('reason')})")
-            elif not sd.get("target"):
-                print(label + f"Status {sd.get('status') or 'ohne Marker'}"
-                      f" ({sd.get('reason') or 'kein Ziel bekannt'})")
-            else:
-                song = sd.get("song") or {}
-                line = (label + f"-> {_hms(sd['target'])} "
-                        f"(Delta {sd.get('delta_s', 0):+.0f} s, "
-                        f"nach Song [{sd.get('idx')}] "
-                        f"{song.get('artist') or '?'} - "
-                        f"{song.get('title') or '?'})")
-                host = sd.get("host")
-                if host:
-                    line += f", Host {host}"
-                if sd.get("allowed") is False:
-                    line += ", SHOW-POLITIK SCHLIESST AUS"
-                print(line)
+                continue
+            song = sd.get("song") or {}
+            line = (label + f"nach Song [{sd.get('idx')}] "
+                    f"{song.get('artist') or '?'} - "
+                    f"{song.get('title') or '?'}"
+                    + (f", Host {sd['host']}" if sd.get("host") else ""))
+            if sd.get("allowed") is False:
+                line += ", SHOW-POLITIK SCHLIESST AUS"
+            tag = sd.get("status") or "Prognose"
+            print(line + f" [{tag}]")
             if sd.get("status") == "rendered":
-                clip = (f", Clip {sd['duration_s']:.1f} s"
+                clip = (f" Clip {sd['duration_s']:.1f} s"
                         if sd.get("duration_s") else "")
                 txt = (sd.get("text") or "").replace("\n", " ")
                 if len(txt) > 60:
                     txt = txt[:57] + "..."
-                print(f"                Status rendered{clip}"
+                print(f"                gerendert{clip}"
                       + (f" | {txt}" if txt else ""))
-            elif sd.get("status") and sd.get("status") not in (
-                    "skipped", "failed"):
-                # skipped/failed steht schon in der Hauptzeile
+            elif sd.get("status") and sd.get("status") != "rendered":
                 extra = f", {sd.get('reason')}" if sd.get("reason") else ""
                 print(f"                Status {sd['status']}{extra}")
         if show_songs and hd["songs"]:
@@ -898,13 +1008,16 @@ def _print_slots(data: dict, show_songs: bool = True) -> None:
 
 
 def cmd_slots(args) -> int:
-    """Playout-Uhr + ALLE geplanten Slots anzeigen (Slot-Logik v2).
+    """Playout-Uhr + ALLE geplanten Slots anzeigen (Slot-Logik v2.1).
 
-    Je Stunde: News (Rand/Interrupt + Resume-Entscheidung), Stunden-
-    Intro, fixe Breaks (backannounce/outro) mit Songgrenze, Delta,
-    Host und Marker-Status - plus die komplette Songliste auf
-    Playout-Uhr-Zeiten. Marker haben Vorrang, der Rest ist Prognose
-    aus derselben Uhr, mit der auch der Director plant.
+    Je Stunde: Outro+News-Block (Rand/Interrupt, Resume-Entscheidung,
+    Outro-Zeile der endenden Show), Stunden-Intro und die Rolling-
+    Hostlines (echte Marker zuerst, sonst Kette-Prognose: min.
+    min_gap_s nach der letzten Sprech-Einheit, erste Songluecke,
+    unterdrueckte Zeilen bleiben sichtbar) - plus die Sprech-Einheiten
+    der Uhr und die komplette Songliste auf Playout-Uhr-Zeiten. Marker
+    haben Vorrang, der Rest ist Prognose aus derselben Uhr, mit der
+    auch der Director plant.
 
     --json liefert das rohe Datenmodell, --at friert den Zeitpunkt
     ein (Debug/Tests), --no-songs spart die Songliste.

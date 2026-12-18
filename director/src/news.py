@@ -463,9 +463,14 @@ def render_news_job(slot: datetime, station_cfg: dict, state_dir: str,
 
 # ---------------------------------------------------------------- Push
 
-def _push_news_set(marker: dict, queue_id: str) -> None:
-    """Intro + Block-Clips in der Reihenfolge in die Queue (FIFO)."""
+def _push_news_set(marker: dict, queue_id: str,
+                   outro_clip: str | None = None) -> None:
+    """Outro-Zeile + Intro + Block-Clips in der Reihenfolge in die
+    Queue (FIFO): Der Outro+News-Block ist EIN unteilbarer Block, die
+    Outro-Zeile spricht direkt vor dem Bulletin (v2.1)."""
     from src import queue
+    if outro_clip:
+        queue.push_clip(outro_clip, queue_id=queue_id)
     if marker.get("intro_clip"):
         queue.push_clip(marker["intro_clip"], queue_id=queue_id)
     for b in marker.get("blocks") or []:
@@ -533,22 +538,46 @@ def news_tick(now: datetime, station_cfg: dict, state_dir: str,
                          slot)
             continue
         queue_id = "breaks" if marker.get("mode") == "boundary" else "news"
+        # v2.1: gerenderte Outro-Zeile der ENDENDEN Show laeuft als
+        # erster Clip des Blocks (unteilbar); fehlt sie, kommt der
+        # Block ohne (News pusht nie auf das Outro wartend).
+        outro_marker = voice.read_marker(state_dir, "outro", slot)
+        outro_clip, outro_dur = None, 0.0
+        if (outro_marker and outro_marker.get("status") == "rendered"
+                and outro_marker.get("clip")):
+            outro_clip = outro_marker["clip"]
+            outro_dur = float(outro_marker.get("duration_s") or 0)
+        else:
+            outro_marker = None
         try:
-            _push_news_set(marker, queue_id)
+            _push_news_set(marker, queue_id, outro_clip=outro_clip)
         except Exception as exc:  # noqa: BLE001 - retry naechster Tick
             log.warning("News-Push %s fehlgeschlagen (%s), retry",
                         slot, exc)
             continue
         day_iso = marker.get("day") or orchestrate.sende_day(slot).isoformat()
+        # Bei Interrupt MIT Resume laeuft nach dem Block noch der Rest
+        # des unterbrochenen Songs, bevor die naechste Grenze kommt: die
+        # Uhr-Insertion muss ihn mitzaehlen, sonst liegen alle Folge-
+        # Grenzen um rest_s zu frueh (Rolling-Kette, Intro-Ziel).
+        block_dur = (float(marker.get("total_dur") or 0) + outro_dur
+                     + (float(marker.get("rest_s") or 0)
+                        if marker.get("resume") else 0.0))
         try:
             clockmod.add_insertion(
                 state_dir, day_iso, f"{slot.strftime('%H%M')}_{NEWS_TYPE}",
                 int(marker.get("idx") or 0),
-                float(marker.get("total_dur") or 0), NEWS_TYPE,
-                f"news {marker.get('mode')}")
+                block_dur, NEWS_TYPE,
+                f"outro+news {marker.get('mode')}")
         except Exception as exc:  # noqa: BLE001 - Uhr darf Push nie fressen
             log.warning("Uhr-Insertion News %s fehlgeschlagen (%s)",
                         slot, exc)
+        marker["outro_dur"] = round(outro_dur, 1)
+        if outro_marker is not None:
+            outro_marker["status"] = "pushed"
+            outro_marker["pushed"] = True
+            outro_marker["pushed_at"] = now.isoformat()
+            voice.write_marker(state_dir, "outro", slot, outro_marker)
         if queue_id == "news" and not marker.get("resume"):
             # 30-Sekunden-Regel oder Programmwechsel: Rest/Song verwerfen,
             # der naechste Track (neue Show bzw. naechstes Element) startet

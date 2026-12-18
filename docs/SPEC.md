@@ -1,6 +1,6 @@
 # Radiomatically: Sendungsstruktur & Senderarchitektur
 
-**v0.4, 18.12.2026.** Slot-Logik v2 (Abschnitt 1.5, M0.5.4) ist eingearbeitet und von Jakob abgenommen (18.12.2026). Jakobs Feedback aus v0.2 ist eingearbeitet (Tagesplan = Zufallsalgorithmus statt KI). Von Jakob abgenommen (17.12.2026). Verbindliche Spezifikation für den Build; Änderungen künftig über dieses Dokument (Version hochzählen).
+**v0.5, 18.12.2026.** Slot-Logik v2.1 „Rolling" (Abschnitt 1.5, M0.5.5) ist eingearbeitet: Abschied von Planminuten, Outro+News als unteilbarer Block, rollende Zwischen-Meldungen. v0.4 (Slot-Logik v2, M0.5.4) war von Jakob abgenommen. Jakobs Feedback aus v0.2 ist eingearbeitet (Tagesplan = Zufallsalgorithmus statt KI). Von Jakob abgenommen (17.12.2026). Verbindliche Spezifikation für den Build; Änderungen künftig über dieses Dokument (Version hochzählen).
 
 ## 0. Fixierte Entscheidungen
 
@@ -23,29 +23,28 @@ Nachrichten exakt zur vollen Stunde, alles andere füllt definierte Zeitfenster:
 
 | Zeit | Element |
 |---|---|
-| x:00:00-x:00:59 | News (immer! News-Intro + Block-Clips, s. 1.5/4.4) |
+| x:00:00-x:00:59 | Outro + News, UNTRENNBARER Block (Outro-Zeile -> News-Intro -> Block-Clips, s. 1.5/4.4) |
 | nach den News | Stunden-Intro (Host-Zeile -> statischer Programm-Intro-Clip -> Song) |
-| Musikblocke | fuellen die Restzeit zwischen den Slots |
-| ~:25 | Back-Announce (sucht die naechste Songgrenze, s. 1.5) |
-| ~:57 | Time/Teaser + Ausblick (Songgrenze, s. 1.5) |
+| rollend | Back-Announce: min. 10 min nach der letzten Sprech-Einheit, dann die naechste Songluecke (s. 1.5) |
+| Musikblocke | fuellen die Restzeit zwischen den Sprech-Einheiten |
 
 **Host-Breaks (M0.5.2):** Keine Ansage pro Song - auch echte Sender sprechen
 nur 3-4x pro Stunde, dazwischen laufen Music-Sweeps. Drei Break-Typen mit
 eigenem Prompt-Auftrag:
 
-| Slot | Typ | Auftrag |
+| Position | Typ | Auftrag |
 |---|---|---|
 | Stunden-Anfang | `intro` | Immer NACH den News: Show begruessen/fortsetzen, Vibe setzen, EINEN kommenden Song anreissen; danach der statische Programm-Intro-Clip |
-| :25 | `backannounce` | "That was X by Y" + hoechstens ein kurzer persoenlicher Kommentar + Bruecke zum naechsten Block |
-| :57 | `outro` | Kurzer Time-Check, Ausblick auf die naechste Show (Name oder erster Artist) |
+| rollend | `backannounce` | "That was X by Y" ueber die Songs seit der letzten Zeile + hoechstens ein kurzer persoenlicher Kommentar + Bruecke zum naechsten Block |
+| direkt vor den News | `outro` | Kurzer Time-Check, Ueberleitung ins Bulletin; die KI weiss, ob der Song danach fortgesetzt wird oder die Show endet/wechselt |
 
-Die Planminute ist ab M0.5.4 nur ein Anker: Der TATSACHLICHE Zeitpunkt
-ist die Songgrenze, die der Planminute am naechsten liegt (Slot-Logik
-v2, Abschnitt 1.5).
+Planminuten gibt es ab v2.1 KEINE mehr: Der TATSACHLICHE Zeitpunkt ist
+immer eine Songgrenze auf der Playout-Uhr (Slot-Logik v2.1, Abschnitt
+1.5).
 
 - **Rotation:** Ledger-Digest der letzten Lines im Prompt; n-Gramm-Check
   gegen Wiederholungen; Front-Sell/Back-Sell-Mix ergibt sich aus den Typen.
-- **Late-Night:** 23-02 Uhr nur `outro` (`quiet_hours`, Autopilot-Feeling).
+- **Late-Night:** 23-02 Uhr nur `outro` (Verabschiedung vor den News, `quiet_hours`, Autopilot-Feeling).
 - **Validierung je Zeile:** Laenge 40-320 Zeichen, kein Markdown/URLs,
   Typ-Bezug (echte Artist-/Titel-Namen aus dem Plan), sonst wird die
   Ansage verworfen und uebersprungen; Musik laeuft weiter (kein
@@ -107,11 +106,13 @@ Blöcke sind Zeitfenster, keine Songlisten. Der Director plant rückwärts von f
 3. Restzeit: Talk-over über das Song-Intro, sanfter früherer Fade, kurzer Bed als Gummi.
 4. Liquidsoap erzwingt harte Grenzen; News haben Vorrang, notals wird ein Song gefadet.
 
-### 1.5 Slot-Logik v2 (M0.5.4; Jakob-abgenommen 18.12.2026)
+### 1.5 Slot-Logik v2.1 „Rolling" (M0.5.5; Jakob-Anforderung 18.12.2026)
 
-Seit M0.5.4 wird fuer jeden geplanten Sprech-Slot der TATSAECHLICHE
+Seit v2 wird fuer jeden geplanten Sprech-Slot der TATSAECHLICHE
 Zeitpunkt vorausberechnet, statt Clips nach Minuten-Takt in Queues zu
-werfen. Verbindliche Regeln:
+werfen. v2.1 schafft die letzten Planminuten ab (:25/:57): Der Host
+redet, wann es die Musik hergibt - alles haengt an der REALen
+Ausspielzeit der Sprech-Einheiten. Verbindliche Regeln:
 
 **Playout-Uhr** (src/clock.py): deterministische Vorausberechnung des
 Tages aus echten Songdauern (Bibliotheks-Scan) und nomineller
@@ -124,13 +125,43 @@ Dauer minus einmal Overlap und wird persistiert (state/playclock.json,
 pro Sende-Tag) - nach Director-Neustart baut sich die Uhr deterministisch
 wieder auf. Block-Luecken des Plans bleiben erhalten.
 
-**Slot-Regeln (Host-Breaks):** Geplante Slots je Show (Standard:
-intro am Stunden-Anfang nach den News, backannounce :25, outro :57).
-"Freier Zeitpunkt" = Songgrenze. Suchfenster [Planzeit-1 min,
-Planzeit+1 min]: die naechstliegende Grenze gewinnt; Gleichstand -> die
-spaetere. Keine Grenze im Fenster -> die erste Grenze danach, aber nie
-spaeter als Planzeit+10 min - sonst entfaellt der Slot komplett (News
-ausgenommen).
+**Slot-Regeln (Host-Breaks, Rolling):** "Freier Zeitpunkt" =
+Songgrenze. Es gibt keine Planminuten, kein Suchfenster, keine
+Obergrenze mehr.
+
+- **Back-Announce (rollend):** Basis ist das Ende der REAL ausgespielten
+  letzten Sprech-Einheit (Stunden-Intro, vorherige Back-Announce-Zeile;
+  die Uhr-Insertion entsteht mit dem Push). Danach muessen mindestens
+  `voice.min_gap_s` (600 s) vergehen; Ziel ist die ERSTE Songgrenze
+  danach - egal ob ein langer Song, zwei oder drei dazwischen laufen.
+  Nach dem echten Abspielen dieser Zeile gilt dieselbe Regel wieder.
+- **Unterdrueckung (7-Minuten-Regel):** Wuerde der Outro+News-Block
+  weniger als `voice.outro_gap_s` (420 s) nach der geplanten Zeile
+  kommen, entfaellt die Zeile (nicht nur verschoben: entfaellt). Der
+  Host schweigt vor dem Block still.
+- **Genau EINE aktive Zeile gleichzeitig:** Der Planner adoptiert das
+  eine aktive Marker-File pro Sende-Tag (Ziele koennen durch Drift/
+  Insertionen wandern); gepushte/verfallene Marker sind keine
+  Konkurrenz mehr. Haengengebliebene Renders heilen selbst
+  (15-Min-Stale -> zurueck auf planned).
+
+**Outro+News-Block (unteilbar):** Das Outro ist KEIN eigenstaeendiger
+Slot mehr, sondern der erste Clip des News-Blocks: Outro-Zeile ->
+News-Intro -> Block-Clips, EIN unteilbarer Block in derselben Queue.
+Die News-Fenster-Regeln (x:00:00-x:00:59, Fall A/B) und die
+30-Sekunden-Regel gelten fuer den GESAMTEN Block. Host des Outros ist
+die ENDENDE Show (nicht die kommende). Die KI weiss aus `news_block`
+im Kontext, ob der unterbrochene Song nach den News FORTGESETZT wird
+("song continues right after the news") oder endet (Showwechsel:
+"song ends, next show after news" / Showfortsetzung: "song ends, same
+show continues"). Outro fehlt oder failt -> Block laeuft ohne (News
+pusht NIE auf das Outro wartend); News entfallen -> kein Outro. Die
+Uhr-Insertion deckt den ganzen Block ab (bei Resume inkl. Song-Rest,
+damit alle Folgegrenzen stimmen).
+
+**Reihenfolge nach dem Block:** Bei Resume zuerst der Song-Rest, DANN
+das Intro; sonst direkt das Intro. Danach rollt die Kette weiter
+(Basis = reale Ausspielzeit des Intros).
 
 **Stunden-Intro:** Immer nach den News (News-Ende = fruehester Anker,
 nie davor). Reihenfolge: Host-Zeile -> statischer Programm-Intro-Clip
@@ -155,14 +186,23 @@ erzwungen, Interrupt + Resume machen den Eingriff ertraeglich.
 
 **KI-Kontext:** Der Prompt bekommt die exakt berechnete Playout-Uhr-
 Zeit (auf Minute gerundet) UND die Songs, die real davor/danach
-laufen (Uhr-Indizes, nicht Plan-Rechnung).
+laufen (Uhr-Indizes, nicht Plan-Rechnung). Back-Announce zeigt die
+Songs SEIT der letzten Sprech-Einheit (`first_past_idx`, max. 4, nicht
+ein festes Fenster) - die KI weiss exakt, was seit ihrer letzten
+Zeile lief. Das Outro bekommt `news_block` (Modus, Resume,
+unterbrochener Song). Dazu Ledger-Digest (eigene + alle Zeilen) und
+Gags.
 
-**Berechnungs-Zeitpunkt:** Der Nachfolge-Slot wird berechnet, sobald
-der vorherige Slot gespielt (oder endgueltig entfallen) ist. Sonderfall
-Intro nach News: Vorausberechnung nach dem :50-News-Render
-(deterministisch aus der Uhr), Push vor News-Ende (Fall A: direkt
-hinter die News-Clips in dieselbe Queue, FIFO; Fall B ohne Resume:
-waehrend der News), Validierung nach dem Abspielen.
+**Berechnungs-Zeitpunkt:** Die Rolling-Kette plant die naechste
+Zeile, sobald die vorherige gepusht ist (Insertion = reale Basis);
+ausstehende, aber noch nicht gepushte Einheiten (Intro nach Resume-
+Rest) haelt der Marker vor (die Kette misst sich an der geplanten
+REALen Ausspielung). Sonderfall Intro nach News: Vorausberechnung nach
+dem :50-News-Render (deterministisch aus der Uhr), Push vor News-Ende
+(Fall A: direkt hinter die News-Clips in dieselbe Queue, FIFO; Fall B
+ohne Resume: waehrend der News), Validierung nach dem Abspielen. Das
+Outro wird geplant, sobald der News-Marker gerendert ist (~:50), und
+vom News-Push MIT gepusht (FIFO: Outro zuerst).
 
 **Programm-Intro-Clips (statisch, Jakob produziert):** Ertoenen am
 Programmanfang bzw. bei Programmfortsetzung nach den News, NICHT nach
@@ -190,12 +230,16 @@ Default-Rhythmus: max. 1x pro Sendung (pro Programm, Datum + Fenster)
 je Gag - verschiedene Gags sind parallel moeglich (Jakobs Entscheidung
 18.12.2026).
 
-**Entfallen (v1-Mechanik):** render_lead-Fenster-Push-Logik,
+**Entfallen (v1/v2-Mechanik):** render_lead-Fenster-Push-Logik,
 push_grace, 30-min-Album-Deferral, Stacking-Guard, news_defer/
-album_defer_max_s, News als EIN Clip, alte Plan-Uhr-Zeitansage.
-Bleiben: Show-Politik (breaks-Listen), Validierung, Ledger,
-Notfall-Verhalten (SPEC 0), News-Render um :50, Neustart-Selbstheilung,
-track_sensitive fuer Breaks.
+album_defer_max_s, News als EIN Clip, alte Plan-Uhr-Zeitansage; ab
+v2.1 ZUSAETZLICH die Planminuten (voice.slots :25/:57), das
++-1-Minuten-Suchfenster (slot_window_s), die 10-Minuten-Obergrenze
+(max_late_min) und das nächtliche Outro-Fallback (ein Outro ohne
+News existiert nicht mehr; ohne aufloesbare Show gilt nachts: gar
+keine Breaks). Bleiben: Show-Politik (breaks-Listen), Validierung,
+Ledger, Notfall-Verhalten (SPEC 0), News-Render um :50, Neustart-
+Selbstheilung, track_sensitive fuer Breaks.
 
 ## 2. Kontinuität: das Ledger
 
@@ -294,7 +338,7 @@ Ladezeit ~30-60 s pro Wechsel ist im Batch-Betrieb egal (Alles im Voraus, on air
 - **Quellen:** ORF Österreich (`rss.orf.at/oesterreich.xml`), Tagesschau Europa (`tagesschau.de/ausland/europa/index~rss2.xml`), Der Standard International (`derstandard.at/rss/international`).
 - **Verarbeitung :50:** RSS ziehen -> Gemma (EIN Call, Bloecke durch `%%%`-Trennzeilen getrennt) dedupliziert Ueberschneidungen, sortiert jede Meldung in genau einen Block, uebersetzt ins Englische, Nachrichten-Stil (kurz, faktisch, keine Kommentare, keine Wertung): **Austria** (2-3 Meldungen) -> **Europe** (2-3) -> **World** (2-3). Gesamt-Fenster 15-75 s (je Block 3-45 s), Validierung je Block UND gesamt.
 - **Voice:** GETRENNTE Clips je Block (per-Request speaker_ref), Host-Alternierung logisch - IMMER News-Host 1 zuerst (1.5/SPEC 0). Statisches News-Intro (Jakobs Produktion, <onair>/imaging/) davor; alle Dauern in die Playout-Uhr.
-- **On air x:00:00-x:00:59:** Fall A (Songgrenze in der Minute) -> breaks-Queue am Songrand; Fall B -> news-Queue exakt um x:00:00 (Fade ~2 s), danach Resume an gemerkter Position oder Skip bei Rest <= 30 s / Programmwechsel (1.5).
+- **On air x:00:00-x:00:59:** EIN unteilbarer Block: Outro-Zeile der endenden Show (v2.1) -> News-Intro -> Block-Clips. Fall A (Songgrenze in der Minute) -> breaks-Queue am Songrand; Fall B -> news-Queue exakt um x:00:00 (Fade ~2 s), danach Resume an gemerkter Position oder Skip bei Rest <= 30 s / Programmwechsel (1.5). Die Uhr-Insertion deckt den ganzen Block ab (Resume: inkl. Song-Rest).
 - **Dedup-Regel:** dieselbe Story aus mehreren Quellen = eine Meldung, die relevantere/zeitnaehere Quelle gewinnt. Der Ledger merkt sich die Schlagzeilen der letzten Stunden (mit Host-Attribution), damit die :00-News nicht die :00-News von vor drei Stunden nacherzaehlen.
 
 ### 4.5 Podcast-Pipeline
@@ -356,7 +400,7 @@ Begründung (Beschluss 15.12.): drei Container statt einem, damit Director-Updat
 1. Podcast-Abos: welche 2-3 englischen Podcasts?
 2. Imaging: Stimm-Rohmaterial für die Promo-Voices (Jakob produziert) — Zeitbedarf abschätzen, bis dahin Imaging-Slots leer lassen (News-Intro/Programm-Intro-Clips laufen dann ohne, kein Fehler).
 3. Feinjustierung Ansagedichte nach ersten echten Sendertagen.
-4. On-Air-Verifikation M0.5.4: Liquidsoap-Freeze beim Resume (Song setzt exakt fort), music.skip waehrend der News, News x:00-x:01, Intro-Reihenfolge Host-Zeile -> Clip -> Song.
+4. On-Air-Verifikation v2.1 (M0.5.4-Checks gelten weiter): Liquidsoap-Freeze beim Resume (Song setzt exakt fort), music.skip waehrend der News, News x:00-x:01, Intro-Reihenfolge Host-Zeile -> Clip -> Song. NEU: Outro direkt vor den News im selben Block, Rolling-Abstaende >= 10 min zwischen Hostlines, 7-Min-Unterdrueckung vor dem Block, `directorctl slots` zeigt die Kette.
 
 ## 7. Build-Reihenfolge
 

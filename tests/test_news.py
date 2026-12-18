@@ -542,6 +542,12 @@ class TestNewsTick(unittest.TestCase):
         for call in mqpush.call_args_list:
             self.assertEqual(call.kwargs["queue_id"], "news")
         self.assertFalse(mskip.called)     # Song setzt fort
+        # Uhr-Insertion zaehlt den Rest MIT: alle Folgegrenzen waeren
+        # sonst um rest_s zu frueh (Rolling-Kette, Intro-Ziel, v2.1)
+        from src import clock as clockmod
+        ins = clockmod.load_insertions(self.env.state, DAY.isoformat())
+        self.assertEqual(len(ins), 1)
+        self.assertEqual(ins[0]["duration_s"], 40.0 + 2244.0)
 
     @mock.patch("time.sleep")
     @mock.patch("src.queue.skip_source")

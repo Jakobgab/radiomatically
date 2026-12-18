@@ -97,7 +97,7 @@ Write ONE short radio line for the next host break.
 
 Time on air: {context['time']}
 Show: {context['show']} ({context['daypart']})
-Just played, in this order: {_songs(context['past'])}
+Songs played since your last on-air line, in this order: {_songs(context['past'])}
 Coming up next: {_songs(context['upcoming'])}
 
 This is a backannounce break: name one of the songs that just played \
@@ -108,20 +108,42 @@ optionally bridge into what is coming next.
 
 Do not repeat any of the recently said lines."""
     if btype == "outro":
+        nb = context.get("news_block") or {}
+        if nb.get("song_continues"):
+            return f"""\
+Write ONE short radio line for the next host break.
+
+Time on air: {context['time']}
+Show: {context['show']} ({context['daypart']})
+Now playing (about to pause for the news): \
+{nb.get('interrupted_song') or _songs(context['past'])}
+
+This is the outro line RIGHT BEFORE the hourly news. The song that is
+playing right now is INTERRUPTED by the news and will CONTINUE right
+after the bulletin, exactly where it stopped. Give a quick time check,
+wrap up the hour, and lead into the news - and mention that the song
+comes right back after them. Do NOT say goodbye to the show, do NOT
+announce any other show.
+{gags}
+{context['ledger_digest']}
+
+Do not repeat any of the recently said lines."""
         if context.get("next_show"):
             return f"""\
 Write ONE short radio line for the next host break.
 
 Time on air: {context['time']}
 Show: {context['show']} ({context['daypart']})
+The song that just ended: {_songs(context['past'])}
 Opening the NEXT show: {_songs(context['upcoming'])}
 The next show: {context['next_show']}
 
-This is an outro break at a real show change: give a quick time \
-check and wrap up the current hour. Then hand over to the next show \
-by name and tease its first songs. The songs listed above ARE the \
-opening songs of that next show - present them as its start, NOT as \
-songs before it.
+This is the outro line right before the hourly news, at a real show
+change: the current song ends here and the news take over. Give a
+quick time check, wrap up the current show, then hand over to the
+news - and tease the next show by name and its opening songs. The
+songs listed above ARE the opening songs of that next show - present
+them as its start, NOT as songs before it.
 {gags}
 {context['ledger_digest']}
 
@@ -131,14 +153,14 @@ Write ONE short radio line for the next host break.
 
 Time on air: {context['time']}
 Show: {context['show']} ({context['daypart']})
+The song that just ended: {_songs(context['past'])}
 Coming up next: {_songs(context['upcoming'])}
 
-This is an outro break near the end of the hour, but the show \
-({context['show']}) CONTINUES after this break - there is NO show \
-change. Give a quick time check, wrap up the hour, and tease the \
-songs coming up next as part of the same show. Do NOT say goodbye \
-to the show, do NOT announce a handover, and do NOT mention any \
-other show.
+This is the outro line right before the hourly news: the current song
+ends here and the news take over. Give a quick time check, wrap up the
+hour, and lead into the news. The show ({context['show']}) CONTINUES
+after the news - do NOT say goodbye to the show, do NOT announce any
+other show; tease the songs coming up next as part of the same show.
 {gags}
 {context['ledger_digest']}
 

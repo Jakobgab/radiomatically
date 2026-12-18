@@ -1,23 +1,33 @@
 """Host-Break-Job v2 (Slot-Logik v2, M0.5.4, SPEC 1.5).
 
-Die komplette alte Minuten-Mechanik (Lead-6-Fenster, Push-Grace,
-Album-Deferral, Stacking-Guard) ist ENTFERNT (abgesegnt 18.12.2026).
+Die komplette alte Minuten-Mechanik (feste Planminuten :25/:57,
+Suchfenster, 10-Minuten-Cap, Lead-6-Fenster, Push-Grace, Album-
+Deferral, Stacking-Guard) ist ENTFERNT (abgesegnt 18.12.2026).
 An ihre Stelle tritt die Playout-Uhr (src/clock.py): Weil die
 Tages-Playlist deterministisch vorausberechenbar ist, wird fuer jeden
-Slot der TATSAECHLICHE Zeitpunkt exakt berechnet - die Songgrenze, die
-der Planzeit am naechsten liegt (Fenster +-1 Minute, spaeter gewinnt bei
-Gleichstand, nie spaeter als +10 Minuten, sonst entfaellt der Slot).
+Slot der TATSAECHLICHE Zeitpunkt exakt berechnet.
 
-Slots:
+Slots (Slot-Logik v2.1 "Rolling", Jakobs Entscheidung 18.12.2026):
 
   intro          am Anfang jedes Stunden-Slots, IMMER exakt nach den
-                 News (Anker = News-Ende; im Resume-Fall nach dem
+                 News (Anker = Block-Ende; im Resume-Fall nach dem
                  fortgesetzten Song). Reihenfolge on air: Host-Zeile ->
-                 statischer Programm-Intro-Clip -> Song (Jakobs
-                 Entscheidung 18.12.2026). Der Clip ertont auch bei
-                 Shows OHNE Host-Zeile (Autopilot), dann allein.
-  backannounce   Planminute voice.slots.backannounce (:25)
-  outro          Planminute voice.slots.outro (:57)
+                 statischer Programm-Intro-Clip -> Song. Der Clip
+                 ertont auch bei Shows OHNE Host-Zeile (Autopilot).
+  backannounce   ROLLING: keine Planminute. Nach der realen Ausspiel-
+                 zeit der letzten Sprech-Einheit muessen mindestens
+                 voice.min_gap_s (Default 10 min) vergehen, DANN die
+                 erste Songgrenze (Luecke) - dort laeuft die naechste
+                 Host-Zeile. Nach ihrem echten Abspielen gilt dieselbe
+                 Regel wieder. Unterdrueckung am Stunden-Ende: Wuerde
+                 der Outro+News-Block weniger als voice.outro_gap_s
+                 (Default 7 min) nach der Zeile kommen, entfaellt sie.
+  outro          Teil des untrennbaren Outro+News-Blocks am Stunden-
+                 Ende (x:00:00-x:00:59, 30-Sekunden-Regel): Outro-Zeile
+                 direkt vor den News, danach Song-Fortsetzung (im
+                 Resume-Fall) oder der naechste Song, DANN das Intro -
+                 sonst direkt das Intro. Die KI weiss, ob der Song
+                 weitergeht (Interrupt + Resume) oder endet (Rand).
 
   Dazu einmal je Sende-Tag der Programmanfang 02:00 (Overnight-Start,
   ohne News): der Clip an der ersten Grenze des neuen Tags.
@@ -51,13 +61,15 @@ from src import orchestrate, persona
 log = logging.getLogger("radiomatically.voice")
 
 BREAK_TYPES = ("intro", "backannounce", "outro")
-DEFAULT_SLOT_MINUTES = {"backannounce": 25, "outro": 57}
 DEFAULT_LEAD_MIN = 6
 DEFAULT_QUIET_HOURS = (23, 0, 1)
 DEFAULT_MAX_CHARS = 320
-DEFAULT_SLOT_WINDOW_S = 60.0
-DEFAULT_MAX_LATE_S = 600.0
+DEFAULT_MIN_GAP_S = 600.0      # Rolling: mind. 10 min zwischen Einheiten
+DEFAULT_OUTRO_GAP_S = 420.0    # Rolling: 7 min Mindest-Abstand zum Block
+NOMINAL_LINE_DUR_S = 8.0       # Kette-Prognose ohne gerenderte Dauer
 DEFAULT_PRE_PUSH_S = 60.0
+ROLLING_HORIZON_S = 180.0   # Insertions-Horizont der Kette: laengstens
+                           # Block (90 s) + Intro-Zeile + Clip nach Push
 MIN_CHARS = 40
 CLIP_MIN_S = 2.0
 CLIP_MAX_S = 45.0
@@ -71,24 +83,23 @@ RENDER_STALE_S = 900        # "rendering"-Marker aelter = erneut versuchen
 def voice_conf(station_cfg: dict | None) -> dict:
     """Voice-Einstellungen aus station.yaml mit Defaults (SPEC 4.7/1.5).
 
-    voice.slots: Planminuten der fixen Slots (intro sitzt am Stunden-
-    Anfang nach den News und hat keine Planminute mehr).
+    v2.1 "Rolling": es gibt keine Planminuten (voice.slots) und keine
+    Suchfenster (slot_window_s/max_late_min) mehr. Die Zwischen-Meldun-
+    gen rollen nach realer Ausspielzeit (min_gap_s), das Outro haengt
+    unteilbar vor den News (outro_gap_s = Unterdrueckungs-Abstand).
     """
     cfg = (station_cfg or {}).get("voice") or {}
-    slots = cfg.get("slots") or {}
     default_breaks = cfg.get("default_breaks") or list(BREAK_TYPES)
     lead_min = cfg.get("render_lead_min", DEFAULT_LEAD_MIN)
-    max_late_min = cfg.get("max_late_min", DEFAULT_MAX_LATE_S / 60)
     return {
-        "slots": {t: int(slots.get(t, m))
-                  for t, m in DEFAULT_SLOT_MINUTES.items()},
         "default_breaks": {t for t in BREAK_TYPES if t in default_breaks},
         "lead": int(lead_min) * 60,
         "max_chars": int(cfg.get("max_chars", DEFAULT_MAX_CHARS)),
         "quiet": set(int(h) for h in (cfg.get("quiet_hours")
                                       or DEFAULT_QUIET_HOURS)),
-        "window_s": float(cfg.get("slot_window_s", DEFAULT_SLOT_WINDOW_S)),
-        "max_late_s": float(max_late_min) * 60,
+        "min_gap_s": float(cfg.get("min_gap_s", DEFAULT_MIN_GAP_S)),
+        "outro_gap_s": float(cfg.get("outro_gap_s",
+                                      DEFAULT_OUTRO_GAP_S)),
         "pre_push_s": float(cfg.get("pre_push_s", DEFAULT_PRE_PUSH_S)),
         "program_intro_clip": str(cfg.get("program_intro_clip") or ""),
     }
@@ -173,7 +184,10 @@ def allowed_break_types(formats_cfg: dict | None, flat: list,
                          "erlaubt bleiben %s", fkey, breaks, sorted(out))
         return out
     if not fkey:
-        return {"outro"} if hour in conf["quiet"] \
+        # v2.1: Ohne aufloesbare Show gibt es nachts (quiet hours)
+        # NICHTS mehr - das alte Outro-Fallback entfiel mit dem
+        # Outro+News-Block (Outro ohne News existiert nicht).
+        return set() if hour in conf["quiet"] \
             else set(conf["default_breaks"])
     return set(conf["default_breaks"])
 
@@ -213,14 +227,24 @@ def context_for_break(flat: list, target: datetime, idx: int, btype: str,
                       host_id: str = "",
                       ledger_digest: str = "",
                       gags: list | None = None,
-                      program_start: bool = False) -> dict:
+                      program_start: bool = False,
+                      first_past_idx: int | None = None,
+                      news_block: dict | None = None) -> dict:
     """Prompt-Kontext fuer einen Slot an der Grenze nach Song idx.
 
     past/upcoming sind die Songs, die REAL davor/danach laufen (aus der
-    Playout-Uhr, nicht aus der Plan-Rechnung). next_show nur am echten
-    Fensterwechsel (M0.5.2c6-Lektion). program_start trifft nur auf
-    intro zu: True = Willkommensgruß, False = kurze Fortsetzungszeile
-    (KEINE neue Vorstellung, wenn das Programm nur weiterlaeuft).
+    Playout-Uhr, nicht aus der Plan-Rechnung). v2.1 Rolling:
+
+      first_past_idx  Backannounce: Songs SEIT der letzten Sprech-
+                      Einheit (nicht ein festes Fenster) - die KI weiss
+                      exakt, was seit ihrer letzten Zeile lief.
+      news_block      Outro: {'mode', 'resume', 'interrupted'} - die KI
+                      weiss, ob der Song nach den News FORTGESETZT wird
+                      (Interrupt + Resume) oder hier endet (Rand).
+
+    next_show nur am echten Fensterwechsel (M0.5.2c6-Lektion).
+    program_start trifft nur auf intro zu: True = Willkommensgruß,
+    False = kurze Fortsetzungszeile (KEINE neue Vorstellung).
     """
     target = orchestrate._vienna(target)
     win = show_after(flat, idx)
@@ -230,7 +254,12 @@ def context_for_break(flat: list, target: datetime, idx: int, btype: str,
         return [_song_line(flat[i][2]) for i in rng if 0 <= i < len(flat)]
 
     if btype == "backannounce":
-        past = songs(range(idx - 1, idx + 1))
+        # Rolling: alles seit der letzten Sprech-Einheit (max. 4,
+        # aelteste zuerst), begrenzt auf die laufende Show
+        lo = idx - 3
+        if first_past_idx is not None:
+            lo = max(min(first_past_idx, idx), idx - 3)
+        past = songs(range(lo, idx + 1))
         upcoming = songs(range(idx + 1, idx + 3))
     elif btype == "outro":
         past = songs([idx])
@@ -252,6 +281,7 @@ def context_for_break(flat: list, target: datetime, idx: int, btype: str,
         "upcoming": upcoming,
         "next_show": next_show,
         "program_start": bool(program_start),
+        "news_block": news_block or {},
         "host": host_id,
         "gags": list(gags or []),
         "ledger_digest": ledger_digest,
@@ -564,32 +594,39 @@ def _intro_target(news_marker: dict, clock) -> dict:
 
     Rueckgabe: {'case': 'after_news'|'after_resume'|'news_failed',
                 'at': datetime, 'idx': int} oder {'case': 'dropped'}.
+
+    v2.1: Der Anker ist das Ende des GESAMTEN Blocks (Outro-Zeile +
+    News), der Marker traegt outro_dur. Bei Interrupt MIT Resume wird
+    der unterbrochene Song erst zu Ende gespielt, DANN das Intro.
     """
     from src import clock as clockmod
     status = news_marker.get("status")
     news_at = datetime.fromisoformat(news_marker["target"])
     if status in ("failed", "skipped"):
-        # News entfallen: normale Slot-Regeln ab der vollen Stunde
-        slot = clockmod.host_slot(clock, news_at, earliest=news_at)
+        # Block entfaellt ganz (keine News, kein Outro): das Intro
+        # sitzt an der ersten Songgrenze ab der vollen Stunde (kein
+        # Suchfenster und kein Cap mehr, Rolling-Logik).
+        slot = clockmod.boundary_after(clock, news_at)
         if "dropped" in slot:
             return {"case": "dropped", "reason": slot["dropped"]}
         return {"case": "news_failed", "at": slot["at"],
                 "idx": slot["idx"]}
-    total = float(news_marker.get("total_dur") or 0.0)
-    news_end = news_at + timedelta(seconds=total)
+    total = float(news_marker.get("total_dur") or 0.0) \
+        + float(news_marker.get("outro_dur") or 0.0)
+    block_end = news_at + timedelta(seconds=total)
     idx = int(news_marker.get("idx") or 0)
     if news_marker.get("mode") == "boundary":
-        # Fall A: News am Songrand in der breaks-Queue, das Intro folgt
-        # in derselben Queue direkt dahinter (FIFO) - Ziel: nach den
-        # News. Die KI weiss: Programm laeuft weiter bzw. beginnt hier.
-        return {"case": "after_news", "at": news_end, "idx": idx}
-    # Fall B (Interrupt): Programmanfang -> Clips direkt nach den News;
-    # sonst: zunaechst der unterbrochene Song zu Ende, DANN das Intro.
+        # Fall A: Block am Songrand in der breaks-Queue, das Intro
+        # folgt in derselben Queue direkt dahinter (FIFO).
+        return {"case": "after_news", "at": block_end, "idx": idx}
+    # Fall B (Interrupt): Programmanfang -> Clips direkt nach dem
+    # Block; sonst: zunaechst der unterbrochene Song zu Ende, DANN
+    # das Intro.
     if news_marker.get("resume"):
         rest = float(news_marker.get("rest_s") or 0.0)
         return {"case": "after_resume",
-                "at": news_end + timedelta(seconds=rest), "idx": idx}
-    return {"case": "after_news", "at": news_end, "idx": idx}
+                "at": block_end + timedelta(seconds=rest), "idx": idx}
+    return {"case": "after_news", "at": block_end, "idx": idx}
 
 
 def _intro_push_due(marker: dict, news_marker: dict | None,
@@ -605,7 +642,8 @@ def _intro_push_due(marker: dict, news_marker: dict | None,
             return now >= target - timedelta(seconds=conf["pre_push_s"])
         return False
     news_at = datetime.fromisoformat(news_marker["target"])
-    total = float(news_marker.get("total_dur") or 0.0)
+    total = float(news_marker.get("total_dur") or 0.0) \
+        + float(news_marker.get("outro_dur") or 0.0)
     news_end = news_at + timedelta(seconds=total)
     if marker.get("case") == "after_resume":
         return now >= max(news_end,
@@ -651,6 +689,8 @@ def voice_tick(now: datetime, station_cfg: dict, state_dir: str,
     from src import schedule, truth as truthmod
     now = orchestrate._vienna(now)
     conf = voice_conf(station_cfg)
+    from src import news as newsmod
+    nconf = newsmod.news_conf(station_cfg)
     dispatch = dispatch or (lambda key, fn: fn())
 
     day = orchestrate.sende_day(now)
@@ -667,173 +707,467 @@ def voice_tick(now: datetime, station_cfg: dict, state_dir: str,
     day_iso = plan.get("date") or day.isoformat()
     hours = [now.hour, now.hour + 1]     # auch den naechsten Stunden-Slot
 
-    # --- 1) Pushes: alles Gerenderte, dessen Ziel-Fenster offen ist
-    for btype in BREAK_TYPES:
-        for h_abs in hours:
-            planned = _planned(day, h_abs, 0 if btype == "intro"
-                               else conf["slots"][btype])
-            marker = read_marker(state_dir, btype, planned)
-            if not (marker and marker.get("status") == "rendered"
-                    and not marker.get("pushed")):
+    # --- 1) Pushes: intro + rolling Backannounce. Das Outro pusht der
+    #     News-Block-Push mit (news.py, FIFO im selben Queue-Eintrag).
+    pushed_any = False
+    for h_abs in hours:
+        hour_dt = _planned(day, h_abs, 0)
+        marker = read_marker(state_dir, "intro", hour_dt)
+        if not (marker and marker.get("status") == "rendered"
+                and not marker.get("pushed")):
+            continue
+        target = datetime.fromisoformat(marker["target"])
+        due = _intro_push_due(marker,
+                              _news_marker_for(state_dir, hour_dt),
+                              now, conf)
+        late = now > target + timedelta(seconds=conf["lead"] + 600)
+        if due and not late:
+            if _push_marker("intro", hour_dt, marker, state_dir, day_iso,
+                            onair_dir, station_cfg, formats_cfg):
+                pushed_any = True
                 continue
-            target = datetime.fromisoformat(marker["target"])
-            if btype == "intro":
-                due = _intro_push_due(marker,
-                                      _news_marker_for(state_dir, planned),
-                                      now, conf)
-            else:
-                due = now >= target - timedelta(seconds=conf["pre_push_s"])
-            late = now > target + timedelta(seconds=conf["max_late_s"])
-            if due and not late:
-                if _push_marker(btype, planned, marker, state_dir, day_iso,
-                                 onair_dir, station_cfg, formats_cfg):
-                    continue
-            elif late:
-                marker["status"] = "skipped"
-                marker["reason"] = "Ziel +10 min ueberschritten"
-                write_marker(state_dir, btype, planned, marker)
-                log.info("Break %s %s verfallen: Ziel %s lag zurueck",
-                         btype, planned, target)
+        elif late:
+            marker["status"] = "skipped"
+            marker["reason"] = "Ziel-Fenster weit ueberschritten"
+            write_marker(state_dir, "intro", hour_dt, marker)
+            log.info("Intro %s verfallen: Ziel %s weit zurueck",
+                     hour_dt, target)
 
-    # --- 2) Slots planen/nachfuehren + Renders dispatchen
-    for btype in BREAK_TYPES:
-        for h_abs in hours:
-            hour_dt = _planned(day, h_abs, 0)
-            if btype == "intro":
-                planned = hour_dt
-                news_marker = _news_marker_for(state_dir, planned)
-                # Obergrenze bewusst +30 min: Im Resume-Fall liegt das
-                # Intro-Ziel (News-Ende + Restlaufzeit) hinter der
-                # Stunden-Grenze, der Render muss trotzdem dispatchbar
-                # bleiben (SPEC 1.5: Intro IMMER nach dem Song).
-                tbound = hour_dt + timedelta(seconds=1800)
-                if news_marker and news_marker.get("mode") == "interrupt" \
-                        and news_marker.get("resume"):
-                    tbound = (datetime.fromisoformat(
-                        news_marker["target"])
-                        + timedelta(seconds=float(
-                            news_marker.get("total_dur") or 0)
-                            + float(news_marker.get("rest_s") or 0)
-                            + 120))
-                if not (hour_dt - timedelta(seconds=conf["lead"] + 120)
-                        <= now <= tbound):
-                    continue
-                if news_marker is None:
-                    continue          # News rendern noch: Ziel unbekannt
-                _plan_intro(hour_dt, news_marker, clock, flat, conf,
-                             station_cfg, formats_cfg, state_dir,
-                             onair_dir, ledger, day_iso, now, dispatch)
-                continue
-            planned = _planned(day, h_abs, conf["slots"][btype])
-            if not (planned - timedelta(seconds=conf["lead"] + 120)
-                    <= now
-                    <= planned + timedelta(seconds=conf["max_late_s"])):
-                continue
-            _plan_fixed_slot(btype, planned, clock, flat, conf,
-                             station_cfg, formats_cfg, state_dir,
-                             onair_dir, ledger, day_iso, now, dispatch)
+    for m in _active_backannounce(state_dir, day_iso):
+        planned_dt = datetime.fromisoformat(m.get("slot") or
+                                            m.get("target"))
+        target = datetime.fromisoformat(m["target"])
+        if m.get("status") == "rendered":
+            if now >= target - timedelta(seconds=conf["pre_push_s"]):
+                if now <= target + timedelta(seconds=60):
+                    if _push_marker("backannounce", planned_dt, m,
+                                    state_dir, day_iso, onair_dir,
+                                    station_cfg, formats_cfg):
+                        pushed_any = True
+                else:
+                    m["status"] = "skipped"
+                    m["reason"] = "Ziel-Fenster verpasst"
+                    write_marker(state_dir, "backannounce", planned_dt, m)
+                    log.info("Rolling-Hostline %s verfallen: Ziel %s "
+                             "verpasst", planned_dt, target)
+        elif m.get("status") == "planned" and \
+                now > target + timedelta(seconds=conf["lead"] + 120):
+            # Render war nie faellig geworden (z. B. Director-Ausfall):
+            # Ziel ist alt, die Kette rechnet neu.
+            m["status"] = "skipped"
+            m["reason"] = "Render nicht mehr zeitgerecht"
+            write_marker(state_dir, "backannounce", planned_dt, m)
+
+    if pushed_any:
+        # Gerade gepushte Clips stehen (noch) nicht in der Tick-Uhr:
+        # neu bauen, sonst wuerde die Rolling-Kette an der gepushten
+        # Grenze sofort eine zweite Zeile planen.
+        clock = clockmod.build_clock(state_dir, plan, truth_state,
+                                     station_cfg)
+
+    # --- 2a) Intro planen (haengt an den News, wie bisher)
+    for h_abs in hours:
+        hour_dt = _planned(day, h_abs, 0)
+        planned = hour_dt
+        news_marker = _news_marker_for(state_dir, planned)
+        tbound = hour_dt + timedelta(seconds=1800)
+        if news_marker and news_marker.get("mode") == "interrupt" \
+                and news_marker.get("resume"):
+            tbound = (datetime.fromisoformat(
+                news_marker["target"])
+                + timedelta(seconds=float(
+                    news_marker.get("total_dur") or 0)
+                    + float(news_marker.get("outro_dur") or 0)
+                    + float(news_marker.get("rest_s") or 0)
+                    + 120))
+        if not (hour_dt - timedelta(seconds=conf["lead"] + 120)
+                <= now <= tbound):
+            continue
+        if news_marker is None:
+            continue          # News rendern noch: Ziel unbekannt
+        _plan_intro(hour_dt, news_marker, clock, flat, conf,
+                     station_cfg, formats_cfg, state_dir,
+                     onair_dir, ledger, day_iso, now, dispatch)
+        break
+
+    # --- 2b) Outro planen: Teil des Outro+News-Blocks der kommenden
+    #     News-Stunde (Marker-Slot = News-Stunde). Sobald der News-
+    #     Marker gerendert ist (~:50); gepusht wird vom News-Push.
+    for h_abs in hours:
+        hour_dt = _planned(day, h_abs, 0)
+        if hour_dt.hour not in nconf["hours"]:
+            continue
+        news_marker = _news_marker_for(state_dir, hour_dt)
+        if news_marker and news_marker.get("status") == "rendered":
+            _plan_outro(hour_dt, news_marker, clock, flat, conf,
+                        station_cfg, formats_cfg, state_dir,
+                        onair_dir, ledger, day_iso, now, dispatch)
+
+    # --- 2c) Rolling-Hostline (backannounce): min. min_gap_s nach der
+    #     letzten Sprech-Einheit, erste Luecke, 7-Min-Outro-Abstand.
+    _plan_rolling(clock, flat, conf, station_cfg, formats_cfg, state_dir,
+                  onair_dir, ledger, day_iso, now, dispatch, nconf)
 
     # --- 3) Programmanfang 02:00 (Overnight, ohne News)
     _day_start_tick(now, station_cfg, formats_cfg, state_dir, onair_dir,
                     ledger, conf, dispatch)
 
 
-def _plan_fixed_slot(btype: str, planned: datetime, clock, flat: list,
-                     conf: dict, station_cfg: dict, formats_cfg: dict | None,
-                     state_dir: str, onair_dir: str, ledger, day_iso: str,
-                     now: datetime, dispatch) -> None:
-    """Backannounce/Outro: Ziel berechnen, Marker nachfuehren, rendern."""
+def current_break_types(formats_cfg: dict | None, flat: list, idx: int,
+                       conf: dict, hour: int) -> set:
+    """Show-Politik des Fensters, das gerade LAEUFT (flat[idx]).
+
+    Fuer das Outro verabschiedet sich die ENDEDE Show (Jakobs v2.1) -
+    nicht die naechste; die normale allowed_break_types()-Kaskade
+    (show_after) gilt fuer intro/backannounce.
+    """
+    win = (flat[idx][3] or {}) if 0 <= idx < len(flat) else {}
+    fkey = win.get("format") or ""
+    fmt = ((formats_cfg or {}).get("formats") or {}).get(fkey) or {}
+    breaks = fmt.get("breaks")
+    if breaks is not None:
+        return {t for t in BREAK_TYPES if t in breaks}
+    if not fkey:
+        return set() if hour in conf["quiet"] \
+            else set(conf["default_breaks"])
+    return set(conf["default_breaks"])
+
+
+# ------------------------------------------------- Rolling-Kette (v2.1)
+
+def voice_units(clock) -> list[tuple]:
+    """Alle Sprech-Einheiten des Tages aus den Uhr-Insertionen,
+    aufsteigend: [(play_start, play_end, insertion)]. Die Insertion
+    nach Song k spielt an der Grenze end(k) - genau dort, wo die Uhr
+    sie auch ansetzt. MEHRERE Einheiten an derselben Grenze (Outro+
+    News-Block, dann Intro-Zeile, dann Programm-Clip) spielen
+    sequenziell: jede startet nach Dauer minus Crossfade der vorherigen
+    (dasselbe Modell wie _ins_shift, sonst wuerde die Kette die Intro-
+    Zeile ueberhoeren)."""
+    by_idx: dict[int, list] = {}
+    for ins in clock.insertions:
+        by_idx.setdefault(int(ins.get("after_idx", 0)), []).append(ins)
+    out = []
+    for idx, group in by_idx.items():
+        t = clock.end(idx)
+        for ins in group:
+            dur = max(float(ins.get("duration_s") or 0), 0.0)
+            out.append((t, t + timedelta(seconds=dur), ins))
+            t += timedelta(seconds=max(dur - clock.overlap, 0.0))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def last_unit(clock, not_after: datetime) -> tuple | None:
+    """(play_end, after_idx) der letzten Sprech-Einheit, die bis
+    `not_after` (inkl.) gestartet ist - Basis der Rolling-Kette.
+    Insertionen entstehen erst mit dem Push (pre_push_s vor dem Rand),
+    jede gepushte Einheit ist also echt bzw. unmittelbar imminent."""
+    from src import orchestrate as _o
+    not_after = _o._vienna(not_after)
+    last = None
+    for start, end, ins in voice_units(clock):
+        if start <= not_after:
+            last = (end, int(ins.get("after_idx", 0)))
+        else:
+            break
+    return last
+
+
+def next_outro_target(clock, nconf, from_t: datetime) -> datetime | None:
+    """Start des naechsten Outro+News-Blocks NACH from_t (None = kein
+    News-Block im Rest des Tages). Reine Uhr-Rechnung - der Marker
+    ist dafuer nicht noetig, die Unterdrueckungs-Regel braucht ihn
+    frueh (die Rolling-Kette plant lange vor dem Block)."""
+    from src import orchestrate as _o
+    from_t = _o._vienna(from_t)
+    day = from_t.date()
+    for h in range(from_t.hour, from_t.hour + 25):
+        hour_dt = _planned(day, h, 0)
+        if hour_dt < from_t:
+            continue
+        if hour_dt.hour not in nconf["hours"]:
+            continue
+        ns = clockmod_news_slot(clock, hour_dt)
+        if ns["at"] > from_t:
+            return ns["at"]
+    return None
+
+
+def pending_line_end(state_dir: str, day, now: datetime) -> \
+        datetime | None:
+    """Ende der letzten noch AUSSTEHENDEN Sprech-Einheit aus Markern
+    (News-Block + Outro, Stunden-Intro), soweit ihr Ziel in der Zukunft
+    liegt. Die Uhr-Insertion entsteht erst mit dem Push - bis dahin
+    haelt der Marker die geplante Ausspielzeit vor (Jakobs Regel: die
+    Kette misst sich an der REALen Ausspielung, auch wenn die Zeile
+    erst noch kommt, z. B. Intro nach Resume-Rest)."""
+    best = None
+    for h in (now.hour, now.hour + 1):
+        hour_dt = _planned(day, h, 0)
+        for btype in ("news", "intro"):
+            m = read_marker(state_dir, btype, hour_dt)
+            if not m or m.get("status") not in ("rendered", "pushed"):
+                continue
+            try:
+                t = orchestrate._vienna(datetime.fromisoformat(
+                    m.get("target") or ""))
+            except ValueError:
+                continue
+            if btype == "news":
+                dur = (float(m.get("total_dur") or 0)
+                       + float(m.get("outro_dur") or 0))
+                if m.get("resume"):
+                    dur += float(m.get("rest_s") or 0)  # Song-Rest
+            else:
+                dur = float(m.get("duration_s") or 0)
+            end = t + timedelta(seconds=dur)
+            if end > now and (best is None or end > best):
+                best = end
+    return best
+
+
+def clockmod_news_slot(clock, hour_dt: datetime) -> dict:
+    """news_slot ohne zirkulaeren Import (src.clock lazy)."""
     from src import clock as clockmod
-    marker = read_marker(state_dir, btype, planned)
-    if marker and marker.get("status") in ("rendered", "pushed", "skipped",
-                                           "failed"):
-        return
-    if _rendering_fresh(marker, now):
-        return
-    slot = clockmod.host_slot(clock, planned,
-                              window_s=conf["window_s"],
-                              max_late_s=conf["max_late_s"])
-    if "dropped" in slot:
-        if not marker:
-            write_marker(state_dir, btype, planned,
-                         {"status": "skipped", "type": btype,
-                          "slot": planned.isoformat(),
-                          "reason": slot["dropped"], "pushed": False})
-            log.info("Break %s %s entfaellt: %s", btype, planned,
-                     slot["dropped"])
-        return
-    target, idx = slot["at"], slot["idx"]
-    if not marker:
-        write_marker(state_dir, btype, planned,
-                     {"status": "planned", "type": btype,
-                      "slot": planned.isoformat(),
-                      "target": target.isoformat(), "idx": idx,
-                      "pushed": False})
-        marker = read_marker(state_dir, btype, planned)
-    elif marker["status"] == "planned":
-        old = datetime.fromisoformat(marker["target"])
-        if abs((old - target).total_seconds()) > 5:
-            marker["target"] = target.isoformat()
-            marker["idx"] = idx
-            write_marker(state_dir, btype, planned, marker)
-    if now < target - timedelta(seconds=conf["lead"]):
-        return                      # Render noch nicht faellig
+    return clockmod.news_slot(clock, hour_dt)
+
+
+def _active_backannounce(state_dir: str, day_iso: str) -> list[dict]:
+    """Aktive (nicht erledigte) Rolling-Marker des Sende-Tags.
+
+    Rolling-Ziele koennen wandern (Drift/Insertionen); statt eines
+    festen Keys adoptiert der Planner das eine aktive Marker-File im
+    Tages-Verzeichnis. Der Pfad ist nur Ablage, das echte Ziel steht
+    im Marker (slot/target)."""
+    d = os.path.join(state_dir, "voice", day_iso)
+    out = []
+    if not os.path.isdir(d):
+        return out
+    for name in sorted(os.listdir(d)):
+        if not name.endswith("_backannounce.json"):
+            continue
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as f:
+                m = json.load(f)
+        except (ValueError, OSError):
+            continue
+        if (m and m.get("status") in ("planned", "rendering", "rendered")
+                and not m.get("pushed")):
+            out.append(m)
+    return out
+
+
+def _plan_rolling(clock, flat, conf, station_cfg, formats_cfg, state_dir,
+                  onair_dir, ledger, day_iso: str, now: datetime,
+                  dispatch, nconf) -> None:
+    """Rolling-Hostline (backannounce): Ziel = erste Songgrenze nach
+    Ende der letzten Sprech-Einheit + min_gap_s. Unterdrueckt, wenn der
+    Outro+News-Block weniger als outro_gap_s danach kaeme. Genau EINE
+    aktive Zeile gleichzeitig (die naechste haengt an der Ausspielzeit
+    dieser - ihr Insertion liefert die echte Ende-Zeit)."""
+    from src import clock as clockmod
+    day = orchestrate.sende_day(now)
+    active = _active_backannounce(state_dir, day_iso)
+    if active:
+        m = active[0]
+        if m.get("status") in ("rendering", "rendered"):
+            if m.get("status") == "rendering" \
+                    and not _rendering_fresh(m, now):
+                # Director-Neustart mitten im Render: zurueck auf
+                # planned, der naechste Tick schickt neu losschicken.
+                m["status"] = "planned"
+                write_marker(state_dir, "backannounce",
+                             datetime.fromisoformat(m["slot"]
+                                                    or m["target"]), m)
+            return        # in Arbeit bzw. fertig: Push-Teil tut Rest
+        if m.get("status") != "planned":
+            return
+        # Geplante Zeile adoptieren: Render wird faellig, sobald der
+        # Lead erreicht ist (geplant war frueher moeglich, wenn die
+        # naechste Grenze noch fern lag - selbst heilen, Kette haelt).
+        target = datetime.fromisoformat(m["target"])
+        idx = int(m.get("idx") or 0)
+        if now < target - timedelta(seconds=conf["lead"]):
+            return
+    else:
+        lu = last_unit(clock, now + timedelta(seconds=ROLLING_HORIZON_S))
+        pend = pending_line_end(state_dir, day, now)
+        if pend is not None and (lu is None or pend > lu[0]):
+            last_end, _last_idx = pend, None
+        elif lu is not None:
+            last_end, _last_idx = lu
+        else:
+            last_end = None
+        t_min = (last_end + timedelta(seconds=conf["min_gap_s"])
+                 if last_end is not None else now)
+        t_min = max(t_min, now)
+        slot = clockmod.boundary_after(clock, t_min)
+        if slot.get("dropped"):
+            return
+        target, idx = slot["at"], slot["idx"]
+
+        # 7-Minuten-Regel: Outro-Block dicht dahinter -> Zeile entfaellt
+        outro_at = next_outro_target(clock, nconf, t_min)
+        if outro_at is not None and target > outro_at - timedelta(
+                seconds=conf["outro_gap_s"]):
+            log.debug("Rolling-Hostline bei %s unterdrueckt: Outro-Block "
+                      "%s < %d s Abstand", target, outro_at,
+                      int(conf["outro_gap_s"]))
+            return
+
+        # Show-Politik am Zielrand (die Show, die dort weiterlaeuft)
+        allowed = allowed_break_types(formats_cfg, flat, idx, conf,
+                                      target.hour)
+        if "backannounce" not in allowed:
+            return
+        marker = {"status": "planned", "type": "backannounce",
+                  "slot": target.isoformat(), "target": target.isoformat(),
+                  "idx": idx, "pushed": False}
+        write_marker(state_dir, "backannounce", target, marker)
+        if now < target - timedelta(seconds=conf["lead"]):
+            return                      # Render noch nicht faellig
+
+    # ---- Render-Teil (frisch geplant oder adoptiert): Kontext JETZT
+    # bauen - Ledger-Digest und Gags koennen seit der Planung wachsen.
     win = show_after(flat, idx)
-    allowed = allowed_break_types(formats_cfg, flat, idx, conf,
-                                  planned.hour)
-    if btype not in allowed:
-        if marker["status"] == "planned":
-            marker["status"] = "skipped"
-            marker["reason"] = "Show-Politik schliesst den Typ aus"
-            write_marker(state_dir, btype, planned, marker)
-            log.info("Break %s %s von der Show-Politik ausgeschlossen",
-                     btype, planned)
-        return
     host_id = resolve_host(station_cfg, formats_cfg,
-                           win.get("format", ""), btype)
+                           win.get("format", ""), "backannounce")
     show_key = win.get("key", "")
     gags = usable_gags(ledger, station_cfg, host_id, show_key, day_iso)
-    ctx = context_for_break(flat, target, idx, btype,
+    # Songs seit der letzten Sprech-Einheit: die KI weiss exakt, was
+    # seit ihrer letzten Zeile lief (Jakobs Anforderung 18.12.2026)
+    lu = last_unit(clock, now + timedelta(seconds=ROLLING_HORIZON_S))
+    first_past = (lu[1] + 1) if lu is not None else None
+    ctx = context_for_break(flat, target, idx, "backannounce",
                             host_id=host_id,
                             ledger_digest=ledger.digest(host=host_id),
-                            gags=gags)
+                            gags=gags, first_past_idx=first_past)
     ctx["station_name"] = persona.speakable_station_name(station_cfg)
-    marker["status"] = "rendering"
-    marker["dispatched_at"] = now.isoformat()
-    write_marker(state_dir, btype, planned, marker)
+
+    marker = {"status": "rendering", "type": "backannounce",
+              "slot": target.isoformat(), "target": target.isoformat(),
+              "idx": idx, "pushed": False,
+              "dispatched_at": now.isoformat()}
+    write_marker(state_dir, "backannounce", target, marker)
 
     def job():
         recent = ledger.recent_lines(12)
         try:
-            m = render_break(btype, planned, target, ctx, recent, ledger,
-                             state_dir, onair_dir,
+            m = render_break("backannounce", target, target, ctx,
+                             recent, ledger, state_dir, onair_dir,
                              speaker_ref=speaker_ref_for(station_cfg,
-                                                          host_id))
-        except Exception as exc:  # noqa: BLE001 - Marker bleibt am
-            # "rendering" haengen? Nein: Status zurueck auf planned, der
-            # naechste Tick versucht erneut (alte Lead-Semantik).
-            log.warning("Render %s %s fehlgeschlagen (%s), retry",
-                        btype, planned, exc)
-            m0 = read_marker(state_dir, btype, planned)
+                                                        host_id))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Render backannounce %s fehlgeschlagen (%s), "
+                        "retry", target, exc)
+            m0 = read_marker(state_dir, "backannounce", target)
             if m0 and m0.get("status") == "rendering":
                 m0["status"] = "planned"
-                write_marker(state_dir, btype, planned, m0)
+                write_marker(state_dir, "backannounce", target, m0)
             return
         if m is None:
-            write_marker(state_dir, btype, planned,
-                         {"status": "failed", "type": btype,
-                          "slot": planned.isoformat(),
+            write_marker(state_dir, "backannounce", target,
+                         {"status": "failed", "type": "backannounce",
+                          "slot": target.isoformat(),
                           "target": target.isoformat(),
                           "pushed": False})
             return
-        # idx (Songgrenze) aus der Planung mitnehmen: _push_marker
-        # insertiert die Uhr genau dort (render_break kennt ihn nicht).
         m["idx"] = idx
         detect_gags(ledger, station_cfg, host_id, m["text"], show_key,
                     day_iso)
-        write_marker(state_dir, btype, planned, m)
+        write_marker(state_dir, "backannounce", target, m)
 
-    dispatch(f"{day_iso}:{planned.strftime('%H%M')}:{btype}", job)
+    dispatch(f"{day_iso}:{target.strftime('%H%M')}:backannounce", job)
+
+
+def _plan_outro(news_hour_dt: datetime, news_marker: dict, clock, flat,
+                conf, station_cfg, formats_cfg, state_dir, onair_dir,
+                ledger, day_iso: str, now: datetime, dispatch) -> None:
+    """Outro-Zeile des untrennbaren Outro+News-Blocks: Ziel = Block-
+    Start (News-Target), Host = die ENDEDE Show. Gepusht wird sie vom
+    News-Block-Push (news.py, FIFO: Outro -> News-Intro -> Bloecke),
+    die Insertion deckt den GESAMTEN Block ab. Die KI weiss ueber
+    news_block, ob der Song nach den News fortgesetzt wird."""
+    btype = "outro"
+    marker = read_marker(state_dir, btype, news_hour_dt)
+    if marker and marker.get("status") in ("rendered", "pushed",
+                                           "skipped", "failed"):
+        return
+    if _rendering_fresh(marker, now):
+        return
+    if news_marker.get("status") not in ("rendered", "pushed"):
+        return          # Block noch nicht entschieden: kein Outro-Ziel
+    target = datetime.fromisoformat(news_marker["target"])
+    idx = int(news_marker.get("idx") or 0)
+    hour = news_hour_dt.hour
+    allowed = current_break_types(formats_cfg, flat, idx, conf, hour)
+    if "outro" not in allowed:
+        if not marker:
+            write_marker(state_dir, btype, news_hour_dt,
+                        {"status": "skipped", "type": btype,
+                         "slot": news_hour_dt.isoformat(),
+                         "reason": "Show-Politik schliesst das Outro aus",
+                         "pushed": False})
+            log.info("Outro %s entfaellt: Show-Politik", news_hour_dt)
+        return
+    win = (flat[idx][3] or {}) if 0 <= idx < len(flat) else \
+        show_after(flat, idx)
+    host_id = resolve_host(station_cfg, formats_cfg,
+                           win.get("format", ""), btype)
+    show_key = win.get("key", "")
+    gags = usable_gags(ledger, station_cfg, host_id, show_key, day_iso)
+    interrupted = (news_marker.get("mode") == "interrupt")
+    news_block = {"mode": news_marker.get("mode"),
+                  "resume": bool(news_marker.get("resume")),
+                  "song_continues": bool(interrupted
+                                         and news_marker.get("resume")),
+                  "interrupted_song": (_song_line(flat[idx][2])
+                                      if interrupted
+                                      and 0 <= idx < len(flat) else "")}
+    ctx = context_for_break(flat, target, idx, btype,
+                            host_id=host_id,
+                            ledger_digest=ledger.digest(host=host_id),
+                            gags=gags, news_block=news_block)
+    ctx["station_name"] = persona.speakable_station_name(station_cfg)
+    if not marker:
+        marker = {"status": "planned", "type": btype,
+                  "slot": news_hour_dt.isoformat(),
+                  "target": target.isoformat(), "idx": idx,
+                  "pushed": False}
+        write_marker(state_dir, btype, news_hour_dt, marker)
+    marker["status"] = "rendering"
+    marker["dispatched_at"] = now.isoformat()
+    write_marker(state_dir, btype, news_hour_dt, marker)
+
+    def job():
+        recent = ledger.recent_lines(12)
+        try:
+            m = render_break(btype, news_hour_dt, target, ctx, recent,
+                             ledger, state_dir, onair_dir,
+                             speaker_ref=speaker_ref_for(station_cfg,
+                                                          host_id))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Render outro %s fehlgeschlagen (%s), retry",
+                        news_hour_dt, exc)
+            m0 = read_marker(state_dir, btype, news_hour_dt)
+            if m0 and m0.get("status") == "rendering":
+                m0["status"] = "planned"
+                write_marker(state_dir, btype, news_hour_dt, m0)
+            return
+        if m is None:
+            write_marker(state_dir, btype, news_hour_dt,
+                         {"status": "failed", "type": btype,
+                          "slot": news_hour_dt.isoformat(),
+                          "target": target.isoformat(),
+                          "pushed": False})
+            return
+        m["idx"] = idx
+        detect_gags(ledger, station_cfg, host_id, m["text"], show_key,
+                    day_iso)
+        write_marker(state_dir, btype, news_hour_dt, m)
+
+    dispatch(f"{day_iso}:{news_hour_dt.strftime('%H%M')}:outro", job)
 
 
 def _plan_intro(hour_dt: datetime, news_marker: dict, clock, flat: list,

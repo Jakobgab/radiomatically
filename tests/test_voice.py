@@ -139,23 +139,24 @@ def fake_render(btype, planned, target, ctx, recent, ledger, state_dir,
 # ------------------------------------------------------------- Konfig/Hosts
 
 class TestVoiceConf(unittest.TestCase):
-    def test_defaults_v2(self):
+    def test_defaults_v21(self):
         conf = voice.voice_conf(None)
-        self.assertEqual(conf["slots"], {"backannounce": 25, "outro": 57})
-        self.assertEqual(conf["window_s"], 60.0)
-        self.assertEqual(conf["max_late_s"], 600.0)
+        self.assertEqual(conf["min_gap_s"], 600.0)
+        self.assertEqual(conf["outro_gap_s"], 420.0)
         self.assertEqual(conf["pre_push_s"], 60.0)
         self.assertEqual(conf["program_intro_clip"], "")
         self.assertEqual(conf["default_breaks"],
                          {"intro", "backannounce", "outro"})
+        self.assertNotIn("slots", conf)      # v2.1: keine Planminuten
+        self.assertNotIn("window_s", conf)  # kein Suchfenster
+        self.assertNotIn("max_late_s", conf)  # kein Cap
 
     def test_station_override(self):
         conf = voice.voice_conf({
-            "voice": {"slots": {"backannounce": 30}, "max_late_min": 5,
+            "voice": {"min_gap_s": 480, "outro_gap_s": 300,
                       "program_intro_clip": "clip.mp3"}})
-        self.assertEqual(conf["slots"]["backannounce"], 30)
-        self.assertEqual(conf["slots"]["outro"], 57)
-        self.assertEqual(conf["max_late_s"], 300.0)
+        self.assertEqual(conf["min_gap_s"], 480.0)
+        self.assertEqual(conf["outro_gap_s"], 300.0)
         self.assertEqual(conf["program_intro_clip"], "clip.mp3")
 
 
@@ -283,9 +284,10 @@ class TestKontext(unittest.TestCase):
         flat2 = orchestrate._flatten(fake_plan(fmt="autopilot"))
         self.assertEqual(voice.allowed_break_types(
             fmt, flat2, 0, conf, 14), set())
-        # ohne Show: Quiet-Hours-Fallback, sonst Default
+        # ohne Show: nachts NICHTS (v2.1: das alte Outro-Fallback
+        # entfiel, ein Outro ohne News existiert nicht), sonst Default
         self.assertEqual(voice.allowed_break_types(None, [], 0, conf, 23),
-                         {"outro"})
+                         set())
         self.assertEqual(voice.allowed_break_types(None, [], 0, conf, 14),
                          {"intro", "backannounce", "outro"})
 
@@ -441,12 +443,15 @@ class TestIntroTarget(unittest.TestCase):
         self.assertEqual(t["at"], dt(15, 0, 45))
 
     def test_news_entfallen_slot_regeln(self):
-        # News entfallen -> normale Slot-Regeln ab der vollen Stunde.
-        # Hier: naechste Grenze (15:37:24) hinter der 10-Min-Cap -> dropped
+        # News entfallen -> erste Songgrenze ab der vollen Stunde
+        # (Rolling-Logik: kein Suchfenster, kein Cap mehr).
         t = voice._intro_target({"status": "failed", "target":
                                  dt(15, 0).isoformat()}, self.clock)
-        self.assertEqual(t["case"], "dropped")
-        # Variante: Grenze 15:04:04 innerhalb des Caps -> news_failed
+        self.assertEqual(t["case"], "news_failed")
+        # Grenzen: 14:57:00, dann 15:37:24 -> erstere ist vorbei
+        self.assertEqual(t["at"], dt(15, 37, 24))
+        self.assertEqual(t["idx"], 3)
+        # Variante: naechste Grenze kurz nach der Stunde
         songs2 = list(SONGS)
         songs2[3] = song("Eagles", "Take It Easy", 400.0)
         flat2 = orchestrate._flatten(fake_plan(songs=songs2))
@@ -522,69 +527,243 @@ class TestIntroPushDue(unittest.TestCase):
 
 # --------------------------------------------------------------- Tick-Fluss
 
-class TestVoiceTickFixedSlots(unittest.TestCase):
-    """Backannounce :25 und Outro :57 auf der Playout-Uhr."""
+# 24 Songs a 180 s: Grenzen bei 172-Socond-Abstand, 14:02:52, 14:05:44,
+# ... News-Stunde 15: Grenze 15:00:12 liegt in der Grace-Minute (Fall A).
+def songs_roll(n=24, dur=180.0):
+    return [{"artist": f"Artist {i:02d}", "title": f"Song {i:02d}",
+             "duration_s": dur} for i in range(n)]
+
+
+class TestVoiceTickRolling(unittest.TestCase):
+    """v2.1 Rolling-Kette: min. 10 min ab echter Ausspielzeit, erste
+    Luecke, 7-Min-Abstand zum Outro+News-Block, Adoption, Push-Fenster."""
 
     def setUp(self):
-        self.env = TickEnv()
+        self.env = TickEnv(plan=fake_plan(songs=songs_roll()))
         self.addCleanup(self.env.close)
 
     @mock.patch("src.voice.program_clip_for",
                 return_value=("/onair/imaging/clip.mp3", 6.0))
     @mock.patch("src.voice.push_break")
     @mock.patch("src.voice.render_break", side_effect=fake_render)
-    def test_plan_render_push(self, mrend, mpush, mclip):
-        # 1) Planung: Grenze 14:25:00 exakt -> Ziel dort, Marker planned
-        self.env.tick(dt(14, 20))
-        m = self.env.marker("backannounce", dt(14, 25))
-        self.assertEqual(m["status"], "rendered")   # Lead 6 min: sofort
-        self.assertEqual(m["target"], dt(14, 25).isoformat())
-        self.assertEqual(m["idx"], 1)
+    def test_kette_plan_adopt_render_push(self, mrend, mpush, mclip):
+        # 1) Erste Zeile: keine Sprech-Einheit im Tag -> t_min = now;
+        #    erste Grenze 14:02:52 (idx 0). Lead 6 min reicht -> sofort
+        #    rendering (inline dispatch) -> rendered.
+        self.env.tick(dt(14, 1))
+        m = self.env.marker("backannounce", dt(14, 2, 52))
+        self.assertEqual(m["status"], "rendered")
+        self.assertEqual(m["target"], dt(14, 2, 52).isoformat())
+        self.assertEqual(m["idx"], 0)
         self.assertEqual(m["host"], "marlow")
         self.assertFalse(mpush.called)
         # 2) Push-Fenster ab Ziel - 60 s
-        self.env.tick(dt(14, 24))
-        m = self.env.marker("backannounce", dt(14, 25))
+        self.env.tick(dt(14, 2))
+        m = self.env.marker("backannounce", dt(14, 2, 52))
         self.assertEqual(m["status"], "pushed")
         mpush.assert_called_once()
-        args, _ = mpush.call_args
-        self.assertIn("/onair/voice/", args[0]["clip"])
-        # 3) Uhr-Insertion: Dauer minus Overlap verschiebt Danachliegendes
         ins = clock.load_insertions(self.env.state, DAY.isoformat())
-        keys = [i["key"] for i in ins]
-        self.assertIn("2027-01-15T14:25_backannounce", keys)
-        back = [i for i in ins if i["key"] == "2027-01-15T14:25_backannounce"][0]
-        self.assertEqual(back["after_idx"], 1)
-        self.assertEqual(back["duration_s"], 12.0)
-        # 4) Idempotenz: nochmal ticken aendert nichts
-        self.env.tick(dt(14, 24, 30))
-        self.assertEqual(mpush.call_count, 1)
-
-    @mock.patch("src.voice.program_clip_for",
-                return_value=("/onair/imaging/clip.mp3", 6.0))
-    @mock.patch("src.voice.push_break")
-    @mock.patch("src.voice.render_break", side_effect=fake_render)
-    def test_outro_am_echten_fensterrand(self, mrend, mpush, mclip):
-        # Outro :57: Grenze 14:57:32 im Fenster
-        self.env.tick(dt(14, 53))
-        self.env.tick(dt(14, 57))
-        m = self.env.marker("outro", dt(14, 57))
+        self.assertEqual(len(ins), 1)
+        self.assertEqual(ins[0]["key"], "2027-01-15T14:02_backannounce")
+        self.assertEqual(ins[0]["after_idx"], 0)
+        self.assertEqual(ins[0]["duration_s"], 12.0)
+        # 3) Kette: echte Ausspielzeit 14:02:52-14:03:04 + 10 min =
+        #    14:13:04; Insertion verschiebt spaetere Grenzen um 4 s ->
+        #    erste Luecke danach 14:14:24 (idx 4). Der Push-Tick baut
+        #    die Uhr NEU (sonst plaene die Kette an derselben Grenze
+        #    sofort eine zweite Zeile) und plant sie direkt mit.
+        m = self.env.marker("backannounce", dt(14, 14, 24))
+        self.assertEqual(m["status"], "planned")
+        self.assertEqual(m["idx"], 4)
+        self.assertEqual(mrend.call_count, 1)
+        self.env.tick(dt(14, 3, 30))
+        m = self.env.marker("backannounce", dt(14, 14, 24))
+        self.assertEqual(m["status"], "planned")
+        # 4) Adoption: aktiver planned-Marker wird gerendert, sobald
+        #    der Lead erreicht ist (kein zweiter Planner-Lauf noetig).
+        self.env.tick(dt(14, 9))
+        m = self.env.marker("backannounce", dt(14, 14, 24))
+        self.assertEqual(m["status"], "rendered")
+        self.assertEqual(mrend.call_count, 2)
+        # 5) Push der zweiten Zeile
+        self.env.tick(dt(14, 13, 30))
+        m = self.env.marker("backannounce", dt(14, 14, 24))
         self.assertEqual(m["status"], "pushed")
-        self.assertEqual(m["target"], dt(14, 57, 0).isoformat())
+        self.assertEqual(mpush.call_count, 2)
+        ins = clock.load_insertions(self.env.state, DAY.isoformat())
+        self.assertEqual([i["key"] for i in ins],
+                         ["2027-01-15T14:02_backannounce",
+                          "2027-01-15T14:14_backannounce"])
+        # 6) Idempotenz: kein dritter Render/Push; die Kette plant die
+        #    naechste Zeile erst nach 10 min ab 14:14:36 vor.
+        self.env.tick(dt(14, 13, 40))
+        self.assertEqual(mrend.call_count, 2)
+        self.assertEqual(mpush.call_count, 2)
+        m3 = self.env.marker("backannounce", dt(14, 25, 56))
+        self.assertEqual(m3["status"], "planned")
 
     @mock.patch("src.voice.program_clip_for",
                 return_value=("/onair/imaging/clip.mp3", 6.0))
     @mock.patch("src.voice.push_break")
     @mock.patch("src.voice.render_break", side_effect=fake_render)
-    def test_slot_entfaellt_hinter_cap(self, mrend, mpush, mclip):
-        # Grenze 15:37:24 vs. Planzeit 14:57? Nein - hier: 15:25-Backan-
-        # nounce: erste Grenze danach 15:37:24 liegt hinter +10 min -> ent-
-        # faellt komplett ( skipped-Marker, kein Render, kein Push)
-        self.env.tick(dt(15, 20))
-        self.env.tick(dt(15, 30))
-        m = self.env.marker("backannounce", dt(15, 25))
-        self.assertEqual(m["status"], "skipped")
+    def test_suppression_vor_outro_block(self, mrend, mpush, mclip):
+        # 7-Minuten-Regel: erste Luecke ab 14:52 ist 14:54:28, nur
+        # 5:44 vor dem Outro+News-Block (15:00:12) -> entfaellt komplett
+        # (kein Marker, kein Render).
+        self.env.tick(dt(14, 52))
+        d = os.path.join(self.env.state, "voice", DAY.isoformat())
+        self.assertFalse(os.path.isdir(d) and any(
+            n.endswith("_backannounce.json") for n in os.listdir(d)))
         self.assertFalse(mrend.called or mpush.called)
+        # Kontrast: ab 14:50 ist die erste Luecke 14:51:36, 8:36 vor
+        # dem Block -> Zeile laeuft (Lead reicht -> gleich gerendert)
+        self.env.tick(dt(14, 50))
+        m = self.env.marker("backannounce", dt(14, 51, 36))
+        self.assertEqual(m["status"], "rendered")
+
+    @mock.patch("src.voice.program_clip_for",
+                return_value=("/onair/imaging/clip.mp3", 6.0))
+    @mock.patch("src.voice.push_break")
+    @mock.patch("src.voice.render_break", side_effect=fake_render)
+    def test_push_fenster_verpasst(self, mrend, mpush, mclip):
+        # Gerenderte Zeile, deren Ziel weit zurueckliegt: verfallen.
+        voice.write_marker(self.env.state, "backannounce", dt(14, 20), {
+            "status": "rendered", "type": "backannounce",
+            "slot": dt(14, 20).isoformat(), "target": dt(14, 20).isoformat(),
+            "idx": 2, "pushed": False})
+        self.env.tick(dt(14, 25))
+        m = self.env.marker("backannounce", dt(14, 20))
+        self.assertEqual(m["status"], "skipped")
+        self.assertEqual(m["reason"], "Ziel-Fenster verpasst")
+        self.assertFalse(mpush.called)
+
+    @mock.patch("src.voice.program_clip_for",
+                return_value=("/onair/imaging/clip.mp3", 6.0))
+    @mock.patch("src.voice.push_break")
+    @mock.patch("src.voice.render_break", side_effect=fake_render)
+    def test_planned_stale_render_nachgeholt(self, mrend, mpush, mclip):
+        # Geplante Zeile, deren Ziel + Lead + 2 min vorbei ist (z. B.
+        # Director-Ausfall): Marker verfaellt, die Kette rechnet neu.
+        voice.write_marker(self.env.state, "backannounce", dt(14, 20), {
+            "status": "planned", "type": "backannounce",
+            "slot": dt(14, 20).isoformat(), "target": dt(14, 20).isoformat(),
+            "idx": 2, "pushed": False})
+        self.env.tick(dt(14, 29))
+        m = self.env.marker("backannounce", dt(14, 20))
+        self.assertEqual(m["status"], "skipped")
+        self.assertIn("zeitgerecht", m["reason"])
+
+    @mock.patch("src.voice.program_clip_for",
+                return_value=("/onair/imaging/clip.mp3", 6.0))
+    @mock.patch("src.voice.push_break")
+    @mock.patch("src.voice.render_break", side_effect=fake_render)
+    def test_haengendes_rendering_wird_planned(self, mrend, mpush, mclip):
+        # "rendering" aelter als 15 min (Absturz im Render): zurueck
+        # auf planned, der naechste Tick rendert erneut.
+        voice.write_marker(self.env.state, "backannounce", dt(14, 20), {
+            "status": "rendering", "type": "backannounce",
+            "slot": dt(14, 20).isoformat(), "target": dt(14, 20).isoformat(),
+            "idx": 2, "pushed": False,
+            "dispatched_at": dt(14, 0).isoformat()})
+        self.env.tick(dt(14, 16))          # 16 min > 15 min Stale-Grenze
+        m = self.env.marker("backannounce", dt(14, 20))
+        self.assertEqual(m["status"], "planned")
+        self.assertEqual(mrend.call_count, 0)
+        self.env.tick(dt(14, 17))
+        m = self.env.marker("backannounce", dt(14, 20))
+        self.assertEqual(m["status"], "rendered")
+        self.assertEqual(mrend.call_count, 1)
+
+    @mock.patch("src.voice.program_clip_for",
+                return_value=("/onair/imaging/clip.mp3", 6.0))
+    @mock.patch("src.voice.push_break")
+    @mock.patch("src.voice.render_break", side_effect=fake_render)
+    def test_show_ohne_backannounce(self, mrend, mpush, mclip):
+        # Show-Politik am Zielrand schliesst die Zeile aus.
+        self.env.formats = {"formats": {"drive": {"name": "The Afternoon",
+                                                  "breaks": ["intro"]}}}
+        self.env.tick(dt(14, 1))
+        d = os.path.join(self.env.state, "voice", DAY.isoformat())
+        self.assertFalse(os.path.isdir(d) and any(
+            n.endswith("_backannounce.json") for n in os.listdir(d)))
+        self.assertFalse(mrend.called)
+
+
+class TestVoiceTickOutro(unittest.TestCase):
+    """Outro haengt unteilbar vor den News (v2.1): der Planner läuft,
+    sobald der News-Marker gerendert ist; gepusht wird vom News-Push."""
+
+    def setUp(self):
+        self.env = TickEnv(plan=fake_plan(songs=songs_roll()))
+        self.addCleanup(self.env.close)
+
+    @mock.patch("src.voice.program_clip_for",
+                return_value=("/onair/imaging/clip.mp3", 6.0))
+    @mock.patch("src.voice.push_break")
+    @mock.patch("src.voice.render_break", side_effect=fake_render)
+    def test_outro_am_songrand_geplant(self, mrend, mpush, mclip):
+        # News 15:00 Fall A (Grenze 15:00:12 in der Grace-Minute):
+        # Outro-Ziel = Block-Start, Host = endende Show, KI weiss, dass
+        # der Song endet (kein resume).
+        self.env.write_news(status="rendered", slot=dt(15, 0),
+                            target=dt(15, 0, 12), mode="boundary",
+                            idx=20, total_dur=45.0)
+        self.env.tick(dt(14, 59))
+        m = self.env.marker("outro", dt(15, 0))
+        self.assertEqual(m["status"], "rendered")
+        self.assertEqual(m["target"], dt(15, 0, 12).isoformat())
+        self.assertEqual(m["idx"], 20)
+        self.assertEqual(m["host"], "marlow")
+
+    @mock.patch("src.voice.program_clip_for",
+                return_value=("/onair/imaging/clip.mp3", 6.0))
+    @mock.patch("src.voice.push_break")
+    @mock.patch("src.voice.render_break", side_effect=fake_render)
+    def test_outro_interrupt_resume_kontext(self, mrend, mpush, mclip):
+        # Fall B mit Resume: die KI weiss, dass der unterbrochene Song
+        # nach den News weiterläuft (song_continues).
+        self.env.write_news(status="rendered", slot=dt(15, 0),
+                            target=dt(15, 0), mode="interrupt", idx=20,
+                            rest_s=90.0, resume=True, total_dur=45.0)
+        self.env.tick(dt(14, 59))
+        m = self.env.marker("outro", dt(15, 0))
+        self.assertEqual(m["status"], "rendered")
+        ctx_host = m["host"]
+        self.assertEqual(ctx_host, "marlow")
+        args, _ = mrend.call_args
+        ctx = args[3]
+        self.assertEqual(ctx["news_block"]["mode"], "interrupt")
+        self.assertTrue(ctx["news_block"]["resume"])
+        self.assertTrue(ctx["news_block"]["song_continues"])
+        self.assertEqual(ctx["news_block"]["interrupted_song"],
+                         "Artist 20 - Song 20")
+
+    @mock.patch("src.voice.program_clip_for",
+                return_value=("/onair/imaging/clip.mp3", 6.0))
+    @mock.patch("src.voice.push_break")
+    @mock.patch("src.voice.render_break", side_effect=fake_render)
+    def test_outro_show_politik_schliesst_aus(self, mrend, mpush, mclip):
+        self.env.formats = {"formats": {"drive": {"name": "The Afternoon",
+                                                  "breaks": ["intro"]}}}
+        self.env.write_news(status="rendered", slot=dt(15, 0),
+                            target=dt(15, 0, 12), mode="boundary",
+                            idx=20, total_dur=45.0)
+        self.env.tick(dt(14, 59))
+        m = self.env.marker("outro", dt(15, 0))
+        self.assertEqual(m["status"], "skipped")
+        self.assertIn("Show-Politik", m["reason"])
+
+    @mock.patch("src.voice.program_clip_for",
+                return_value=("/onair/imaging/clip.mp3", 6.0))
+    @mock.patch("src.voice.push_break")
+    @mock.patch("src.voice.render_break", side_effect=fake_render)
+    def test_outro_nur_mit_entschiedenen_news(self, mrend, mpush, mclip):
+        # News-Marker noch im Render: kein Outro-Ziel, nichts geplant.
+        self.env.write_news(status="rendering", slot=dt(15, 0),
+                            target=dt(15, 0), mode="boundary", idx=20)
+        self.env.tick(dt(14, 59))
+        self.assertIsNone(self.env.marker("outro", dt(15, 0)))
+        self.assertFalse(mrend.called)
 
 
 class TestVoiceTickIntro(unittest.TestCase):

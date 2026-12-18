@@ -323,12 +323,27 @@ class TestKontext(unittest.TestCase):
         self.assertTrue(ok, why)
 
     def test_context_backannounce_past(self):
+        # v2.1 Rolling: backannounce zeigt die Songs SEIT der letzten
+        # Sprech-Einheit (first_past_idx), ohne Angabe max. 4 aelteste
+        # zuerst - die KI weiss exakt, was seit ihrer letzten Zeile lief.
         flat = orchestrate._flatten(self.plan)
         slot = dt(6, 20) + timedelta(minutes=5)
         idx = truth.advance_estimate(flat, 5, 300.0)
         ctx = voice.context_for_break(flat, slot, idx, "backannounce")
-        self.assertEqual(len(ctx["past"]), 2)
+        self.assertEqual(len(ctx["past"]), 4)      # Default: max. 4
         self.assertTrue(all("- Song" in p for p in ctx["past"]))
+        # zwei Songs seit der letzten Zeile -> genau diese zwei
+        ctx2 = voice.context_for_break(flat, slot, idx, "backannounce",
+                                       first_past_idx=idx - 1)
+        self.assertEqual(len(ctx2["past"]), 2)
+        self.assertEqual(ctx2["past"][0],
+                         f"Artist {idx - 1:02d} - Song {idx - 1:02d}")
+        self.assertEqual(ctx2["past"][-1], f"Artist {idx:02d} - Song {idx:02d}")
+        # erste Zeile der Show -> auf 4 begrenzt, aelteste zuerst
+        ctx3 = voice.context_for_break(flat, slot, idx, "backannounce",
+                                       first_past_idx=0)
+        self.assertEqual(len(ctx3["past"]), 4)
+        self.assertEqual(ctx3["past"][-1], f"Artist {idx:02d} - Song {idx:02d}")
 
     def test_context_outro_am_echten_fensterrand(self):
         # M0.5.2c6: Position 29 = letzter Morning-Song, Song 30 startet
@@ -356,8 +371,9 @@ class TestKontext(unittest.TestCase):
         from src import clock as clockmod
         flat = orchestrate._flatten(self.plan)
         c = clockmod.build_clock(self.state, self.plan, None, None)
-        slot = clockmod.host_slot(c, dt(7, 3))
+        slot = clockmod.boundary_after(c, dt(7, 3))
         self.assertEqual(slot["idx"], 5)
+        self.assertEqual(slot["at"], dt(7, 5, 52))
         ctx = voice.context_for_break(flat, slot["at"], slot["idx"],
                                        "intro")
         self.assertEqual(ctx["show"], "The Early Shift")

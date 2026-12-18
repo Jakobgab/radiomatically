@@ -22,16 +22,16 @@ Eingefuegte Einheiten werden persistiert (state/playclock.json),
 pro Sende-Tag gegkeyt - nach einem Director-Neustart baut sich die
 Uhr aus Wahrheit + Insertionen deterministisch wieder auf.
 
-Slot-Berechnung (SPEC 1.5):
+Slot-Berechnung (Slot-Logik v2.1 "Rolling", SPEC 1.5):
 
-  host_slot()   Suchfenster +-1 Minute um die Planzeit: naechst-
-                liegende Grenze gewinnt, Gleichstand -> die spaetere.
-                Keine Grenze im Fenster -> erste Grenze danach, aber
-                nie spaeter als Planzeit + 10 Minuten, sonst entfaellt
-                der Slot komplett (News ausgenommen, sie sind erzwungen).
-  news_slot()   Asymmetrisches Fenster x:00:00 bis x:00:59: Grenze
-                darin -> News starten dort (Grace-Treffer, Fall A),
-                sonst exakt x:00:00 mit Interrupt (Fall B).
+  boundary_after()  Erste Songgrenze >= Zeitpunkt (Rolling-Regel: nach
+                    der Ausspielzeit der letzten Sprech-Einheit plus
+                    mind. voice.min_gap_s, dann die erste Luecke).
+  news_slot()      Asymmetrisches Fenster x:00:00 bis x:00:59: Grenze
+                    darin -> Block (Outro + News) startet dort (Grace-
+                    Treffer, Fall A), sonst exakt x:00:00 mit Interrupt
+                    (Fall B). Die 30-Sekunden-Regel (Rest verwerfen
+                    statt fortsetzen) gilt fuer den GESAMTEN Block.
 
 Dieses Modul ist reine Datenverarbeitung ohne Netzwerk (sandbox-
 testbar); die Clip-Dauer-Messung statischer Dateien nutzt mutagen
@@ -49,8 +49,8 @@ log = logging.getLogger("radiomatically.clock")
 
 CLOCK_FILE = "playclock.json"
 DEFAULT_OVERLAP_S = 8.0        # nominal; identisch zum Tagesplan-Bau
-DEFAULT_SLOT_WINDOW_S = 60.0   # Suchfenster +-1 Minute
-DEFAULT_MAX_LATE_S = 600.0     # 10-Minuten-Obergrenze
+DEFAULT_MIN_GAP_S = 600.0      # Rolling: mind. 10 min zwischen Sprech-Einheiten
+DEFAULT_OUTRO_GAP_S = 420.0    # Rolling: 7 min Abstand zum Outro+News-Block
 DEFAULT_PRE_PUSH_S = 60.0      # Queue-Eintrag vor dem Ziel-Boundary
 DEFAULT_NEWS_GRACE_S = 60.0    # x:00:00 bis x:00:59
 
@@ -266,57 +266,32 @@ def build_clock(state_dir: str, plan: dict, truth_state: dict | None,
 
 # ------------------------------------------------------------- Slot-Suche
 
-def host_slot(clock: PlayClock, planned: datetime,
-              window_s: float = DEFAULT_SLOT_WINDOW_S,
-              max_late_s: float = DEFAULT_MAX_LATE_S,
-              earliest: datetime | None = None) -> dict:
-    """Tatsaechlicher Slot-Zeitpunkt fuer einen geplanten Host-Break.
+def boundary_after(clock: PlayClock, not_before: datetime,
+                   horizon_s: float = 7200.0) -> dict:
+    """Erste Songgrenze AB (inkl.) einem Zeitpunkt (Rolling-Regel).
 
     Rueckgabe: {'at': datetime, 'idx': int} oder {'dropped': grund}.
-
-      1. Grenzen im Fenster [planned-window, planned+window]: die mit
-         dem kleinsten Abstand gewinnt; bei exakt gleichem Abstand die
-         spaetere (Jakobs Entscheidung 18.12.).
-      2. Keine Grenze im Fenster: die erste Grenze nach planned+window -
-         aber nie spaeter als planned+max_late (10-Minuten-Regel),
-         sonst entfaellt der Slot komplett (geloggt, Musik laeuft
-         weiter). Fuer News gilt die Obergrenze nicht (news_slot).
+    Die Rolling-Hostlines haben keine Planminute mehr: ihr Ziel IST die
+    naechste Luecke nach der Ausspielzeit der letzten Sprech-Einheit
+    plus min_gap_s (voice.min_gap_s, Default 600 s) - es gibt kein
+    Suchfenster und keine 10-Minuten-Obergrenze mehr.
     """
-    planned = orchestrate._vienna(planned)
-    earliest = (orchestrate._vienna(earliest) if earliest is not None
-                else planned - timedelta(days=1))
-    cand = clock.boundaries_in(
-        planned - timedelta(seconds=window_s),
-        planned + timedelta(seconds=window_s + max_late_s + 120))
-    in_win = [(idx, e) for idx, e in cand
-              if planned - timedelta(seconds=window_s) <= e
-              <= planned + timedelta(seconds=window_s) and e >= earliest]
-    if in_win:
-        best = min(
-            in_win,
-            key=lambda x: (abs((x[1] - planned).total_seconds()),
-                           -x[1].timestamp()))
-        # min mit (-timestamp) als Sekundaerkriterium: bei Gleichstand
-        # gewinnt die spaetere Grenze.
-        return {"at": best[1], "idx": best[0]}
-    after = [(idx, e) for idx, e in cand
-             if e > planned + timedelta(seconds=window_s)
-             and e >= earliest]
-    if after:
-        idx, e = after[0]
-        if e <= planned + timedelta(seconds=max_late_s):
-            return {"at": e, "idx": idx}
-        return {"dropped": f"erste Grenze {e.strftime('%H:%M:%S')} "
-                           f"jenseits der 10-Minuten-Obergrenze"}
-    return {"dropped": "keine Songgrenze im Fenster"}
+    t0 = orchestrate._vienna(not_before)
+    cand = clock.boundaries_in(t0, t0 + timedelta(seconds=horizon_s))
+    if not cand:
+        return {"dropped": "keine Songgrenze mehr im Horizont"}
+    idx, e = cand[0]
+    return {"at": e, "idx": idx}
 
 
 def news_slot(clock: PlayClock, hour_start: datetime,
               grace_s: float = DEFAULT_NEWS_GRACE_S) -> dict:
-    """News-Slot einer Stunde: immer zwischen x:00:00 und x:00:59.
+    """Block-Slot einer Stunde (Outro + News, unteilbar): immer zwischen
+    x:00:00 und x:00:59 - die 30-Sekunden-Regel gilt fuer den Block.
 
       mode "boundary" (Fall A): eine Songgrenze liegt in der Grace-
-      Minute -> die News starten exakt dort, nichts wird geschnitten.
+      Minute -> der Block (Outro-Zeile, dann News) startet exakt dort,
+      nichts wird geschnitten.
       mode "interrupt" (Fall B): keine Grenze in der Minute -> exakt
       um x:00:00 mit Fade-Interrupt (Rueckgabe idx = unterbrochener
       Song, dafuer merkt der Aufrufer Position/Rest fuer Resume).

@@ -1,4 +1,4 @@
-"""Funktionale Tests fuer 'directorctl slots' (Slot-Logik v2, M0.5.4).
+"""Funktionale Tests fuer 'directorctl slots' (Slot-Logik v2.1).
 
 Bug-Basis (22aa8dd): cmd_slots war implementiert, fehlte aber im
 fn-Dispatch - die Parser-Tests deckten 'slots' nicht ab und der
@@ -132,26 +132,38 @@ class SlotsCmdTest(unittest.TestCase):
         self.assertEqual(news["hosts"], ["marlow", "june"])
         # Intro wartet auf den News-Render (noch kein Marker)
         self.assertEqual(h0["intro"]["reason"], "wartet auf News-Render")
-        # Backannounce 14:25: Grenze exakt 14:25:00 (Song 1 endet)
-        ba = next(s for s in h0["slots"] if s["type"] == "backannounce")
+        # Outro ist Teil des News-Blocks (Prognose): Ziel = Block-Start,
+        # Host der endenden Show, Uhr-Laekung
+        outro = news["outro"]
+        self.assertTrue(outro["forecast"])
+        self.assertEqual(outro["target"], dt(14, 0).isoformat())
+        self.assertEqual(outro["host"], "marlow")
+        self.assertTrue(outro["allowed"])
+        # Rolling-Kette: erste Luecke ab jetzt = 14:25:00 (Song 1 endet)
+        self.assertEqual(d["min_gap_s"], 600.0)
+        self.assertEqual(d["outro_gap_s"], 420.0)
+        roll = h0["rolling"]
+        ba = next(r for r in roll if not r.get("suppressed"))
         self.assertTrue(ba["forecast"])
+        self.assertEqual(ba["target"], dt(14, 25).isoformat())
         self.assertEqual(ba["idx"], 1)
-        self.assertEqual(ba["delta_s"], 0.0)
         self.assertEqual(ba["host"], "marlow")
         self.assertTrue(ba["allowed"])
         self.assertEqual(ba["song"]["artist"], "AC/DC")
-        # Outro 14:57 -> Grenze 14:57:00 (Song 2 endet)
-        outro = next(s for s in h0["slots"] if s["type"] == "outro")
-        self.assertEqual(outro["idx"], 2)
+        # 14:57:00 laege < 7 min vor dem Block 15:00 -> unterdrueckt
+        sup = next(r for r in roll if r.get("suppressed"))
+        self.assertEqual(sup["target"], dt(14, 57).isoformat())
+        self.assertEqual(sup["block"], dt(15, 0).isoformat())
         # Songliste der Stunde: 4 Songs ab 14:00
         self.assertEqual(len(h0["songs"]), 4)
         self.assertEqual(h0["songs"][0]["artist"], "Fleetwood Mac")
-        # 15:00: Grenze 15:29:32 (Take It Easy endet) - Backannounce
-        # 15:25 liegt im +-60s-Fenster KEINER Grenze -> erste danach
-        # ist 15:29:32, jenseits der 10-Min-Obergrenze -> entfaellt
+        # 15:00: nach dem Block (Annahme +120 s) + 10 min ist die
+        # naechste Luecke 15:37:24 (Take It Easy endet) - Prognose
         h1 = d["hours"][1]
-        ba1 = next(s for s in h1["slots"] if s["type"] == "backannounce")
-        self.assertIn("dropped", ba1)
+        self.assertEqual(len(h1["rolling"]), 1)
+        self.assertEqual(h1["rolling"][0]["target"],
+                         dt(15, 37, 24).isoformat())
+        self.assertEqual(h1["rolling"][0]["idx"], 3)
 
     def test_marker_vorrang_vor_prognose(self):
         """Gerenderter News-Marker friert die Entscheidung ein."""
@@ -182,6 +194,10 @@ class SlotsCmdTest(unittest.TestCase):
         self.assertEqual(intro["case"], "after_resume")
         self.assertEqual(intro["target"],
                          dt(14, 3, 46).isoformat())
+        # Outro ohne Marker: Prognose am Block-Start (News-Target)
+        outro = news["outro"]
+        self.assertIsNone(outro["status"])
+        self.assertEqual(outro["target"], dt(14, 0).isoformat())
 
     def test_marker_ohne_idx_leitet_grenze_ab(self):
         """Alte/kurz geschriebene Marker ohne idx: Anzeige leitet die
@@ -194,9 +210,12 @@ class SlotsCmdTest(unittest.TestCase):
                             "text": "Das war AC/DC.",
                             "duration_s": 7.4, "pushed": False})
         rc, d = env.data("--at", "2027-01-15T14:20")
-        ba = next(s for s in d["hours"][0]["slots"]
-                  if s["type"] == "backannounce")
+        roll = d["hours"][0]["rolling"]
+        ba = next(r for r in roll if not r.get("suppressed"))
         self.assertEqual(rc, 0)
+        self.assertFalse(ba["forecast"])
+        self.assertEqual(ba["status"], "rendered")
+        self.assertEqual(ba["text"], "Das war AC/DC.")
         self.assertEqual(ba["idx"], 1)
         self.assertEqual(ba["song"]["artist"], "AC/DC")
         self.assertEqual(ba["host"], "marlow")
@@ -211,6 +230,9 @@ class SlotsCmdTest(unittest.TestCase):
         self.assertIn("backannounce", out)
         self.assertIn("Fleetwood Mac - Dreams", out)
         self.assertIn(" wartet auf News-Render", out)
+        self.assertIn("Outro:  -> 14:00:00 direkt vor den News", out)
+        self.assertIn("UNTERDRUECKT", out)
+        self.assertIn("Rolling: min. 10:00 Abstand", out)
         # --no-songs: Songliste weg, Rest bleibt
         rc2, out2 = SlotsEnv().run("--at", "2027-01-15T14:20",
                                    "--no-songs")

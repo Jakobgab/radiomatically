@@ -15,22 +15,23 @@ Ersetzt den v1-Scheduler (planner/clock/library sind GESTRICHEN). Jobs:
   api          Daemon Now-Playing/Schedule-API auf :8010
   startup             Sende-Tag sicherstellen (cold start baut nach)
 
-Tier B ist da (M0.5.2): voice_job jede Minute - Host-Breaks 3x pro
-Stunde gegen vm-intelligence (Gemma schreibt, S2-Pro-Cloning spricht,
-Push in die track_sensitive breaks-Queue). Tier C ist da (M0.5.3):
-news_job - Nachrichten um :50 rendern (RSS -> Gemma -> Drei-Block
-Austria/Europe/World), Push x:00-x:01 (M0.5.4: Bloecke als GETRENNTE
-Clips mit logischer Host-Alternierung, boundary am Songrand ODER
-Punkt-Interrupt mit Resume/Skip, SPEC 1.5).
+Tier B ist da (M0.5.2): voice_job im 10-Sekunden-Takt - Host-Breaks
+gegen vm-intelligence (Gemma schreibt, S2-Pro-Cloning spricht, Push
+in die track_sensitive breaks-Queue). Tier C ist da (M0.5.3): news_job
+- Nachrichten um :50 rendern (RSS -> Gemma -> Drei-Block Austria/
+Europe/World), Push x:00-x:01 (Bloecke als GETRENNTE Clips mit
+logischer Host-Alternierung, boundary am Songrand ODER Punkt-
+Interrupt mit Resume/Skip, SPEC 1.5).
 
-Slot-Logik v2 (M0.5.4): voice_job UND news_job laufen im 10-Sekunden-
-Takt. Nicht die Tick-Uhrzeit entscheidet, sondern die Playout-Uhr
-(src/clock.py: echte Songdauern + Insertionen, Anker = ICY-Wahrheit):
-Freie Punkte sind Songgrenzen, Slots wandern im +-1-Minuten-Fenster
-zur naechsten Grenze, +10-Minuten-Cap = entfaellt. Renders laufen
-sequentiell im Render-Worker-Thread (dispatch): Ein teurer Gemma/S2-
-Lauf (bis ~5 min) blockiert nie einen faelligen Push. Fehler = Logs,
-Musik laeuft weiter (Jakobs Redundanz-Verzicht).
+Slot-Logik v2.1 "Rolling": Nicht die Tick-Uhrzeit entscheidet,
+sondern die Playout-Uhr (src/clock.py: echte Songdauern +
+Insertionen, Anker = ICY-Wahrheit): Die Zwischen-Meldungen rollen -
+min. 10 min nach der REALen Ausspielzeit der letzten Sprech-Einheit
+zur naechsten Songluecke, unterdrueckt < 7 min vor dem untrennbaren
+Outro+News-Block. Renders laufen sequentiell im Render-Worker-Thread
+(dispatch): Ein teurer Gemma/S2-Lauf (bis ~5 min) blockiert nie
+einen faelligen Push. Fehler = Logs, Musik laeuft weiter (Jakobs
+Redundanz-Verzicht).
 """
 
 import logging
@@ -213,13 +214,16 @@ worker = RenderWorker()
 
 
 def voice_job():
-    """Alle 10 s: faellige Host-Breaks pushen/rendern (M0.5.4, SPEC 1.5).
+    """Alle 10 s: faellige Host-Breaks pushen/rendern (v2.1, SPEC 1.5).
 
-    Slots auf der Playout-Uhr (Songgrenzen, +-1-Minuten-Fenster, 10-Min-
-    Cap): intro nach den News, backannounce :25, outro :57 (Defaults,
-    station.yaml voice.slots). Show-Politik bleibt: format.breaks
-    (formats.yaml) entscheidet, welche Typen eine Show bekommt. Renders
-    im Render-Worker (dispatch), Pushes IMMER zuerst im Tick.
+    Slots auf der Playout-Uhr (Songgrenzen): intro nach den News,
+    outro unmittelbar vor den News (Teil des Blocks, gepusht vom
+    News-Push), backannounce rollt: min. voice.min_gap_s nach der
+    realen Ausspielzeit der letzten Sprech-Einheit zur naechsten
+    Luecke, unterdrueckt < voice.outro_gap_s vor dem Block. Show-
+    Politik bleibt: format.breaks (formats.yaml) entscheidet, welche
+    Typen eine Show bekommt. Renders im Render-Worker (dispatch),
+    Pushes IMMER zuerst im Tick.
     """
     from src import voice
     try:
