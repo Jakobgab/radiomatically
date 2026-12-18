@@ -142,9 +142,23 @@ end
 #             Resume-Fall auf den fortgesetzten Song, nach Skip auf
 #             den naechsten Track.
 def to_news(old, new) =
+  # M0.5.9e: Das nackte `new` in dieser add-Liste war der zweite Compile-
+  # Fehler der gleichen Klasse (latente seit M0.5.4/fc7f340, erstmals
+  # kompiliert 18.12. abends): Die add-Liste vereint per Typ-Interferenz
+  # das nackte `new` mit dem fade.out-Return (Record mit fade_duration/
+  # fade_delay/fade_type), der new-PARAMETER erhaelt damit Pflichtfelder;
+  # ueber die transitions-Liste [to_news, from_news] kippt der Parametertyp
+  # beider Elemente -> "Error 5" gegen (source, source) -> source. Der
+  # Compiler meldet nur EINEN Fehler pro Compile und die Reihenfolge folgt
+  # der Constraint-Loesung, nicht der Datei - deshalb tauchte dieser
+  # Fehler erst nach dem M0.5.9d-Fix (to_breaks) auf.
+  # Fix wie bei to_breaks (M0.5.9d): fade.in-Wrapper mit duration=0. =
+  # Pegelrampe der Laenge null = News startet weiter TROCKEN ab Sekunde 0
+  # (SPEC 1.5 unberuehrt). Bewusstes Muster: add([fade.out(a), fade.in(b)])
+  # = exakt cross.simple aus der Stdlib (src/libs/fades.liq, Tag v2.4.7).
   add(normalize=false, [
     fade.out(type="sin", duration=2., old),
-    new
+    fade.in(type="lin", duration=0., new)
   ])
 end
 
