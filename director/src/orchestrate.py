@@ -184,17 +184,38 @@ def ensure_active_day(now: datetime, conf: dict, lib: list, state_dir: str,
 # ---------------------------------------------------------------- Now-Playing
 
 def _flatten(plan: dict) -> list:
-    """Alle Songs eines Plans mit absoluter Airtime [(start, end, song, win)]."""
+    """Alle Songs eines Plans mit absoluter Airtime [(start, end, song, win)].
+
+    M0.5.8: verkettete Zeitlinie. Die M3U (daybuild.m3u_lines) spielt
+    dieselbe Songfolge kontinuierlich und ohne Pausen, deshalb klebt
+    _flatten jeden Block an das Ende des Vorgaengerblocks statt an
+    seine nominelle Planminute; nur der ERSTE Block startet nominal.
+    On-Air-Fund 18.12.2026: ein per Gummi ueberlanger Filler (Echoes,
+    23:21 fuer eine ~100-s-Restluecke) lief im Plan bis 20:18, der
+    Folgeblock begann nominal um 20:05 - die Plan-Zeiten UEBERLAPPEN,
+    die PlayClock (ein globaler Anker-Drift) projizierte alles hinter
+    der Ueberlappung um 13:38 zu frueh, und directorctl slots zeigte
+    den naechsten Song 13:38 vor dem realen Ende von Echoes. Die
+    Verkettung entspricht exakt dem durchlaufenden Playout: Luecken
+    gibt es in der M3U nicht, Underfill/Overflow sammeln sich im
+    Anker-Drift, der bei jedem ICY-Titelwechsel neu gemessen wird.
+    Reihenfolge = m3u_lines (Fenster nach start_hour sortiert, Stunden
+    und Bloecke in gespeicherter Reihenfolge), damit Truth-Indizes
+    und M3U-Zeilennummern zusammenpassen.
+    """
     day = date.fromisoformat(plan["date"])
     out = []
-    for win in plan.get("windows", []):
+    t = None
+    for win in sorted(plan.get("windows", []),
+                      key=lambda w: w.get("start_hour") or 0):
         for hour in win.get("hours", []):
             off = int(hour.get("day_offset", 0))
             for block in hour.get("blocks", []):
                 h, m = (int(x) for x in block["start"].split(":"))
                 start = datetime(day.year, day.month, day.day, h, m,
                                  tzinfo=TZ) + timedelta(days=off)
-                t = start
+                if t is None:
+                    t = start           # erster Block: nominal
                 for s in block.get("songs", []):
                     dur = max(float(s.get("duration_s") or 0), 1.0)
                     out.append((t, t + timedelta(seconds=dur), s, win))

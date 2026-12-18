@@ -173,9 +173,10 @@ class PlayClock:
         """Realer Start von Song idx: Plan-Start + Anker-Drift +
         Insertionen dazwischen - und pro vorheriger Songgrenze einmal
         Overlap frueher (der Plan zaehnt nominell volle Dauern, das
-        Playout ueberlappt je Grenze um crossfade_s). Die Block-Luecken
-        des Plans (z. B. :28-Block zu Ende, naechster Block :05)
-        bleiben erhalten - die Uhr KLEBT nicht alle Songs aneinander."""
+        Playout ueberlappt je Grenze um crossfade_s). M0.5.8: die
+        Plan-Zeitleiste ist VERKETTET (orchestrate._flatten klebt jeden
+        Block an das Ende des Vorgaengers, wie die durchlaufende M3U),
+        der Anker-Drift sammelt Underfill/Overflow des gesamten Tags."""
         if not (0 <= idx < len(self.flat)):
             return self.anchor_at
         secs = (self._anchor_delta()

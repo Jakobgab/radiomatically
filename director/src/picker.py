@@ -12,8 +12,9 @@ jede gespielte Song-Wahl ist im Nachhinein erklaerbar).
      Regeln bewusst auf.
   3. Sequenz-Bau: gewichtete Ziehungen entlang der Ziellaufzeit, kumuliert
      werden echte Datei-Laufen (+Crossfade-Puffer).
-  4. Gummi: Restluecke durch Filler-Song (fade_early) oder underfilled
-     (Director fuellt mit Bed/Talk-over).
+  4. Gummi: Restluecke durch passgenauen Filler-Song (max. gap +
+     gummi_max_extra_s, M0.5.8) oder underfilled (Director fuellt mit
+     Bed/Talk-over).
 
 KEIN Era-Filter mehr (M0.3.1): Die year-Tags in Jakobs Bibliothek sind
 haeufig Reissue-/Remaster-Jahre (Genesis 2025, King Crimson 2014, Pink
@@ -35,6 +36,10 @@ DEFAULTS = {
     "artist_separation_min": 60,
     "duration_tolerance_s": 30,
     "crossfade_s": 8,
+    # M0.5.8: Gummi-Obergrenze - ein Filler darf das Zielfenster hoechstens
+    # um diesen Betrag ueberragen (vorher: laengster Filler ohne Obergrenze,
+    # siehe Schritt 4).
+    "gummi_max_extra_s": 120,
 }
 
 SIM_WEIGHT_PER_LIST = 1.0   # je Seed-Liste, in der der Song auftaucht
@@ -193,7 +198,8 @@ class BlockPick:
     log: list = field(default_factory=list)
     filled_s: float = 0.0
     target_s: float = 0.0
-    mode: str = "underfilled"   # exact | fade_early | underfilled
+    mode: str = "underfilled"   # exact | fade_early (max. +gummi_max_extra_s
+                                # ueber dem Zielfenster) | underfilled
 
 
 def pick_block(library: list, fmt_cfg: dict, window_s: float, played: list,
@@ -272,24 +278,40 @@ def pick_block(library: list, fmt_cfg: dict, window_s: float, played: list,
             weights.append(w)
         take(rng.choices(eligible, weights=weights, k=1)[0])
 
-    # Schritt 4: Gummi
+    # Schritt 4: Gummi (M0.5.8: passgenau statt laengster Filler)
     gap = window_s - used_s
     if gap > tol:
+        # Frueher nahm der Gummi den LAENGSTEN Kandidaten ab gap-tol und
+        # loggte "wird frueher gefadet" - gefadet hat nichts: der Block
+        # lief um die Ueberlaenge ueber sein Zielfenster hinaus und die
+        # Plan-Zeiten ueberlappten den Folgeblock (On-Air-Fund 18.12.:
+        # Echoes 23:21 fuer eine ~100-s-Luecke). Jetzt: der PASSENDE
+        # Filler mit Obergrenze gap + gummi_max_extra_s; passt nichts,
+        # bleibt der Block underfilled (tote Zeit tolerierbar, SPEC 3.2).
+        max_extra = float(cfg["gummi_max_extra_s"])
         filler = [c for c in pool
                   if used_artists.get(_norm(c["song"]["artist"]), 0) < max_artist
                   and not (c["song"].get("album") and _norm(c["song"]["album"]) in used_albums)
-                  and max(float(c["song"]["duration_s"]), 30.0) + xf >= gap - tol]
+                  and gap - tol <= max(float(c["song"]["duration_s"]), 30.0) + xf
+                  <= gap + max_extra]
         if filler:
-            c = max(filler, key=lambda c: float(c["song"]["duration_s"]))
+            c = min(filler,
+                    key=lambda c: abs(max(float(c["song"]["duration_s"]), 30.0)
+                                      + xf - gap))
             take(c)
-            out.mode = "fade_early"
+            over = used_s - window_s
+            out.mode = "fade_early" if over > tol else "exact"
             out.log.append(
-                f"GUMMI: Restluecke {int(gap)} s -> Laengster Filler, "
-                "letzter Song wird frueher gefadet")
+                f"GUMMI: Restluecke {int(gap)} s -> passgenauer Filler "
+                + (f"(Block endet {int(over)} s nach Zielfenster)"
+                   if over > tol else "(geschlossen)"))
             gap = window_s - used_s
         else:
             out.mode = "underfilled"
-            out.log.append(f"GUMMI: Restluecke {int(gap)} s ohne Filler -> unterfilled")
+            out.log.append(
+                f"GUMMI: Restluecke {int(gap)} s ohne passenden Filler "
+                f"(Suchfenster {int(gap - tol)}-{int(gap + max_extra)} s) "
+                "-> unterfilled")
     else:
         out.mode = "exact"
 

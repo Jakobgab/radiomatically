@@ -192,6 +192,14 @@ class TestNowPlaying(unittest.TestCase):
             ],
         }
 
+    def _plan_latenight(self):
+        """Nur das Uebernacht-Fenster 23-26h: erster Block nominal 23:05,
+        der 00:05-Block (day_offset 1) ketten dahinter (M0.5.8)."""
+        plan = self._plan()
+        plan["windows"] = [w for w in plan["windows"]
+                           if w["key"] == "latenight"]
+        return plan
+
     def test_song_mid_block(self):
         state = orchestrate.now_playing_from_plan(self._plan(), dt(DAY, 2, 9))
         self.assertEqual(state["now"]["title"], "Dreams")
@@ -213,12 +221,65 @@ class TestNowPlaying(unittest.TestCase):
         self.assertEqual(state["next"][0]["title"], "The Chain")
 
     def test_overnight_day_offset(self):
-        """00:07 am Folgetag gehoert noch zum Sende-Tag des Vortags."""
+        """M0.5.8: Der 00:05-Block (day_offset 1) verkettet direkt hinter
+        den 23:05-Block statt auf die nominelle Mitternachtsminute zu
+        warten - die M3U laeuft kontinuierlich. 00:07 am Folgetag ist
+        die Kette lngst durch (now=None), Datum/Show loesen trotzdem
+        ueber den Sende-Tag (23-26h-Fenster, hod_abs=24)."""
         state = orchestrate.now_playing_from_plan(
-            self._plan(), dt(DAY + timedelta(days=1), 0, 7))
+            self._plan_latenight(), dt(DAY, 23, 11))
         self.assertEqual(state["now"]["title"], "Take It Easy")
         self.assertEqual(state["date"], DAY.isoformat())
         self.assertEqual(state["show"]["window"], "latenight")
+        state = orchestrate.now_playing_from_plan(
+            self._plan_latenight(), dt(DAY + timedelta(days=1), 0, 7))
+        self.assertIsNone(state["now"])
+        self.assertEqual(state["date"], DAY.isoformat())
+        self.assertEqual(state["show"]["window"], "latenight")
+
+
+    def _plan_chain(self, dur1, block2_start="07:05"):
+        """Fenster 6-9h mit zwei Bloecken: 06:05 (dur1 s) und 07:05."""
+        return {
+            "version": 2, "date": DAY.isoformat(),
+            "windows": [
+                {"key": "early", "start_hour": 6, "end_hour": 9,
+                 "hours": [
+                     {"hour": 6, "day_offset": 0, "blocks": [
+                         {"start": "06:05", "end": "06:25", "songs": [
+                             {"artist": "A", "title": "Long Song",
+                              "duration_s": dur1}]}]},
+                     {"hour": 7, "day_offset": 0, "blocks": [
+                         {"start": block2_start, "end": "07:25", "songs": [
+                             {"artist": "B", "title": "Nachlaeufer",
+                              "duration_s": 200.0}]}]},
+                 ]},
+            ],
+        }
+
+    def test_verkettung_overflow_schiebt_folgeblock(self):
+        """M0.5.8: Ein ueberlaenger Block schiebt den Folgeblock an sein
+        Ende statt ihn nominell frueher starten zu lassen - die M3U
+        laeuft kontinuierlich, die Plan-Zeitleiste bleibt monoton."""
+        plan = self._plan_chain(1800.0)   # Long Song 06:05-06:35
+        flat = orchestrate._flatten(plan)
+        # erster Block nominal
+        self.assertEqual(flat[0][0], dt(DAY, 6, 5))
+        self.assertEqual(flat[0][1], dt(DAY, 6, 35))
+        # Folgeblock ketten am Ende statt nominal 07:05
+        self.assertEqual(flat[1][0], dt(DAY, 6, 35))
+        state = orchestrate.now_playing_from_plan(plan, dt(DAY, 6, 36))
+        self.assertEqual(state["now"]["title"], "Nachlaeufer")
+
+    def test_verkettung_underfill_ohne_luecke(self):
+        """M0.5.8: Bei Underfill startet der Folgeblock am Kettenende,
+        es entsteht KEINE tote Luecke bis zur nominellen Minute."""
+        plan = self._plan_chain(200.0)    # Long Song 06:05-06:08:20
+        flat = orchestrate._flatten(plan)
+        self.assertEqual(flat[0][1], dt(DAY, 6, 8, 20))
+        self.assertEqual(flat[1][0], dt(DAY, 6, 8, 20))
+        state = orchestrate.now_playing_from_plan(plan, dt(DAY, 6, 9))
+        self.assertEqual(state["now"]["title"], "Nachlaeufer")
 
 
 class TestSharedHelpers(unittest.TestCase):

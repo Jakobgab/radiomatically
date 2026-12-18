@@ -123,7 +123,14 @@ entstehen. Jede eingefuegte Sprech-Einheit (News-Intro, News-Bloecke,
 Host-Clip, statischer Programm-Intro-Clip) verschiebt alles Danach um
 Dauer minus einmal Overlap und wird persistiert (state/playclock.json,
 pro Sende-Tag) - nach Director-Neustart baut sich die Uhr deterministisch
-wieder auf. Block-Luecken des Plans bleiben erhalten.
+wieder auf. M0.5.8: Die Plan-Zeitleiste ist VERKETTET wie die
+durchlaufende M3U (orchestrate._flatten startet nur den ersten Block
+nominal, jeder weitere klebt ans Ende des Vorgaengers); Underfill und
+Overflow sammeln sich im Anker-Drift, der bei jedem ICY-Positionswechsel
+neu gemessen wird. On-Air-Fund 18.12.2026: Ein per Gummi ueberlanger
+Filler liess die Plan-Zeiten den Folgeblock ueberlappen, der globale
+Drift projizierte alles Danach zu frueh (Echoes 23:21 in einer
+~100-s-Restluecke, Folgesong laut Uhr 13:38 vor wirklichem Ende).
 
 **Slot-Regeln (Host-Breaks, Rolling):** "Freier Zeitpunkt" =
 Songgrenze. Es gibt keine Planminuten, kein Suchfenster, keine
@@ -285,7 +292,7 @@ Der Picker pro Musikblock läuft in vier festen Schritten, jede Entscheidung wir
 
 **Schritt 3 — Sequenz-Bau (Duration-Matching):** Aus dem Screen-Rest (typisch 30-100 Songs) baut ein Backtracking-Algorithmus die Songfolge: Er wählt entlang der Energiekurve, kumuliert echte Datei-Laufzeiten und landet innerhalb ±30 s im Blockfenster (Subset-Sum-Logik; bei dieser Kandidatengröße in Millisekunden lösbar). Passt keine Kombination (z. B. 3 min Rest, aber kein passender Song): Schritt 4, ansonsten fertig.
 
-**Schritt 4 — Gummi:** Restzeit über Talk-over im Song-Intro, sanften früheren Fadeout oder einen kurzen Bed auffüllen.
+**Schritt 4 — Gummi:** Restzeit über Talk-over im Song-Intro, sanften früheren Fadeout oder einen kurzen Bed auffüllen. M0.5.8: Der Filler muss PASSEN (Suchfenster `gap - tolerance` bis `gap + gummi_max_extra_s`, Default 120 s, Auswahl nach minimaler Abweichung von der Lücke), nicht mehr der längste Kandidat sein - passt nichts, bleibt der Block unterfüllt (tote Zeit ist tolerierbar, der Anker-Drift der verketteten Uhr steckt sie weg).
 
 **Rotation über Tage:** Jedes Spielen aktualisiert die Coollists; dadurch arbeitet der Sender die Bibliothek über Tage gleichmäßig durch, statt Favoriten zu loopen. Optionaler Config-Knob (M1+): Rotationsgewichte (z. B. Lieblingsstärken aus der Jellyfin-Bibliothek erhöhen die Ziehungswahrscheinlichkeit leicht). Die Woche-Statistik dieser Historie füttert den Sonntag-Countdown.
 

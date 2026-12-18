@@ -199,6 +199,51 @@ class TestBlock(unittest.TestCase):
         self.assertTrue(any("SCREEN OUT" in l for l in pick.log))
 
 
+class TestGummiFiller(unittest.TestCase):
+    """M0.5.8: Der Gummi nimmt den PASSENDEN Filler (Obergrenze
+    gap + gummi_max_extra_s), nicht mehr den laengsten Kandidaten."""
+
+    def _lib(self, with_filler):
+        lib = [song("Fleetwood Mac", "Dreams", dur=460, album="Rumours"),
+               song("Monster", "Echoes 23min", dur=1400, album="M")]
+        if with_filler:
+            lib.append(song("Filler", "Passt Fast", dur=190, album="F"))
+        return lib
+
+    def _sim(self, with_filler):
+        rows = sim_rows(("Monster", "Echoes 23min"))
+        if with_filler:
+            rows += sim_rows(("Filler", "Passt Fast"))
+        return {"fleetwood mac - dreams": rows}
+
+    def test_gummi_waehlt_passenden_statt_laengsten_filler(self):
+        """Restluecke 132 s: der 190-s-Filler wird genommen (Block endet
+        66 s nach Ziel, innerhalb der 120-s-Obergrenze), das 23-Min-
+        Monster NICHT - vorher war genau das der Echoes-Fund."""
+        pick = picker.pick_block(self._lib(True), FMT, window_s=600,
+                                 played=[], now_s=0.0,
+                                 rng=random.Random(1), sim=self._sim(True))
+        titles = [s["title"] for s in pick.songs]
+        self.assertIn("Dreams", titles)
+        self.assertIn("Passt Fast", titles)
+        self.assertNotIn("Echoes 23min", titles)
+        self.assertEqual(pick.mode, "fade_early")
+        self.assertLessEqual(pick.filled_s - 600, 120)
+        self.assertTrue(any("passgenauer Filler" in l for l in pick.log))
+
+    def test_gummi_ohne_passenden_filler_underfilled(self):
+        """Nur das Monster im Pool: kein Filler im Suchfenster
+        102-252 s -> Block bleibt underfilled, Monster bleibt draussen."""
+        pick = picker.pick_block(self._lib(False), FMT, window_s=600,
+                                 played=[], now_s=0.0,
+                                 rng=random.Random(1), sim=self._sim(False))
+        titles = [s["title"] for s in pick.songs]
+        self.assertEqual(titles, ["Dreams"])
+        self.assertNotIn("Echoes 23min", titles)
+        self.assertEqual(pick.mode, "underfilled")
+        self.assertTrue(any("ohne passenden Filler" in l for l in pick.log))
+
+
 class TestSeedParsing(unittest.TestCase):
     """similarity.parse_seed/similarity.seed_key sind picker-kompatibel."""
 

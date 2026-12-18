@@ -112,7 +112,8 @@ class TestPoll(unittest.TestCase):
         self.onair = os.path.join(self.tmp.name, "onair")
         os.makedirs(self.onair, exist_ok=True)
         self.plan = fake_plan()
-        self.now = dt(12, 0)
+        # 06:54 liegt IN der verketteten Zeitlinie (M0.5.8): Plan-Position 29
+        self.now = dt(6, 54)
         self.skips = []
 
     def tearDown(self):
@@ -175,7 +176,8 @@ class TestPoll(unittest.TestCase):
     def test_neustart_snappt_an_die_plan_uhr(self):
         self._advance_to(9)
         # Liquidsoap-Neustart: Titel von Position 0. Plan-Uhr sagt um
-        # 12:00: Position 29 (Block 11:27). Sprung dorthin + Skip.
+        # 06:54 (verkettete Zeitlinie M0.5.8): Position 29. Sprung
+        # dorthin + Skip.
         t, ev = self._poll(icy(0))
         self.assertTrue(any("NEUSTART" in e for e in ev))
         self.assertTrue(any("Plan-Uhr-Position 29" in e for e in ev))
@@ -199,7 +201,7 @@ class TestPoll(unittest.TestCase):
     def test_plan_position_wird_gespeichert(self):
         self._advance_to(9)
         t, ev = self._poll(icy(10))
-        # Plan-Uhr um 12:00 = Position 29, Ist 10 -> 19 voraus
+        # Verkettete Plan-Uhr (M0.5.8) um 06:54 = Position 29, Ist 10
         self.assertEqual(t["plan_position"], 29)
 
     def test_ruecksprung_tagesende_ohne_schnitt(self):
@@ -367,18 +369,20 @@ class TestKontext(unittest.TestCase):
     def test_context_fallback_plan_uhr(self):
         # Ohne Truth: Playout-Uhr faellt auf die Plan-Uhr zurueck
         # (build_clock-Anker = letzter geplanter Start), der Slot sucht
-        # die naechste Grenze - der Kontext bleibt indexbasiert.
+        # die naechste Grenze - der Kontext bleibt indexbasiert. Zeiten
+        # nach M0.5.8: verkettete Zeitlinie (100-s-Songs ohne Luecken,
+        # je Grenze 8 s Overlap abgezogen).
         from src import clock as clockmod
         flat = orchestrate._flatten(self.plan)
         c = clockmod.build_clock(self.state, self.plan, None, None)
-        slot = clockmod.boundary_after(c, dt(7, 3))
-        self.assertEqual(slot["idx"], 5)
-        self.assertEqual(slot["at"], dt(7, 5, 52))
+        slot = clockmod.boundary_after(c, dt(6, 22))
+        self.assertEqual(slot["idx"], 11)
+        self.assertEqual(slot["at"], dt(6, 23, 24))
         ctx = voice.context_for_break(flat, slot["at"], slot["idx"],
                                        "intro")
         self.assertEqual(ctx["show"], "The Early Shift")
         self.assertEqual(ctx["upcoming"],
-                         ["Artist 06 - Song 06", "Artist 07 - Song 07"])
+                         ["Artist 12 - Song 12", "Artist 13 - Song 13"])
 
 
 class TestJump(unittest.TestCase):
