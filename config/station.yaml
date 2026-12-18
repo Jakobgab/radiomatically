@@ -11,13 +11,22 @@ audio:
   speech_lufs: -16        # Sprachclips; Musik bleibt unangetastet (SPEC 5)
   crossfade_s: 8          # nominale Crossfade-Ueberlappung der Playout-Uhr
 
-day:                       # Musiktag-Bau (daybuild, M0.5.9g)
+day:                       # Musiktag-Bau (daybuild, M0.5.9g + M0.5.10)
   fill_margin_min: 15      # Auffuell-Schwanz (Block C): Ziel fuer die
                            # effektive Tagesdeckung (Musiksumme minus
                            # Crossfade) = 24 h + dieser Puffer. Ueberhang
                            # schneidet der 02:00-Swap ab - Stille vor dem
                            # Swap gibt es damit nicht mehr (Fund 18.12.:
                            # M3U erschöpft ~23:35).
+  window_margin_min: 2     # M0.5.10 FENSTER-ZWANG: Ziel fuer die
+                           # effektive Deckung JE FENSTERS = Wandlaenge
+                           # + dieser Puffer (Block F am fenster-letzten
+                           # Stundene). "Zu viel Musik" ist die sichere
+                           # Richtung: Der Laufzeit-Sprung (news.py)
+                           # schneidet am Fensterstart 1-3 Songs ab;
+                           # "zu wenig" hiesse, das Fenster startet zu
+                           # FRUEH - und das ist runtime nicht
+                           # reparierbar. -180 schaltet F ab.
 
 hour_anchors:
   news_at: "00:00"        # News-Fenster x:00:00-x:00:59 (SPEC 1.5)
@@ -51,14 +60,45 @@ voice:                    # Host-Breaks (Slot-Logik v2.1 "Rolling", SPEC 1.5)
 
 hosts:                     # Host-Verwaltung (v3, SPEC 1.5)
   default_host: "matto"    # Task/Show ohne Angabe laeuft auf diesem Host
-  news_hosts: ["matto"]    # News wie gehabt: Bulletin startet IMMER mit
+  news_hosts: ["matto", "benni"]   # News: Bulletin startet IMMER mit
                            # Host 1, logische Alternierung ueber die
-                           # Bloecke. Mit einem einzigen Host sprechen
-                           # alle Bloecke matto (identisch erlaubt);
-                           # spaeter einfach eine zweite ID anhaengen.
+                           # Bloecke (matto zuerst, benni danach).
+                           # ACHTUNG: Bei den News gilt KEINE Persona
+                           # und KEIN Running Gag - die News-Hosts
+                           # liefern nur ihre STIMME (speaker_ref),
+                           # der News-System-Prompt ist persona-frei
+                           # (bewusst so, Jakob 18.12.2026).
   definitions:
-    matto:                 # v3 (Jakob 18.12.2026): vorerst DER einzige
-                           # Host; Persoenlichkeit im Stil von darkviperau
+    benni:                 # M0.5.10 (Jakob 18.12.2026): Host 2 - der
+                           # aggressive Rock-Host, moderiert NUR
+                           # High-Energy-Rock (afternoon-Formate) und
+                           # liest als News-Host 2 (nur Stimme).
+      speaker_ref: ""      # leer = Namenskonvention: <state>/voice/
+                           # benni.wav (Datei liegt bereit; fehlt sie:
+                           # Env-Default LLAMACPP_TTS_SPEAKER_REF).
+      personality: >
+        Benni, the station's high-energy rock host: funny, loud, always
+        one notch too hyped, and casually aggressive - he picks fights
+        with the audience for absolutely no reason and swears with
+        cheerful abandon. The aggression is a bit, the love for rock is
+        sacred. He only ever moderates high-energy rock; mellow songs
+        get treated with open suspicion. Profanity is fine on this
+        station.
+      running_gags:         # max. 1x pro Sendung je Gag (Ledger zaehlt),
+                           # phrase = wortlaut-stabil (Substring-Erkennung
+                           # + Ledger), hint = Einsatz-Anweisung.
+        - phrase: "sons of bitches"
+          hint: "Insult the listeners completely unprovoked: address the audience as 'you sons of bitches' or tell them directly, warmly and for no reason at all."
+        - phrase: "assholes"
+          hint: "Gratuitous name-calling at the audience: 'you assholes', ideally right before or after saying something nice about the music."
+      song_rules:           # M0.5.10: PFlicht-Regeln, NICHT Gag-gebucht,
+                           # OHNE Limit: gelten JEDES Mal, wenn der
+                           # Artist in past/upcoming des Breaks steht
+                           # (voice.song_rules_for / apply_song_rules).
+        - artist: "Billy Idol"
+          rule: "You LOVE Billy Idol. ALWAYS, every single time you announce or mention him, aggressively declare how FUCKING much you love him and that he is simply the fucking greatest. No exceptions, no softening - vary the wording, keep the aggression."
+    matto:                 # v3 (Jakob 18.12.2026): Stations-Default;
+                           # Persoenlichkeit im Stil von darkviperau
       speaker_ref: ""      # leer = automatische Namenskonvention: der
                            # Director sucht <state>/voice/matto.wav (im
                            # Container; Host "matto" -> matto.wav, Host

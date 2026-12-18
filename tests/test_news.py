@@ -394,7 +394,9 @@ class TestNewsSlot(unittest.TestCase):
         self.assertGreater(ns["rest_s"], 60.0)
 
     def test_fall_b_programmwechsel_kein_resume(self):
-        # Naechster Song gehoert zu einer anderen Show: kein Resume
+        # Fenster startet um 15:00 (start_hour): Kette noch im Altfenster,
+        # naechster Song = erster des Zielfensters -> Klammer-Fall:
+        # program_change ohne Schnitt (jump_songs = 0)
         plan = fake_plan()
         win2 = dict(plan["windows"][0])
         win2["key"] = "evening"
@@ -413,6 +415,9 @@ class TestNewsSlot(unittest.TestCase):
         ns = self.slot()
         self.assertFalse(ns["resume"])
         self.assertTrue(ns["program_change"])
+        self.assertEqual(ns["jump_to"], 4)      # Queen = erster Song
+        self.assertEqual(ns["jump_songs"], 0)   # nichts zu schneiden
+        self.assertEqual(ns["early_s"], 0.0)
 
     def test_fall_a_grenze_in_grace_minute(self):
         # Songgrenze in der x:00-Minute: Boundary, kein Interrupt
@@ -436,6 +441,230 @@ class TestNewsSlot(unittest.TestCase):
         ns = self.slot()
         self.assertEqual(ns["mode"], "interrupt")
         self.assertIsNone(ns["idx"])
+
+
+# ----------------------------------------------------- Fenster-Zwang (M0.5.10)
+
+def jump_plan(j_dur=300.0):
+    """Fenster-Zwang-Fixture: afternoon 14-16, evening ab 16:00.
+
+    Grenzen (Plan - 8 s Overlap): D endet 15:37:24, E-H je 192 s,
+    I (400) endet 15:56:44. j_dur=300: J laeuft um 16:00 (idx 9),
+    K (idx 10) folgt im Altfenster, T = 11 (erster Evening-Song)
+    -> Interrupt-Sprung ueber 1 Song. j_dur=248: J endet 16:00:44 in
+    der Grace-Minute -> Boundary mit Schnitt. Alle Songs haben Pfade,
+    damit der M3U-Schnitt assertierbar ist."""
+    def s(i, artist, dur):
+        return {"artist": artist, "title": f"T{i}", "duration_s": dur,
+                "path": f"/music/{i:02d}.mp3"}
+    s14 = [s(0, "Fleetwood Mac", 188.0), s(1, "AC/DC", 1328.0),
+           s(2, "Tame Impala", 1928.0), s(3, "Eagles", 2432.0)]
+    s15 = [s(4, "Artist E", 200.0), s(5, "Artist F", 200.0),
+           s(6, "Artist G", 200.0), s(7, "Artist H", 200.0),
+           s(8, "Artist I", 400.0), s(9, "Artist J", j_dur),
+           s(10, "Artist K", 300.0)]
+    s16 = [s(11, "Artist L", 2000.0), s(12, "Artist M", 2000.0)]
+    return {
+        "date": DAY.isoformat(),
+        "windows": [
+            {"key": "afternoon", "format": "drive",
+             "format_name": "The Afternoon Drive", "mood": "rock",
+             "start_hour": 14, "end_hour": 16,
+             "hours": [{"hour": h, "day_offset": 0, "blocks": [
+                 {"start": f"{h:02d}:00",
+                  "songs": s14 if h == 14 else s15}]}
+                 for h in (14, 15)]},
+            {"key": "evening", "format": "evening",
+             "format_name": "Evening Core", "mood": "rock",
+             "start_hour": 16, "end_hour": 18,
+             "hours": [{"hour": 16, "day_offset": 0, "blocks": [
+                 {"start": "16:00", "songs": s16}]}]},
+        ],
+    }
+
+
+class TestWindowEnforce(unittest.TestCase):
+    """_news_slot_for: Fensterstart-Stunden erzwingen den Sprung."""
+
+    def setUp(self):
+        self.env = NewsEnv(plan=jump_plan())
+        self.addCleanup(self.env.close)
+
+    def slot(self, hour=16):
+        return news._news_slot_for(self.env.state, STATION, dt(hour, 0),
+                                   self.env.onair, 0.0, 45.0)
+
+    def test_interrupt_sprung_ueber_songs(self):
+        ns = self.slot()
+        self.assertEqual(ns["mode"], "interrupt")
+        self.assertEqual(ns["at"], dt(16, 0))
+        self.assertEqual(ns["idx"], 9)          # laufender Song J
+        self.assertTrue(ns["program_change"])
+        self.assertFalse(ns["resume"])         # Fensterstart: nie Resume
+        self.assertEqual(ns["jump_to"], 11)    # erster Evening-Song
+        self.assertEqual(ns["jump_songs"], 1)   # K wird verworfen
+        self.assertEqual(ns["early_s"], 0.0)
+
+    def test_boundary_am_fensterstart_mit_schnitt(self):
+        env2 = NewsEnv(plan=jump_plan(j_dur=248.0))
+        self.addCleanup(env2.close)
+        ns = news._news_slot_for(env2.state, STATION, dt(16, 0),
+                                 env2.onair, 0.0, 45.0)
+        self.assertEqual(ns["mode"], "boundary")
+        self.assertEqual(ns["at"], dt(16, 0, 44))
+        self.assertEqual(ns["idx"], 9)
+        self.assertTrue(ns["program_change"])
+        self.assertEqual(ns["jump_to"], 11)
+        self.assertEqual(ns["jump_songs"], 1)
+        self.assertFalse(ns["resume"])
+
+    def test_frueh_nicht_reparierbar_nur_messung(self):
+        # Wahrheit 30 min frueh: Kette laeuft um 16:00 bereits im
+        # Evening-Fenster -> KEIN Sprung, nur early_s-Messung
+        with open(os.path.join(self.env.state, "truth.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump({"position": 0, "pos_at": dt(13, 30).isoformat()},
+                      f)
+        ns = self.slot()
+        self.assertFalse(ns["program_change"])
+        self.assertTrue(ns["resume"])          # normale 30-s-Regel
+        self.assertGreater(ns["early_s"], 0.0)
+        self.assertIsNone(ns["jump_to"])
+
+    def test_mid_hour_kein_programmstart(self):
+        # 15:00 ist KEINE Fensterstart-Stunde: Kette-Wechsel darf kein
+        # Programm starten (alte Klammer-Logik ist abgeschaltet).
+        ns = self.slot(hour=15)
+        self.assertFalse(ns["program_change"])
+        self.assertIsNone(ns["jump_to"])
+
+
+class TestWindowJumpTick(unittest.TestCase):
+    """news_tick: Sprung im Push-Pfad + Standalone-Erzwingung."""
+
+    def setUp(self):
+        self.env = NewsEnv(plan=jump_plan())
+        self.addCleanup(self.env.close)
+
+    def _m3u(self):
+        with open(os.path.join(self.env.onair, "playlist.m3u"),
+                  encoding="utf-8") as f:
+            return f.read().splitlines()
+
+    def _truth(self):
+        with open(os.path.join(self.env.state, "truth.json"),
+                  encoding="utf-8") as f:
+            return json.load(f)
+
+    @mock.patch("time.sleep")
+    @mock.patch("src.queue.skip_source")
+    @mock.patch("src.queue.push_clip")
+    def test_push_mit_sprung_schneidet_und_ankert(self, mqpush, mskip,
+                                                  _msleep):
+        slot = dt(16, 0)
+        self.env.write_marker(slot, {
+            "status": "rendered", "type": "news", "pushed": False,
+            "slot": slot.isoformat(), "target": slot.isoformat(),
+            "mode": "interrupt", "idx": 9, "rest_s": 96.0,
+            "resume": False, "program_change": True,
+            "jump_to": 11, "jump_songs": 1,
+            "blocks": [{"text": "B1", "host": "marlow",
+                        "clip": "/onair/b1.mp3", "duration_s": 20.0},
+                       {"text": "B2", "host": "june",
+                        "clip": "/onair/b2.mp3", "duration_s": 20.0}],
+            "intro_clip": None, "total_dur": 40.0})
+        news.news_tick(dt(16, 0, 5), STATION, self.env.state,
+                       self.env.onair, self.env.ledger)
+        m = self.env.marker(slot)
+        self.assertEqual(m["status"], "pushed")
+        self.assertTrue(m["window_jump"])
+        self.assertEqual(m["jumped_to"], 11)
+        self.assertEqual(m["jumped_from"], 9)
+        self.assertTrue(m["skipped_rest"])
+        mskip.assert_called_once_with("music")
+        # M3U: nur noch die Evening-Songs ab Sprungziel
+        self.assertEqual(self._m3u(),
+                         ["#EXTM3U", "/music/11.mp3", "/music/12.mp3"])
+        # Wahrheit: Anker auf flat[11], projizierter Start = Block-Ende
+        t = self._truth()
+        self.assertEqual(t["position"], 11)
+        self.assertEqual(t["jumped_from"], 9)
+        self.assertEqual(t["pos_at"], dt(16, 0, 40).isoformat())
+        self.assertIn("hold_until", t)
+
+    @mock.patch("time.sleep")
+    @mock.patch("src.queue.skip_source")
+    @mock.patch("src.queue.push_clip")
+    def test_poll_nach_sprung_kein_ruecksprung(self, mqpush, mskip,
+                                               _msleep):
+        # Duplikat des Sprungziel-Songs frueh im Tag: Der erste ICY des
+        # Sprungziels darf den Sprung nicht als Replay missdeuten
+        # (Hold), die Position haelt (M0.5.10 Sprung-Anker).
+        from src import truth as truthmod
+        plan = jump_plan()
+        plan["windows"][0]["hours"][0]["blocks"][0]["songs"][2] = {
+            "artist": "Artist L", "title": "T11", "duration_s": 1928.0,
+            "path": "/music/dup.mp3"}
+        env = NewsEnv(plan=plan)
+        self.addCleanup(env.close)
+        truthmod.jump_anchor(dt(16, 0), env.state, 11, dt(16, 0, 40),
+                             jumped_from=9)
+        t, _events = truthmod.poll(dt(16, 0, 42), plan,
+                                  {"title": "Artist L - T11"},
+                                  env.state, env.onair)
+        self.assertEqual(t["position"], 11)
+        self.assertEqual(t["title"], "Artist L - T11")
+
+    @mock.patch("time.sleep")
+    @mock.patch("src.queue.skip_source")
+    @mock.patch("src.queue.push_clip")
+    def test_standalone_erzwingung_ohne_news(self, mqpush, mskip,
+                                             _msleep):
+        # News failed: Das Fenster startet TROTZDEM um 16:00.
+        slot = dt(16, 0)
+        self.env.write_marker(slot, {
+            "status": "failed", "type": "news", "pushed": False,
+            "slot": slot.isoformat(), "target": slot.isoformat(),
+            "reason": "Test: Bulletin verworfen"})
+        news.news_tick(dt(16, 0, 10), STATION, self.env.state,
+                       self.env.onair, self.env.ledger)
+        jm = voice.read_marker(self.env.state, "winjump", slot)
+        self.assertIsNotNone(jm)
+        self.assertEqual(jm["status"], "jumped")
+        self.assertEqual(jm["jumped_to"], 11)
+        self.assertEqual(jm["jump_songs"], 1)
+        self.assertTrue(jm["skipped"])
+        self.assertEqual(self._m3u(),
+                         ["#EXTM3U", "/music/11.mp3", "/music/12.mp3"])
+        t = self._truth()
+        self.assertEqual(t["position"], 11)
+        mskip.assert_called_once_with("music")
+        # Idempotenz: zweiter Tick erzwingt NICHT nochmal
+        news.news_tick(dt(16, 0, 20), STATION, self.env.state,
+                       self.env.onair, self.env.ledger)
+        self.assertEqual(mskip.call_count, 1)
+        self.assertEqual(self._truth()["position"], 11)
+
+    @mock.patch("time.sleep")
+    @mock.patch("src.queue.skip_source")
+    @mock.patch("src.queue.push_clip")
+    def test_standalone_laesst_gerenderte_news_in_ruhe(self, mqpush,
+                                                       mskip, _msleep):
+        # News noch in Arbeit: Erzwingung wartet auf den Push-Pfad.
+        slot = dt(16, 0)
+        self.env.write_marker(slot, {
+            "status": "rendered", "type": "news", "pushed": False,
+            "slot": slot.isoformat(),
+            "target": dt(16, 0, 30).isoformat(),
+            "mode": "boundary", "idx": 9, "rest_s": 0.0, "resume": False,
+            "program_change": False, "blocks": [],
+            "intro_clip": None, "total_dur": 40.0})
+        # Push-Fenster noch nicht offen (boundary 16:00:30 - pre_push)
+        news.news_tick(dt(16, 0, 5), STATION, self.env.state,
+                       self.env.onair, self.env.ledger)
+        self.assertIsNone(
+            voice.read_marker(self.env.state, "winjump", slot))
+        self.assertFalse(mskip.called)
 
 
 # ---------------------------------------------------------------- Render

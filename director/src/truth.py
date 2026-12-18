@@ -163,6 +163,50 @@ def cut_playlist_after(flat: list, pos: int, onair_dir: str) -> int:
     return len(lines) - 1
 
 
+def cut_playlist_to(flat: list, start_idx: int, onair_dir: str) -> int:
+    """M3U NEU schneiden, sodass songs[start_idx] der naechste Track ist
+    (M0.5.10 Fenster-Zwang). Wie cut_playlist_after, aber mit explizitem
+    Ziel-Index statt pos+1 - der Fenster-Sprung braucht das, weil er
+    beliebig viele Songs ueberspringt. Rueckgabe: Zeilenzahl."""
+    lines = ["#EXTM3U"]
+    lines += [s.get("path") for (_t0, _t1, s, _w) in flat[max(0, start_idx):]
+              if s.get("path")]
+    dst = os.path.join(onair_dir, "playlist.m3u")
+    os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+    tmp = dst + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, dst)
+    return len(lines) - 1
+
+
+def jump_anchor(now: datetime, state_dir: str, pos: int, pos_at: datetime,
+                jumped_from: int | None = None) -> dict:
+    """Wahrheit auf einen PROJIZIERTEN Start setzen (M0.5.10 Fenster-
+    Zwang): Song `pos` startet real um `pos_at` (z. B. nach dem News-
+    Block). Anders als jump_to_position laeuft kein Song aus: Der
+    Anker sitzt genau auf dem Sprungziel, alle Folge-Grenzen rechnen
+    von dort. Hold (HOLD_MIN) schuetzt die Folgepolls davor, den
+    Sprung als Neustart zu missverstehen; der erste ICY-Titel des
+    Sprungziels aktualisiert die Uhr danach von selbst (Nahdritt)."""
+    now = orchestrate._vienna(now)
+    truth = load_truth(state_dir)
+    truth.update({
+        "day": orchestrate.sende_day(now).isoformat(),
+        "position": int(pos),
+        "pos_at": orchestrate._vienna(pos_at).isoformat(),
+        "title": None,
+        "pending": [],
+        "synced_at": now.isoformat(),
+        "updated": now.isoformat(),
+        "hold_until": (now + timedelta(minutes=HOLD_MIN)).isoformat(),
+    })
+    if jumped_from is not None:
+        truth["jumped_from"] = int(jumped_from)
+    save_truth(state_dir, truth)
+    return truth
+
+
 # ---------------------------------------------------------------- Sync
 
 def _try_sync(flat: list, pending: list) -> int | None:

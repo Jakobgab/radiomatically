@@ -93,6 +93,21 @@ per show, none of them mandatory):
 """
 
 
+def _mandatory_block(items) -> str:
+    """Pflicht-Regeln (M0.5.10, song_rules): Diese Regeln sind AUFTRAEGE,
+    keine Angebote - ohne Limit, ohne Ausnahme, ohne Ledger-Budget."""
+    items = [str(i).strip() for i in (items or []) if str(i).strip()]
+    if not items:
+        return ""
+    lines = "\n".join(f"- {i}" for i in items)
+    return f"""
+MANDATORY for this break - these are orders, not suggestions. Fulfil \
+EVERY one of them, every single time, and weave them naturally into \
+the line. Vary the wording, never skip one:
+{lines}
+"""
+
+
 def break_user_prompt(context: dict) -> str:
     """User-Prompt je Break-Typ (SPEC 1.1/1.5).
 
@@ -102,6 +117,7 @@ def break_user_prompt(context: dict) -> str:
     """
     btype = context.get("type", "intro")
     gags = _gags_block(context.get("gags") or [])
+    mand = _mandatory_block(context.get("mandatory"))
     if btype == "backannounce":
         return f"""\
 Write ONE short radio line for the next host break.
@@ -114,7 +130,7 @@ Coming up next: {_songs(context['upcoming'])}
 This is a backannounce break: name one of the songs that just played \
 ("that was ... by ..."), add one short personal comment about it, and \
 optionally bridge into what is coming next.
-{gags}
+{gags}{mand}
 {context['ledger_digest']}
 
 Do not repeat any of the recently said lines."""
@@ -135,7 +151,7 @@ after the bulletin, exactly where it stopped. Give a quick time check,
 wrap up the hour, and lead into the news - and mention that the song
 comes right back after them. Do NOT say goodbye to the show, do NOT
 announce any other show.
-{gags}
+{gags}{mand}
 {context['ledger_digest']}
 
 Do not repeat any of the recently said lines."""
@@ -155,7 +171,7 @@ quick time check, wrap up the current show, then hand over to the
 news - and tease the next show by name and its opening songs. The
 songs listed above ARE the opening songs of that next show - present
 them as its start, NOT as songs before it.
-{gags}
+{gags}{mand}
 {context['ledger_digest']}
 
 Do not repeat any of the recently said lines."""
@@ -172,7 +188,7 @@ ends here and the news take over. Give a quick time check, wrap up the
 hour, and lead into the news. The show ({context['show']}) CONTINUES
 after the news - do NOT say goodbye to the show, do NOT announce any
 other show; tease the songs coming up next as part of the same show.
-{gags}
+{gags}{mand}
 {context['ledger_digest']}
 
 Do not repeat any of the recently said lines."""
@@ -190,7 +206,7 @@ This is the intro break at the START of a NEW program: welcome the \
 listener into the show by name, set its vibe, and tease one of the \
 opening songs. This is the first time this program is introduced \
 today - a real welcome moment.
-{gags}
+{gags}{mand}
 {context['ledger_digest']}
 
 Do not repeat any of the recently said lines."""
@@ -208,7 +224,7 @@ news. Do NOT introduce the show again and do NOT welcome the listener \
 as if it just started. One short rejoin line in the spirit of \
 "still with us on {context['show']}" plus a tease of what is coming \
 up next.
-{gags}
+{gags}{mand}
 {context['ledger_digest']}
 
 Do not repeat any of the recently said lines."""

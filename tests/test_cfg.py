@@ -91,6 +91,34 @@ plain: value # noch einer
             self.assertIn("seeds", fmt["formats"][win["formats"][0]])
         self.assertEqual(conf["station"]["language"], "en")
 
+    def test_benni_und_fensterzwang_konfiguriert(self):
+        """M0.5.10: Host 2 Benni + Fenster-Fuellung muessen sauber
+        laden (auch ohne PyYAML, Mini-Parser)."""
+        repo = os.path.join(os.path.dirname(__file__), "..")
+        conf = cfg.load_configs(os.path.join(repo, "config"))
+        st = conf["station"]
+        hosts = st["hosts"]
+        self.assertEqual(hosts["news_hosts"], ["matto", "benni"])
+        b = hosts["definitions"]["benni"]
+        self.assertIn("personality", b)
+        self.assertEqual([g["phrase"] for g in b["running_gags"]],
+                         ["sons of bitches", "assholes"])
+        rules = b["song_rules"]
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0]["artist"], "Billy Idol")
+        self.assertIn("FUCKING", rules[0]["rule"])
+        # Matto bleibt vollstaendig (Mini-Parser-Fix M0.5.10: gefaltete
+        # personality-Bloecke duerfen keine Folge-Keys verschlucken)
+        m = hosts["definitions"]["matto"]
+        self.assertTrue(m.get("personality"))
+        self.assertTrue(m.get("running_gags"))
+        # Benni moderiert die drei High-Energy-Formate
+        fmts = conf["formats"]["formats"]
+        for f in ("afternoon_drive", "eighties_overdrive", "guitar_hour"):
+            self.assertEqual(fmts[f].get("host"), "benni", f)
+        # Fenster-Fuellung konfiguriert
+        self.assertEqual(st["day"].get("window_margin_min"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

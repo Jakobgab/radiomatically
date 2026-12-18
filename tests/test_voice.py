@@ -635,6 +635,128 @@ class TestIntroTarget(unittest.TestCase):
         # Grenze: 14:57:00 + 400 - 8 = 15:03:32
         self.assertEqual(t["at"], dt(15, 3, 32))
 
+    def test_fenstersprung_intro_gehoert_zur_neuen_show(self):
+        # M0.5.10: program_change + jump_to -> Intro am Sprungziel,
+        # NICHT am (weit entfernten) alten idx (sonst waere die Show
+        # des SKIPPPTEN Lieds die falsche).
+        m = {"status": "rendered", "target": dt(15, 0).isoformat(),
+             "mode": "interrupt", "idx": 1, "rest_s": 500.0,
+             "resume": False, "program_change": True, "jump_to": 4,
+             "total_dur": 45.0, "outro_dur": 10.0}
+        t = voice._intro_target(m, self.clock)
+        self.assertEqual(t["case"], "after_news")
+        self.assertEqual(t["idx"], 3)          # jump_to - 1
+        self.assertEqual(t["at"], dt(15, 0, 55))
+        # Ohne Sprung waere idx = 1 (Song 2): Regressionsschutz
+        m2 = dict(m, program_change=False, jump_to=None, resume=True)
+        t2 = voice._intro_target(m2, self.clock)
+        self.assertEqual(t2["case"], "after_resume")
+        self.assertEqual(t2["idx"], 1)
+
+
+class TestWindowJumpContext(unittest.TestCase):
+    """M0.5.10: Outro-Kontext am Fenster-Sprung zeigt die NEUE Show."""
+
+    def setUp(self):
+        # zwei Fenster: Songs 0-3 afternoon, Songs 4-5 late night
+        plan = fake_plan(songs=SONGS[:4])
+        plan["windows"].append({
+            "key": "late_night", "format": "late",
+            "format_name": "Late Night", "mood": "mellow",
+            "start_hour": 15, "end_hour": 18,
+            "hours": [{"hour": 15, "day_offset": 0, "blocks": [
+                {"start": "15:40", "songs": SONGS[4:]}]}]})
+        self.flat = orchestrate._flatten(plan)
+
+    def test_outro_next_idx_override(self):
+        # Ohne Override: Grenze 1 liegt mitten im Altfenster -> kein
+        # next_show, upcoming = getilgte Altfenster-Songs.
+        ctx = voice.context_for_break(self.flat, dt(15, 0), 1, "outro")
+        self.assertEqual(ctx["next_show"], "")
+        self.assertEqual(ctx["show"], "The Afternoon Drive")
+        # Mit Override (Sprungziel 4): NEUE Show + deren Openers
+        ctx2 = voice.context_for_break(self.flat, dt(15, 0), 1, "outro",
+                                       next_idx=3)
+        self.assertEqual(ctx2["next_show"], "Late Night")
+        self.assertEqual(ctx2["show"], "Late Night")
+        self.assertEqual(ctx2["upcoming"],
+                         ["Steely Dan - Deacon Blues",
+                          "Pink Floyd - Echoes"])
+        # past bleibt der gerade endende (alte) Song
+        self.assertEqual(ctx2["past"], ["AC/DC - Highway to Hell"])
+
+
+class TestSongRules(unittest.TestCase):
+    """M0.5.10: Pflicht-Regeln (Benni/Billy Idol) - ohne Limit, ohne
+    Ledger-Buchung, dafuer im Prompt als MANDATORY und in der
+    Validierung von den Floskel-Patterns geschuetzt."""
+
+    BENNI = {
+        "hosts": {
+            "default_host": "benni",
+            "definitions": {
+                "benni": {
+                    "speaker_ref": "",
+                    "song_rules": [{
+                        "artist": "Billy Idol",
+                        "rule": "ALWAYS aggressively declare how FUCKING "
+                                "much you love him and that he is simply "
+                                "the fucking greatest."}],
+                }},
+        }}
+
+    def test_rules_geladen(self):
+        rules = voice.song_rules_for(self.BENNI, "benni")
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0]["artist"], "Billy Idol")
+        self.assertEqual(voice.song_rules_for(self.BENNI, "marlow"), [])
+        self.assertEqual(voice.song_rules_for(None, "benni"), [])
+
+    def test_apply_nur_bei_artist_treffer(self):
+        ctx = {"past": ["AC/DC - Highway to Hell"],
+               "upcoming": ["Billy Idol - Rebel Yell"]}
+        voice.apply_song_rules(self.BENNI, "benni", ctx)
+        self.assertEqual(len(ctx["mandatory"]), 1)
+        self.assertIn("FUCKING", ctx["mandatory"][0])
+        # Ohne Billy Idol in past/upcoming: keine Pflicht
+        ctx2 = {"past": ["AC/DC - Highway to Hell"],
+                "upcoming": ["Toto - Rosanna"]}
+        voice.apply_song_rules(self.BENNI, "benni", ctx2)
+        self.assertNotIn("mandatory", ctx2)
+
+    def test_mandatory_im_prompt(self):
+        ctx = {"type": "backannounce", "time": "4:05 in the afternoon",
+               "show": "The Afternoon Drive", "daypart": "afternoon",
+               "vibe": "rock", "past": ["Billy Idol - Rebel Yell"],
+               "upcoming": ["Def Leppard - Photograph"],
+               "next_show": "", "program_start": False,
+               "news_block": {}, "host": "benni", "gags": [],
+               "gag_phrases": [], "ledger_digest": "",
+               "mandatory": ["Declare your love for Billy Idol."]}
+        prompt = persona.break_user_prompt(ctx)
+        self.assertIn("MANDATORY", prompt)
+        self.assertIn("Declare your love for Billy Idol.", prompt)
+        # Ohne mandatory kein Block
+        ctx2 = dict(ctx, mandatory=[])
+        self.assertNotIn("MANDATORY", persona.break_user_prompt(ctx2))
+
+    def test_liebesbekundung_strip(self):
+        # Die Pflicht-Floskeln duerfen die 5-Gramm-Pruefung nicht
+        # toeten (unbegrenzter Einsatz, siehe FIXED_PHRASE_PATTERNS).
+        t = voice.strip_fixed_phrases(
+            "That was Rebel Yell. I cannot tell you how fucking much I "
+            "love this man, he is the fucking greatest, period. Rock on.")
+        self.assertNotIn("fucking", t)
+        self.assertIn("Rock on.", t)
+
+    def test_resolve_host_benni_pro_format(self):
+        fmts = {"formats": {"drive": {"host": "benni"},
+                            "other": {}}}
+        self.assertEqual(voice.resolve_host(self.BENNI, fmts, "drive",
+                                            "2027-01-15"), "benni")
+        self.assertEqual(voice.resolve_host(self.BENNI, fmts, "other",
+                                           "2027-01-15"), "benni")
+
 
 class TestIntroPushDue(unittest.TestCase):
     def setUp(self):

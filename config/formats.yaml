@@ -46,12 +46,19 @@
 #                       Das Outro ist Teil des untrennbaren Outro+News-
 #                       Blocks, die Show verabschiedet sich selbst (v2.1)
 #   host: "<id>"        PRO FORMAT genau EIN Host (v3, Jakob 18.12.2026;
-#                       station.yaml hosts.definitions)
+#                       station.yaml hosts.definitions). M0.5.10: Benni
+#                       (aggressiver High-Energy-Rock-Host) bekommt die
+#                       Afternoon-Formate 13-17 (afternoon_drive,
+#                       eighties_overdrive, guitar_hour) - genau dort
+#                       liegen auch die Billy-Idol-Seeds fuer seine
+#                       Pflicht-Liebesbekundung (song_rules). Matto
+#                       bleibt Default fuer alles andere.
 #   host: [a, b]        Liste: deterministische Zufallsauswahl EINES
 #                       Hosts pro Sendung (Seed Tag|Format) - alle Zeilen
 #                       derselben Show sprechen denselben Host. Aufgabe-
 #                       spezifische hosts:-Maps gibt es nicht mehr; die
-#                       News behalten news_hosts (Alternierung).
+#                       News behalten news_hosts (Alternierung, nur
+#                       Stimme - bei News gilt nie eine Persona).
 #   Intro-Clip:        KEIN intro_clip-Key mehr - die Datei wird per
 #                       Namenskonvention erkannt: <onair>/imaging/
 #                       intro_<fmt_key>.mp3 (Format "album_marathon" ->
@@ -190,6 +197,7 @@ formats:
 
   afternoon_drive:
     name: "The Afternoon Drive"
+    host: "benni"       # M0.5.10: Benni moderiert (High-Energy-Rock)
     seeds:
       - "Billy Idol - Rebel Yell"
       - "Def Leppard - Photograph"
@@ -199,6 +207,7 @@ formats:
 
   eighties_overdrive:
     name: "80s Overdrive"
+    host: "benni"       # M0.5.10: Benni moderiert (High-Energy-Rock)
     seeds:
       - "Billy Idol - White Wedding, Pt. 1"
       - "Toto - Rosanna"
@@ -209,6 +218,7 @@ formats:
 
   guitar_hour:
     name: "Guitar Hour"
+    host: "benni"       # M0.5.10: Benni moderiert (High-Energy-Rock)
     seeds:
       - "Pearl Jam - Daughter"
       - "Led Zeppelin - Good Times Bad Times"

@@ -1,6 +1,6 @@
 # Radiomatically
 
-24/7-Radiosender fürs Homelab: ein KI-Host, der zwischen den Songs dazwischenquatscht, Musik aus der eigenen Bibliothek, News zur vollen Stunde. Läuft als Docker-Compose-Stack auf `vm-services`, Empfang über den Icecast-Stream im LAN/Tailnet. Nicht öffentlich (GEMA). **Stationsprache: Englisch** (Entscheidung 15.12.2026). **On air heißt der Sender The B-Side** (Entscheidung 18.12.2026); *Radiomatically* ist nur der Projektname (SPEC 0) und wird nie gesagt.
+24/7-Radiosender fürs Homelab: KI-Hosts, die zwischen den Songs dazwischenquatschen, Musik aus der eigenen Bibliothek, News zur vollen Stunde. Läuft als Docker-Compose-Stack auf `vm-services`, Empfang über den Icecast-Stream im LAN/Tailnet. Nicht öffentlich (GEMA). **Stationsprache: Englisch** (Entscheidung 15.12.2026). **On air heißt der Sender The B-Side** (Entscheidung 18.12.2026); *Radiomatically* ist nur der Projektname (SPEC 0) und wird nie gesagt.
 
 ## Architektur
 
@@ -45,6 +45,15 @@ docker compose up -d
 
 Wichtig: `MUSIC_DIR` in `.env` muss auf den NFS-Mount von `tank/jellyfin-media/musik` zeigen (dort, wo ihn vm-services sieht).
 
+## Hosts (Host-Modell v3)
+
+Zwei Hosts (station.yaml `hosts:`), PRO Show-Format genau einer (formats.yaml `host:`):
+
+- **Matto** (Stations-Default): sharp-tongued, deadpan, im Stil von darkviperau.
+- **Benni** (seit M0.5.10): lustig, leicht aggressiv, moderiert die High-Energy-Rock-Formate 13-17 und beleidigt das Publikum gern grundlos; kündigt er Billy Idol an, bekennt er jedes Mal aggressiv seine Fucking-Liebe (Pflicht-Regel, `song_rules`).
+
+News-Hosts sind davon getrennt (`news_hosts: [matto, benni]`): Die Bulletin-Blöcke alternieren logisch, bei den News gilt bewusst KEINE Persona, nur die Stimme. Stimmen je Host per Namenskonvention `<state>/voice/<host_id>.wav`.
+
 ## TTS: llama-server auf der P100 (Empfehlung)
 
 Orpheus ist aus dem aktuellen llama.cpp entfernt worden; der Plan ist stattdessen ein **zweiter llama-server auf vm-intelligence** mit einem TTS-GGUF (Empfehlung: ZONOS3-Mini oder Chatterbox Turbo, Details und Compose-Snippet in [docs/DESIGN.md](docs/DESIGN.md)). Der Director spricht ihn per HTTP an (`llamacpp`-Engine, OpenAI-kompatibel).
@@ -81,8 +90,10 @@ Alle Einstellungen über `.env` (siehe `.env.example`). Design-Details, Programm
 - [x] TTS-Interface + Piper-Engine (Rückfall, englische Stimme ryan-high)
 - [x] Stationsprache Englisch (15.12.2026)
 - [x] Orpheus geprüft und gestrichen (raus aus llama.cpp) -> llamacpp-Engine für llama-server-TTS (ZONOS3-Mini / Chatterbox Turbo)
+- [x] Host-Modell v3: Persona & Running Gags je Host, Matto + Benni (M0.5.10), News-Host-Alternierung ohne Persona
+- [x] Programmschema: Mood-Grid, Tagesplan, Stundenuhr 57 min/h + Auffüll-Schwanz (M0.5.9g)
+- [x] Fenster-Zwang: Programme laufen nur in ihrem Programmfenster, Laufzeit-Sprung + Build-seitige Fenster-Füllung (M0.5.10)
 - [ ] TTS-Engine-Entscheidung nach Probeclips auf der P100 (vs. Piper-Rückfall)
-- [ ] Persona / Host-Charakter ausarbeiten (bewusst auf später verschoben)
 - [ ] Ducking (Stimme über Musik) statt Unterbrechung, sobald Liquidsoap-Version verifiziert
 - [ ] AudioMuse-Mood-Daten für tageszeitbasierte Song-Auswahl einbinden
 - [ ] Jingles / Station-IDs, Wetter

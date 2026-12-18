@@ -708,6 +708,9 @@ def _slots_data(args) -> dict:
                     "rest_s": marker.get("rest_s"),
                     "resume": marker.get("resume"),
                     "program_change": marker.get("program_change"),
+                    "jump_to": marker.get("jump_to"),
+                    "jump_songs": marker.get("jump_songs"),
+                    "early_s": marker.get("early_s"),
                     "intro_dur": marker.get("intro_dur"),
                     "total_dur": marker.get("total_dur"),
                     "blocks": [{"host": b.get("host"),
@@ -730,13 +733,23 @@ def _slots_data(args) -> dict:
                            "target": _iso(ns["at"]), "idx": ns["idx"],
                            "rest_s": round(float(ns["rest_s"] or 0), 1),
                            "resume": ns["resume"],
-                           "program_change": ns["program_change"]})
+                           "program_change": ns["program_change"],
+                           "jump_to": ns.get("jump_to"),
+                           "jump_songs": ns.get("jump_songs"),
+                           "early_s": ns.get("early_s")})
             if nd.get("mode") == "interrupt":
                 if nd.get("resume"):
                     nd["resume_reason"] = "Resume: Song setzt danach fort"
                 elif nd.get("program_change"):
-                    nd["resume_reason"] = ("Programmwechsel: Rest "
-                                           "entfaellt, neue Show startet")
+                    js = int(nd.get("jump_songs") or 0)
+                    nd["resume_reason"] = (
+                        f"Fenster-Zwang: neue Show startet, {js} Songs "
+                        f"uebersprungen" if js else
+                        "Fenster-Zwang: naechster Song = Fensterstart")
+                elif nd.get("early_s"):
+                    nd["resume_reason"] = (
+                        f"FRUEH-Verstoss: Kette {float(nd.get('early_s') or 0):.0f} s"
+                        " vor dem Fenster (nicht reparierbar)")
                 elif nd.get("idx") is None and nd.get("forecast"):
                     nd["resume_reason"] = ("kein laufender Song im "
                                            "Fenster (Luecke oder vor "
@@ -923,8 +936,13 @@ def _print_slots(data: dict, show_songs: bool = True) -> None:
                 print(f"  News:   Status {n.get('status') or 'ohne Marker'}"
                       f" ({n.get('reason') or 'kein Ziel bekannt'})")
             elif n.get("mode") == "boundary":
+                note = ""
+                if n.get("program_change"):
+                    note = (f", FENSTER-ZWANG: M3U auf den Fensterstart "
+                            f"geschnitten ({int(n.get('jump_songs') or 0)} "
+                            f"Songs verworfen)")
                 print(f"  News:   Songrand {_hms(n['target'])} "
-                      f"(nichts wird geschnitten)")
+                      f"(nichts wird geschnitten){note}")
             else:
                 reason = n.get("resume_reason") or ""
                 print(f"  News:   Interrupt {_hms(n['target'])}, "

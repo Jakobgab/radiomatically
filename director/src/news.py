@@ -46,6 +46,8 @@ from src import orchestrate, persona, voice
 log = logging.getLogger("radiomatically.news")
 
 NEWS_TYPE = "news"
+WINJUMP_TYPE = "winjump"   # M0.5.10: Standalone-Fenstererzwingung
+ENFORCE_WINDOW_MAX_S = 600  # so lange nach x:00 wird ohne News erzwungen
 DEFAULT_RENDER_LEAD_MIN = 10
 RECENT_NEWS_WINDOW_H = 6.0   # Story-Dedupe-Fenster: so lange zaehlt eine
                              # gesendete Meldung als "alt" fuer den Prompt
@@ -374,10 +376,22 @@ def _news_slot_for(state_dir: str, station_cfg: dict, slot: datetime,
                    blocks_dur: float) -> dict:
     """News-Slot + Resume-/Skip-Entscheidung aus der Playout-Uhr (SPEC 1.5).
 
-    Rueckgabe: {mode, at, idx, rest_s, resume, program_change}. Wird beim
-    RENDER berechnet (die Uhr ist deterministisch; zwischen :50 und :00
-    verschiebt die Wahrheit Grenzen nur um Sekunden - der Push waehlt
-    die Queue danach, die track_sensitive-Queue nimmt die echte Grenze).
+    Rueckgabe: {mode, at, idx, rest_s, resume, program_change, jump_to,
+    jump_songs, early_s}. Wird beim RENDER berechnet (die Uhr ist
+    deterministisch; zwischen :50 und :00 verschiebt die Wahrheit
+    Grenzen nur um Sekunden - der Push waehlt die Queue danach, die
+    track_sensitive-Queue nimmt die echte Grenze).
+
+    M0.5.10 FENSTER-ZWANG (Jakob 18.12.2026: "die Programmfenster sind
+    heilig"): Ein Programmwechsel wird NUR noch am echten Fensterstart
+    (Wanduhr-Stunde mit plan-maessigem start_hour) erkannt und
+    ERZWUNGEN. Wenn die Kette noch im Altfenster haengt, springt der
+    Push an den ersten Song des Zielfensters (jump_to): M3U-Schnitt,
+    uebersprungene Songs = jump_songs. Die Kette im Zielfenster (oder
+    dahinter) ist ein FRUEH-Verstoss (early_s > 0): runtime nicht
+    reparierbar, nur Messung - die Build-Seite (F-Fuellung, daybuild)
+    ist die Antwort darauf. Mid-Window-Wechsel der Kette (alte
+    Klammer-Logik) loesen KEINEN Programmstart mehr aus.
     """
     from src import clock as clockmod
     from src import schedule, truth as truthmod
@@ -385,28 +399,90 @@ def _news_slot_for(state_dir: str, station_cfg: dict, slot: datetime,
     plan = schedule.load_plan(state_dir, day)
     if not plan:
         return {"mode": "interrupt", "at": slot, "idx": None,
-                "rest_s": 0.0, "resume": False, "program_change": False}
+                "rest_s": 0.0, "resume": False, "program_change": False,
+                "jump_to": None, "jump_songs": 0, "early_s": 0.0}
     flat = orchestrate._flatten(plan)
     truth_state = truthmod.load_truth(state_dir)
     clock = clockmod.build_clock(state_dir, plan, truth_state, station_cfg)
     if clock is None:
         return {"mode": "interrupt", "at": slot, "idx": None,
-                "rest_s": 0.0, "resume": False, "program_change": False}
+                "rest_s": 0.0, "resume": False, "program_change": False,
+                "jump_to": None, "jump_songs": 0, "early_s": 0.0}
+    # Zielfenster = Fenster, das plan-maessig zu dieser Stunde startet
+    target_win = next((w for w in plan.get("windows", [])
+                       if int(w.get("start_hour") or -1) == slot.hour), None)
+    jump_to, jump_songs, early_s = None, 0, 0.0
+    program_change = False
+    if target_win is not None:
+        jump_to = next((i for i, (_t0, _t1, _s, w) in enumerate(flat)
+                        if (w or {}).get("key") == target_win.get("key")),
+                       None)
     ns = clockmod.news_slot(clock, slot)
     if ns["mode"] == "boundary":
+        idx = ns["idx"]
+        if target_win is not None:
+            nxt = (flat[idx + 1][3] or {}) \
+                if idx is not None and 0 <= idx + 1 < len(flat) else {}
+            if jump_to is None:
+                log.warning("News %s: Fenster %s startet, ist aber leer - "
+                             "Fenster-Zwang nicht moeglich", slot,
+                             target_win.get("key"))
+            elif nxt.get("key") == target_win.get("key"):
+                # Kette steht schon am Fensterstart (oder dahinter)
+                if idx + 1 != jump_to:
+                    early_s = max(
+                        0.0, (slot - clock.start(jump_to)).total_seconds())
+                    log.warning("News %s: FRUEH-Verstoss, Fenster %s "
+                                "startete %.0f s vor der Wanduhr - nicht "
+                                "reparierbar, nur Messung", slot,
+                                target_win.get("key"), early_s)
+                else:
+                    program_change = True       # Klammer: Cut unnoetig
+            else:
+                program_change = True
+                jump_songs = jump_to - idx - 1 if idx is not None else 0
         return {"mode": "boundary", "at": ns["at"], "idx": ns["idx"],
-                "rest_s": 0.0, "resume": False, "program_change": False}
+                "rest_s": 0.0, "resume": False,
+                "program_change": program_change,
+                "jump_to": jump_to if program_change else None,
+                "jump_songs": jump_songs, "early_s": round(early_s, 1)}
     idx = ns.get("idx")
     rest = float(ns.get("rest_s") or 0.0)
-    program_change = False
-    if idx is not None and 0 <= idx + 1 < len(flat):
-        old_win = flat[idx][3] or {}
-        new_win = flat[idx + 1][3] or {}
-        program_change = new_win.get("key") != old_win.get("key")
+    if target_win is not None:
+        cur = (flat[idx][3] or {}) \
+            if idx is not None and 0 <= idx < len(flat) else {}
+        nxt = (flat[idx + 1][3] or {}) \
+            if idx is not None and 0 <= idx + 1 < len(flat) else {}
+        if jump_to is None:
+            log.warning("News %s: Fenster %s startet, ist aber leer - "
+                        "Fenster-Zwang nicht moeglich", slot,
+                        target_win.get("key"))
+        elif cur.get("key") == target_win.get("key"):
+            # Der laufende Song gehoert schon zum Zielfenster: Der Start
+            # war frueher als die Wanduhr -> messen, nicht reparieren.
+            early_s = max(0.0,
+                          (slot - clock.start(jump_to)).total_seconds())
+            log.warning("News %s: FRUEH-Verstoss, Fenster %s laeuft "
+                        "bereits (seit %.0f s) - nicht reparierbar, nur "
+                        "Messung", slot, target_win.get("key"), early_s)
+        elif nxt.get("key") == target_win.get("key") and idx + 1 == jump_to:
+            program_change = True               # Klammer: Cut unnoetig
+        elif nxt.get("key") == target_win.get("key"):
+            early_s = max(0.0,
+                          (slot - clock.start(jump_to)).total_seconds())
+            log.warning("News %s: FRUEH-Verstoss, Fenster %s laeuft "
+                        "bereits (seit %.0f s) - nicht reparierbar, nur "
+                        "Messung", slot, target_win.get("key"), early_s)
+        else:
+            # Kette haengt im Altfenster: NEUES PROGRAMM ERZWINGEN
+            program_change = True
+            jump_songs = jump_to - idx - 1 if idx is not None else 0
     resume = (not program_change
               and rest > news_conf(station_cfg)["min_rest_resume_s"])
     return {"mode": "interrupt", "at": slot, "idx": idx, "rest_s": rest,
-            "resume": resume, "program_change": program_change}
+            "resume": resume, "program_change": program_change,
+            "jump_to": jump_to if program_change else None,
+            "jump_songs": jump_songs, "early_s": round(early_s, 1)}
 
 
 def render_news_job(slot: datetime, station_cfg: dict, state_dir: str,
@@ -482,12 +558,22 @@ def render_news_job(slot: datetime, station_cfg: dict, state_dir: str,
               "mode": ns["mode"], "idx": ns["idx"],
               "rest_s": round(ns["rest_s"], 1), "resume": ns["resume"],
               "program_change": ns["program_change"],
+              "jump_to": ns.get("jump_to"),
+              "jump_songs": int(ns.get("jump_songs") or 0),
+              "early_s": ns.get("early_s", 0.0),
               "blocks": rendered, "intro_clip": intro_clip,
               "intro_dur": round(intro_dur, 1),
               "total_dur": round(total, 1), "pushed": False}
     voice.write_marker(state_dir, NEWS_TYPE, slot, marker)
     log.info("News %s gerendert: %d Bloecke (Hosts %s), %.1f s, Modus %s",
              slot, len(rendered), hosts, total, ns["mode"])
+    if ns["program_change"]:
+        log.info("Fenster-Zwang %s: neue Show ab flat[%s], %d Songs "
+                 "uebersprungen", slot, ns.get("jump_to"),
+                 int(ns.get("jump_songs") or 0))
+    elif ns.get("early_s"):
+        log.warning("News %s: FRUEH-Verstoss (%.0f s) gemessen", slot,
+                    float(ns.get("early_s") or 0))
     return marker
 
 
@@ -530,6 +616,145 @@ def _skip_rest_now() -> None:
     from src import queue
     time.sleep(SKIP_SETTLE_S)
     queue.skip_source("music")
+
+
+# ----------------------------------------------------- Fenster-Zwang (M0.5.10)
+
+def _window_jump(slot: datetime, marker: dict, now: datetime,
+                 state_dir: str, onair_dir: str, skip: bool) -> dict:
+    """Fensterstart ERZWINGEN (M0.5.10): M3U auf das Sprungziel
+    (jump_to) schneiden, Wahrheit an der projektiven Startzeit des
+    Zielfensters verankern. skip=True (Interrupt): zusaetzlich den
+    laufenden Song abschneiden, damit das neue Programm direkt nach
+    dem Bulletin startet; skip=False (Boundary): der alte Song endet
+    am Songrand, das neue Programm folgt dem Block.
+
+    Rueckgabe: Marker-Felder ({'window_jump': True, 'jumped_to': T,
+    'jumped_from': idx}) fuer den News-Marker."""
+    from src import schedule, truth as truthmod
+    day = orchestrate.sende_day(slot)
+    plan = schedule.load_plan(state_dir, day)
+    flat = orchestrate._flatten(plan) if plan else []
+    jump_to = int(marker.get("jump_to"))
+    idx = marker.get("idx")
+    block_dur = (float(marker.get("total_dur") or 0)
+                 + float(marker.get("outro_dur") or 0))
+    # Projektive Startzeit des neuen Fensters: Block-Start + Block-Dauer
+    # (ohne Song-Rest - resume gibt es am Fensterstart nie).
+    start_at = orchestrate._vienna(
+        datetime.fromisoformat(marker["target"])) \
+        + timedelta(seconds=block_dur)
+    n_lines = truthmod.cut_playlist_to(flat, jump_to, onair_dir)
+    truthmod.jump_anchor(now, state_dir, jump_to, start_at,
+                         jumped_from=idx)
+    log.info("FENSTER-ZWANG %s: M3U auf %d Zeilen geschnitten, Anker auf "
+             "flat[%s] (Start ~%s), %d Songs des Altfensters verworfen",
+             slot, n_lines, jump_to, start_at.strftime("%H:%M:%S"),
+             int(marker.get("jump_songs") or 0))
+    fields = {"window_jump": True, "jumped_to": jump_to,
+              "jumped_from": idx}
+    if skip:
+        try:
+            _skip_rest_now()
+            fields["skipped_rest"] = True
+        except Exception as exc:  # noqa: BLE001 - Musik laeuft weiter
+            log.warning("music.skip beim Fenster-Sprung fehlgeschlagen "
+                        "(%s) - alter Song spielt nach dem Bulletin aus",
+                        exc)
+    return fields
+
+
+def _enforce_window_start(now: datetime, station_cfg: dict,
+                          state_dir: str, onair_dir: str) -> None:
+    """Standalone-Fenstererzwingung (M0.5.10): Startet um eine
+    Fensterstart-Stunde das neue Programm AUCH DANN, wenn die News
+    ausgefallen sind (failed/skipped) oder nie gerendert wurden.
+    Der Sprung (M3U-Cut + music.skip) laeuft um x:00 - ohne Bulletin.
+    Idempotent ueber den winjump-Marker; laeuft NUR in News-Stunden
+    (02:00 macht der Swap-Job, main.py)."""
+    from src import clock as clockmod
+    from src import schedule, truth as truthmod
+    conf = news_conf(station_cfg)
+    if now.hour not in conf["hours"]:
+        return
+    slot = _planned_hour(orchestrate.sende_day(now), now.hour)
+    if not (slot <= now <= slot + timedelta(seconds=ENFORCE_WINDOW_MAX_S)):
+        return
+    marker = voice.read_marker(state_dir, NEWS_TYPE, slot)
+    if marker and marker.get("status") in ("rendered", "pushed",
+                                          "rendering", "planned") \
+            and now <= slot + timedelta(seconds=60):
+        return          # News (oder ihr Sprung) kommen noch / kamen;
+                        # nach x:01 sind planned/rendering tot -> erzwingen
+    if voice.read_marker(state_dir, WINJUMP_TYPE, slot):
+        return          # schon erzwungen (oder als unmoeglich vermerkt)
+    plan = schedule.load_plan(state_dir, orchestrate.sende_day(slot))
+    if not plan:
+        return
+    flat = orchestrate._flatten(plan)
+    target_win = next((w for w in plan.get("windows", [])
+                       if int(w.get("start_hour") or -1) == slot.hour), None)
+    if target_win is None:
+        return          # keine Fensterstart-Stunde
+    jump_to = next((i for i, (_t0, _t1, _s, w) in enumerate(flat)
+                    if (w or {}).get("key") == target_win.get("key")), None)
+    if jump_to is None:
+        voice.write_marker(state_dir, WINJUMP_TYPE, slot,
+                           {"status": "empty", "type": WINJUMP_TYPE,
+                            "slot": slot.isoformat(), "pushed": True,
+                            "reason": "Zielfenster leer"})
+        log.warning("Fenster-Zwang %s: Fenster %s ist LEER - Programm "
+                    "startet nicht (Formate justieren)", slot,
+                    target_win.get("key"))
+        return
+    truth_state = truthmod.load_truth(state_dir)
+    clock = clockmod.build_clock(state_dir, plan, truth_state, station_cfg)
+    playing = clock.playing_at(now) if clock else None
+    idx = playing[0] if playing else None
+    if idx is None or not (0 <= idx < len(flat)):
+        voice.write_marker(state_dir, WINJUMP_TYPE, slot,
+                           {"status": "unknown", "type": WINJUMP_TYPE,
+                            "slot": slot.isoformat(), "pushed": True,
+                            "reason": "Playout-Uhr weiss nicht, was "
+                                      "laeuft"})
+        log.warning("Fenster-Zwang %s: Playout-Uhr weiss nicht, was "
+                    "laeuft - kein Sprung", slot)
+        return
+    cur_win = flat[idx][3] or {}
+    if cur_win.get("key") == target_win.get("key") or idx >= jump_to:
+        voice.write_marker(state_dir, WINJUMP_TYPE, slot,
+                           {"status": "early", "type": WINJUMP_TYPE,
+                            "slot": slot.isoformat(), "pushed": True,
+                            "reason": "Kette bereits im Zielfenster "
+                                      "(Frueh-Verstoss)"})
+        log.warning("Fenster-Zwang %s: Kette laeuft bereits in %s - "
+                    "Frueh-Verstoss, nichts zu erzwingen", slot,
+                    target_win.get("key"))
+        return
+    from src import queue
+    n_lines = truthmod.cut_playlist_to(flat, jump_to, onair_dir)
+    truthmod.jump_anchor(now, state_dir, jump_to,
+                         now + timedelta(seconds=SKIP_SETTLE_S),
+                         jumped_from=idx)
+    try:
+        time.sleep(SKIP_SETTLE_S)
+        queue.skip_source("music")
+        skipped = True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Fenster-Zwang %s: music.skip fehlgeschlagen (%s) - "
+                    "alter Song spielt aus", slot, exc)
+        skipped = False
+    voice.write_marker(state_dir, WINJUMP_TYPE, slot,
+                       {"status": "jumped", "type": WINJUMP_TYPE,
+                        "slot": slot.isoformat(), "pushed": True,
+                        "jumped_to": jump_to, "jumped_from": idx,
+                        "jump_songs": jump_to - idx - 1,
+                        "skipped": skipped,
+                        "reason": (None if marker is None
+                                   else marker.get("reason"))})
+    log.info("FENSTER-ZWANG %s (ohne News): M3U auf %d Zeilen geschnitten,"
+             " Anker auf flat[%s], %d Songs uebersprungen, Skip=%s",
+             slot, n_lines, jump_to, jump_to - idx - 1, skipped)
 
 
 # ---------------------------------------------------------------- Tick
@@ -609,15 +834,46 @@ def news_tick(now: datetime, station_cfg: dict, state_dir: str,
             outro_marker["pushed_at"] = now.isoformat()
             voice.write_marker(state_dir, "outro", slot, outro_marker)
         if queue_id == "news" and not marker.get("resume"):
-            # 30-Sekunden-Regel oder Programmwechsel: Rest/Song verwerfen,
+            # 30-Sekunden-Regel oder Fenster-Zwang: Rest/Song verwerfen,
             # der naechste Track (neue Show bzw. naechstes Element) startet
             # direkt nach dem Bulletin.
+            # M0.5.10 Fenster-Zwang: Bei program_change mit Sprungdistanz
+            # > 0 zunaechst M3U schneiden + Anker setzen, DANN erst
+            # skippen (der Skip muss auf das geschnittene Zielfenster
+            # zeigen). Idempotenz: Standalone-Erzwingung (winjump-Marker)
+            # hat evtl. schon geschnitten.
+            if (marker.get("program_change")
+                    and int(marker.get("jump_songs") or 0) > 0
+                    and not voice.read_marker(state_dir, WINJUMP_TYPE,
+                                              slot)):
+                try:
+                    marker.update(_window_jump(slot, marker, now,
+                                               state_dir, onair_dir,
+                                               skip=True))
+                except Exception as exc:  # noqa: BLE001 - News trotzdem
+                    log.warning("Fenster-Sprung %s fehlgeschlagen (%s) - "
+                                "Kette laeuft weiter", slot, exc)
+            else:
+                try:
+                    _skip_rest_now()
+                    marker["skipped_rest"] = True
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("music.skip nach News-Interrupt fehlge- "
+                                "schlagen (%s) - Rest spielt nach dem "
+                                "Bulletin aus", exc)
+        elif (marker.get("program_change")
+                and int(marker.get("jump_songs") or 0) > 0
+                and not voice.read_marker(state_dir, WINJUMP_TYPE, slot)):
+            # Boundary am Fensterstart: Cut VOR dem Rand (kein Skip,
+            # der alte Song endet dort natuerlich), Wahrheit an die
+            # projektive Startzeit des neuen Fensters.
             try:
-                _skip_rest_now()
-                marker["skipped_rest"] = True
-            except Exception as exc:  # noqa: BLE001 - Musik laeuft weiter
-                log.warning("music.skip nach News-Interrupt fehlgeschlagen "
-                            "(%s) - Rest spielt nach dem Bulletin aus", exc)
+                marker.update(_window_jump(slot, marker, now,
+                                           state_dir, onair_dir,
+                                           skip=False))
+            except Exception as exc:  # noqa: BLE001 - News trotzdem
+                log.warning("Fenster-Sprung %s fehlgeschlagen (%s) - "
+                            "Kette laeuft weiter", slot, exc)
         marker["status"] = "pushed"
         marker["pushed"] = True
         marker["pushed_at"] = now.isoformat()
@@ -625,6 +881,14 @@ def news_tick(now: datetime, station_cfg: dict, state_dir: str,
         log.info("News %s on air via %s-Queue (%.1f s, Modus %s, Resume=%s)",
                  slot, queue_id, float(marker.get("total_dur") or 0),
                  marker.get("mode"), bool(marker.get("resume")))
+
+    # 1b) Fenster-Zwang (M0.5.10): Ist um eine Fensterstart-Stunde KEIN
+    #     Bulletin unterwegs (failed/skipped/nie gerendert), startet das
+    #     neue Programm trotzdem - Cut + Skip ohne News.
+    try:
+        _enforce_window_start(now, station_cfg, state_dir, onair_dir)
+    except Exception as exc:  # noqa: BLE001 - Erzwingung darf nie fressen
+        log.warning("Fenster-Zwang %s fehlgeschlagen (%s)", now, exc)
 
     # 2) Renders im Lead-Fenster (RSS -> Gemma -> S2 je Block -> ffmpeg)
     for slot in due_news_hours(now, conf, state_dir):

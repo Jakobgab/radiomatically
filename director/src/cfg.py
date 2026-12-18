@@ -133,7 +133,23 @@ def _parse_block(lines: list, pos: int, indent: int):
         else:
             k, v = _split_key(text)
             pos += 1
-            if v:
+            if v and v[0] in ">|":
+                # Gefaltete (>) / literale (|) Skalare, optional mit
+                # Chomp-Indikator (>- |- >+ |+): Der Wert sind alle
+                # folgenden Zeilen mit groesserem Einzug (gefoldet:
+                # Leerzeilen als Umbruch, sonst mit Leerzeichen
+                # verbunden). Fund M0.5.10: Ohne das fielen
+                # personality: >-Bloecke (station.yaml) im Sandbox-Parse
+                # weg und rissen ALLE folgenden Keys mit ab - Produktion
+                # hat PyYAML und war nie betroffen, aber Tests laufen
+                # gegen den Mini-Parser.
+                parts = []
+                while pos < len(lines) and lines[pos][0] > indent:
+                    parts.append(lines[pos][1])
+                    pos += 1
+                joiner = "\n" if v[0] == "|" else " "
+                obj[k] = joiner.join(parts).strip()
+            elif v:
                 obj[k] = _scalar(v)
             else:
                 obj[k], pos = _parse_child(lines, pos, ind)

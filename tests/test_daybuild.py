@@ -61,8 +61,13 @@ class TestDayBuild(unittest.TestCase):
                  for w in plan["windows"] for h in w["hours"]]
         self.assertEqual(len(hours), 24)
         # jede Stunde 2 Bloecke nach Stundenuhr (SPEC 1.1, M0.5.9g:
-        # 57 min Musik/h), nur die LETZTE Stunde darf den Auffuell-
-        # schwanz (Block C) tragen
+        # 57 min Musik/h). M0.5.10: Die fenster-letzte Stunde kann
+        # zusaetzlich die Fenster-Fuellung (F) tragen, die TAGES-letzte
+        # Stunde auch den Auffuell-Schwanz (C).
+        win_last = set()
+        for w in plan["windows"]:
+            win_last.add(max(24 * h["day_offset"] + h["hour"]
+                             for h in w["hours"]))
         last_hod = max(24 * h["day_offset"] + h["hour"]
                        for w in plan["windows"] for h in w["hours"])
         for w in plan["windows"]:
@@ -70,7 +75,11 @@ class TestDayBuild(unittest.TestCase):
                 hod = 24 * h["day_offset"] + h["hour"]
                 keys = [b["key"] for b in h["blocks"]]
                 if hod == last_hod:
-                    self.assertIn(keys, (["A", "B"], ["A", "B", "C"]))
+                    self.assertIn(keys, (["A", "B"], ["A", "B", "C"],
+                                         ["A", "B", "F"],
+                                         ["A", "B", "F", "C"]))
+                elif hod in win_last:
+                    self.assertIn(keys, (["A", "B"], ["A", "B", "F"]))
                 else:
                     self.assertEqual(keys, ["A", "B"])
                 a, b = h["blocks"][0], h["blocks"][1]
@@ -109,16 +118,17 @@ class TestDayBuild(unittest.TestCase):
         for win in plan["windows"]:
             for hour in win["hours"]:
                 for block in hour["blocks"]:
-                    # Block C (Auffuell-Schwanz) darf die Fallback-Leiter
-                    # nutzen wie jeder andere Block auch (Doku-String);
-                    # Fallback-Blöcke des Tages sind ebenfalls ausgenommen.
-                    if block["key"] == "C" or (
+                    # Block C (Auffuell-Schwanz) und F (Fenster-Fuellung,
+                    # M0.5.10) duerfen die Fallback-Leiter nutzen wie
+                    # jeder andere Block auch (Doku-String); Fallback-
+                    # Bloecke des Tages sind ebenfalls ausgenommen.
+                    if block["key"] in ("C", "F") or (
                             block["log"] and block["log"][0].startswith("FALLBACK")):
                         continue
                     for s in block["songs"]:
                         ts = daybuild._airtime(
                             DAY, hour["hour"] + 24 * hour["day_offset"],
-                            {"A": 0, "B": 28, "C": 57}.get(block["key"], 0)).timestamp()
+                            {"A": 0, "B": 28, "C": 57, "F": 57}.get(block["key"], 0)).timestamp()
                         by_artist.setdefault(s["artist"], []).append(ts)
         for artist, tss in by_artist.items():
             if len(tss) < 2:
@@ -215,7 +225,10 @@ class TestFillTail(unittest.TestCase):
             "formats": {"alles": {"name": "Alles",
                                   "seeds": ["Artist 1 - Titel 1"]}},
             "station": {"rules": {}, "audio": {},
-                        "day": {"fill_margin_min": margin}},
+                        "day": {"fill_margin_min": margin,
+                                # F-Fuellung isoliert ausschalten: Diese
+                                # Testklasse prueft NUR den Tages-Schwanz C
+                                "window_margin_min": -180}},
         }
 
     def _sim(self, lib):
@@ -300,6 +313,110 @@ class TestFillTail(unittest.TestCase):
         for w in plan["windows"]:
             for h in w["hours"]:
                 self.assertEqual([b["key"] for b in h["blocks"]], ["A", "B"])
+
+
+class TestWindowFill(unittest.TestCase):
+    """M0.5.10 Fenster-Zwang: Block F fuellt JE Fenster auf Wandlaenge
+    + window_margin_min (Build-seitiger Frueh-Schutz, s. daybuild)."""
+
+    DAY = date(2027, 3, 6)
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = os.path.join(self.tmp.name, "state")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _conf(win_margin=2, fill_margin=15):
+        return {
+            "planner": {"seed_prefix": "wf"},
+            "mood_grid": [
+                {"key": "tag", "start_hour": 2, "end_hour": 8, "mood": "x",
+                 "energy": "medium", "density": "medium",
+                 "formats": ["alles"]},
+                {"key": "abend", "start_hour": 8, "end_hour": 14,
+                 "mood": "y", "energy": "medium", "density": "medium",
+                 "formats": ["anders"]}],
+            "formats": {"alles": {"name": "Alles",
+                                  "seeds": ["Artist 1 - Titel 1"]},
+                        "anders": {"name": "Anders",
+                                   "seeds": ["Artist 2 - Titel 2"]}},
+            "station": {"rules": {}, "audio": {},
+                        "day": {"fill_margin_min": fill_margin,
+                                "window_margin_min": win_margin}},
+        }
+
+    @staticmethod
+    def _lib(n=400):
+        return [{"path": f"/music/a{i}.mp3", "artist": f"Artist {i}",
+                 "title": f"Titel {i}", "album": f"Album {i}",
+                 "genre": "Rock", "duration_s": 240.0}
+                for i in range(n)]
+
+    def _sim(self, lib):
+        sim = {}
+        for key in ("artist 1 - titel 1", "artist 2 - titel 2"):
+            sim[key] = [{"author": s["artist"], "title": s["title"],
+                         "album": s.get("album", ""), "distance": 0.1}
+                        for s in lib]
+        return sim
+
+    def _build(self, conf=None):
+        lib = self._lib()
+        return daybuild.build_day(
+            self.DAY, conf or self._conf(), (conf or self._conf())["station"],
+            lib, [], self.state_dir, sim=self._sim(lib))
+
+    @staticmethod
+    def _win_cov(plan, key):
+        songs = [s for w in plan["windows"] if w["key"] == key
+                 for h in w.get("hours", [])
+                 for b in h.get("blocks", []) for s in b.get("songs", [])]
+        return daybuild._coverage_s(songs, 8.0)
+
+    def test_fenster_deckung_ueber_wandlaenge(self):
+        # Kern-Invariante des Fenster-Zwangs: KEIN Fenster bleibt unter
+        # seiner Wandlaenge (Picker-Toleranz ~30 s wird vom 2-min-Puffer
+        # geschluckt).
+        plan, _ = self._build()
+        for w in plan["windows"]:
+            wall = (w["end_hour"] - w["start_hour"]) * 3600
+            self.assertGreaterEqual(
+                self._win_cov(plan, w["key"]), wall - 60,
+                f"Fenster {w['key']} unter Wandlaenge")
+
+    def test_f_sitzt_auf_fenster_letzter_stunde(self):
+        plan, _ = self._build()
+        found = 0
+        for w in plan["windows"]:
+            last = max(24 * h["day_offset"] + h["hour"]
+                       for h in w["hours"])
+            for h in w["hours"]:
+                hod = 24 * h["day_offset"] + h["hour"]
+                keys = [b["key"] for b in h["blocks"]]
+                if hod == last and "F" in keys:
+                    found += 1
+                    f = next(b for b in h["blocks"] if b["key"] == "F")
+                    self.assertTrue(f["songs"])
+                    self.assertEqual(f["start"], f"{h['hour']:02d}:57")
+                elif hod != last:
+                    self.assertNotIn("F", keys)
+        self.assertGreater(found, 0, "mindestens ein F-Block erwartet")
+
+    def test_f_abschaltbar(self):
+        plan, _ = self._build(self._conf(win_margin=-180))
+        keys = [b["key"] for w in plan["windows"] for h in w["hours"]
+                for b in h["blocks"]]
+        self.assertNotIn("F", keys)
+
+    def test_f_deterministisch(self):
+        p1, plays1 = self._build()
+        p2, plays2 = self._build()
+        self.assertEqual(plays1, plays2)
+        self.assertEqual(daybuild.m3u_lines(p1), daybuild.m3u_lines(p2))
 
 
 class TestEmptyFormat(unittest.TestCase):

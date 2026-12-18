@@ -9,7 +9,7 @@
 - Stack: **Liquidsoap + Icecast** auf vm-services, **Director** (Python) als Sendeleitung, Musik via NFS von tank.
 - LLM: Gemma-4-12B (llama.cpp) auf vm-intelligence:8080. TTS: **S2 Pro** auf :8083, Host-Stimme = Jakobs Clone-Referenz, per Request (`/tts` + `speaker_ref`).
 - Stationsprache durchgängig **Englisch**, Persona-Stil **amerikanisch**.
-- **News-Hosts:** News-Hosts aus der Host-Verwaltung (`news_hosts`, Liste; identisch waere erlaubt - vorerst nur "matto", zweite ID spaeter einfach anhaengen). Das Bulletin sind GETRENNNTE Clips je Block, die Stimmen alternieren LOGISCH: Block 1 spricht IMMER News-Host 1, dann 2, 1, 2 ... egal welche Bloecke existieren; jede Stunde beginnt neu mit Host 1 (Jakobs Entscheidung, 18.12.2026).
+- **News-Hosts:** News-Hosts aus der Host-Verwaltung (`news_hosts`, Liste; identisch waere erlaubt - seit M0.5.10 "matto" + "benni"). Das Bulletin sind GETRENNNTE Clips je Block, die Stimmen alternieren LOGISCH: Block 1 spricht IMMER News-Host 1, dann 2, 1, 2 ... egal welche Bloecke existieren; jede Stunde beginnt neu mit Host 1 (Jakobs Entscheidung, 18.12.2026). Bei den News gilt BEWUSST KEINE Persona und KEIN Running Gag: Die News-Hosts liefern nur ihre STIMME (speaker_ref), der News-System-Prompt ist persona-frei (Jakob 18.12.2026).
 - **Imaging-Stimme (Promo-Voice):** vorgefertigte Audio-Lines für Sendungsnamen („The B-Side Album Hour"), produziert und abgemischt von Jakob (Effekte/Post sind seine Domäne, Support bei Bedarf). Der Director spielt nur Dateien.
 - **VRAM:** sequenzielles Rendering, nie parallel (Abschnitt 4.3).
 - **Keine Redundanz-Maschinerie:** fällt was aus, fallen Ansagen aus; Musik läuft weiter. Der Sender ist privat, Verfügbarkeit ist unkritisch.
@@ -54,6 +54,23 @@ immer eine Songgrenze auf der Playout-Uhr (Slot-Logik v2.1, Abschnitt
   an, bis die effektive Tagesdeckung (Musiksumme minus Crossfade)
   24 h + `day.fill_margin_min` erreicht - Ueberschuss schneidet der
   02:00-Swap ab, Stille vor dem Swap gibt es nicht mehr.
+- **Fenster-Zwang (M0.5.10, Jakob 18.12.2026: "die Programmfenster
+  sind heilig"):** Programme laufen NUR in ihrem Fenster. Runtime:
+  news.py erzwingt an jeder Fensterstart-Stunde (6/9/13/17/20/23) den
+  Start des neuen Fensters - haengt die Kette im Altfenster, springt
+  der News-Push per M3U-Schnitt + music.skip an den ersten Song des
+  Zielfensters (`jump_to`, uebersprungene Songs `jump_songs`, Wahr-
+  heit an der projektiven Startzeit verankert). Fallen die News aus
+  (failed/skipped/nie gerendert), erzwingt der Tick denselben Sprung
+  OHNE Bulletin (winjump-Marker, idempotent). Der 02:00-Swap schneidet
+  den Vortag scharf ab (music.skip). Ein "zu spaet" laesst sich damit
+  immer reparieren; "zu frueh" (Kette voraus) ist runtime-UNFIXIERBAR,
+  wird nur gemessen (`early_s`) - die Antwort ist die Build-Seite:
+  daybuild fuellt JE Fenster einzeln auf Wandlaenge + `day.window_margin_min`
+  (Block F am fenster-letzten Stundene, dieselbe Picker-Pipeline wie C;
+  Kosten: 1-3 Songs je Fensterrand werden am Fensterstart geskippt -
+  "lieber zu viel Musik" ist die sichere Richtung). Mid-Window-Wechsel
+  der Kette loesen KEINEN Programmstart mehr aus.
 
 - **Rotation:** Ledger-Digest der letzten Lines im Prompt; n-Gramm-Check
   gegen Wiederholungen (M0.5.9: vor dem Vergleich werden feste Persona-
@@ -213,10 +230,15 @@ Transition) und Interrupt (Fall B): Die Position am Fade-Ende wird
 gemerkt, nach dem Bulletin setzt der Song exakt dort fort (kurzes
 Fade-In). AUSNAHMEN: (a) Rest <= 30 s (`news.min_rest_resume_s`) ->
 Rest verwerfen, naechstes Element (Sicherheitsnetz gegen Uhr-Abweichung;
-bei sauberer Uhr gewinnt in dem Fall immer Fall A); (b) Programmwechsel
-zur Stunde -> keine Fortsetzung, nach den News startet die neue Show.
-News-Deferral/Album-Schonung ist GESTRICHEN (abgesegnt): News werden
-erzwungen, Interrupt + Resume machen den Eingriff ertraeglich.
+bei sauberer Uhr gewinnt in dem Fall immer Fall A); (b) FENSTER-ZWANG
+(M0.5.10): In einer Fensterstart-Stunde (Plan-Fenster mit start_hour ==
+Stunde) gibt es NIE Fortsetzung - das neue Programm startet nach den
+News wirklich. Haengt die Kette im Altfenster, schneidet der Push die
+M3U auf das Zielfenster und skippt; die Kette exakt am Fensterstart
+ist der Klammer-Fall ohne Schnitt. Die Kette im Zielfenster ist ein
+FRUEH-Verstoss (Messung `early_s`, s. 1.1). News-Deferral/Album-
+Schonung ist GESTRICHEN (abgesegnt): News werden erzwungen, Interrupt
++ Resume machen den Eingriff ertraeglich.
 
 **KI-Kontext:** Der Prompt bekommt die exakt berechnete Playout-Uhr-
 Zeit (auf Minute gerundet) UND die Songs, die real davor/danach
@@ -267,6 +289,20 @@ Env-Default (LLAMACPP_TTS_SPEAKER_REF). Running Gags v3: Eintrag
 String (Phrase) oder {phrase, hint} - der Hint ist die Einsatz-
 Anweisung im Prompt, gebucht/erkannt wird NUR die phrase (Substring,
 stabiler Ledger-Schluessel).
+
+**Pflicht-Regeln (M0.5.10, song_rules):** Ein Host kann in station.yaml
+PRO ARTIST eine Regel definieren ({artist, rule}, hosts.definitions).
+Anders als Running Gags: PFLICHT ohne Limit (jedes Vorkommen des
+Artists in past/upcoming), KEINE Ledger-Buchung. Der Prompt rendert
+sie als MANDATORY-Block (persona.py), die zugehoerigen Floskeln sind
+von der n-Gramm-Wiederholungspruefung ausgenommen (voice.py
+FIXED_PHRASE_PATTERNS, sonst wuerde die unlimitierte Pflicht den
+zweiten Einsatz toeten). Erster Fall: Benni + Billy Idol - Benni
+erklaert JEDES Mal aggressiv seine Fucking-Liebe (Jakob 18.12.2026,
+Profanity on air ist okay, der Sender ist rein privat). Benni
+moderiert die High-Energy-Rock-Formate 13-17 (afternoon_drive,
+eighties_overdrive, guitar_hour; formats.yaml host:) und ist
+News-Host 2 - bei News gilt keine Persona (SPEC 0).
 
 **Ledger v2:** Ein gemeinsames Ledger bleibt; jede Zeile traegt die
 Host-ID. Zwei Prompt-Sichten: eigene Zeilen (Phrasen-Dedupe) + alle
@@ -319,7 +355,7 @@ Der Picker pro Musikblock läuft in vier festen Schritten, jede Entscheidung wir
 
 **Schritt 3 — Sequenz-Bau (Duration-Matching):** Aus dem Screen-Rest (typisch 30-100 Songs) baut ein Backtracking-Algorithmus die Songfolge: Er wählt entlang der Energiekurve, kumuliert echte Datei-Laufzeiten und landet innerhalb ±30 s im Blockfenster (Subset-Sum-Logik; bei dieser Kandidatengröße in Millisekunden lösbar). Passt keine Kombination (z. B. 3 min Rest, aber kein passender Song): Schritt 4, ansonsten fertig.
 
-**Schritt 4 — Gummi:** Restzeit über Talk-over im Song-Intro, sanften früheren Fadeout oder einen kurzen Bed auffüllen. M0.5.8: Der Filler muss PASSEN (Suchfenster `gap - tolerance` bis `gap + gummi_max_extra_s`, Default 120 s, Auswahl nach minimaler Abweichung von der Lücke), nicht mehr der längste Kandidat sein - passt nichts, bleibt der Block unterfüllt (tote Zeit ist tolerierbar, der Anker-Drift der verketteten Uhr steckt sie weg). M0.5.9g: Reicht die Tagesmusik trotz 57-min-Stunden nicht bis 02:00, füllt daybuild einen Auffüll-Schwanz (Block C, letztes Fenster, dieselbe Picker-Pipeline) auf, bis die effektive Deckung 24 h + Puffer (`station.yaml day.fill_margin_min`) erreicht.
+**Schritt 4 — Gummi:** Restzeit über Talk-over im Song-Intro, sanften früheren Fadeout oder einen kurzen Bed auffüllen. M0.5.8: Der Filler muss PASSEN (Suchfenster `gap - tolerance` bis `gap + gummi_max_extra_s`, Default 120 s, Auswahl nach minimaler Abweichung von der Lücke), nicht mehr der längste Kandidat sein - passt nichts, bleibt der Block unterfüllt (tote Zeit ist tolerierbar, der Anker-Drift der verketteten Uhr steckt sie weg). M0.5.9g: Reicht die Tagesmusik trotz 57-min-Stunden nicht bis 02:00, füllt daybuild einen Auffüll-Schwanz (Block C, letztes Fenster, dieselbe Picker-Pipeline) auf, bis die effektive Deckung 24 h + Puffer (`station.yaml day.fill_margin_min`) erreicht. M0.5.10: Dasselbe Pro Fenster (Block F, fenster-letzte Stunde) gegen Wandlaenge + `day.window_margin_min` - der build-seitige Früh-Schutz des Fenster-Zwangs (1.1).
 
 **Rotation über Tage:** Jedes Spielen aktualisiert die Coollists; dadurch arbeitet der Sender die Bibliothek über Tage gleichmäßig durch, statt Favoriten zu loopen. Optionaler Config-Knob (M1+): Rotationsgewichte (z. B. Lieblingsstärken aus der Jellyfin-Bibliothek erhöhen die Ziehungswahrscheinlichkeit leicht). Die Woche-Statistik dieser Historie füttert den Sonntag-Countdown.
 
@@ -384,7 +420,11 @@ Ladezeit ~30-60 s pro Wechsel ist im Batch-Betrieb egal (Alles im Voraus, on air
 - **Quellen:** ORF Österreich (`rss.orf.at/oesterreich.xml`), Tagesschau Europa (`tagesschau.de/ausland/europa/index~rss2.xml`), Der Standard International (`derstandard.at/rss/international`).
 - **Verarbeitung :50:** RSS ziehen -> Gemma (EIN Call, Bloecke durch `%%%`-Trennzeilen getrennt) dedupliziert Ueberschneidungen, sortiert jede Meldung in genau einen Block, uebersetzt ins Englische, Nachrichten-Stil (kurz, faktisch, keine Kommentare, keine Wertung): **Austria** (2-3 Meldungen) -> **Europe** (2-3) -> **World** (2-3). Gesamt-Fenster 15-75 s (je Block 3-45 s), Validierung je Block UND gesamt.
 - **Voice:** GETRENNTE Clips je Block (per-Request speaker_ref), Host-Alternierung logisch - IMMER News-Host 1 zuerst (1.5/SPEC 0). Statisches News-Intro (Jakobs Produktion, <onair>/imaging/) davor; alle Dauern in die Playout-Uhr.
-- **On air x:00:00-x:00:59:** EIN unteilbarer Block: Outro-Zeile der endenden Show (v2.1) -> News-Intro -> Block-Clips. Fall A (Songgrenze in der Minute) -> breaks-Queue am Songrand; Fall B -> news-Queue exakt um x:00:00 (Fade ~2 s), danach Resume an gemerkter Position oder Skip bei Rest <= 30 s / Programmwechsel (1.5). Die Uhr-Insertion deckt den ganzen Block ab (Resume: inkl. Song-Rest).
+- **On air x:00:00-x:00:59:** EIN unteilbarer Block: Outro-Zeile der endenden Show (v2.1) -> News-Intro -> Block-Clips. Fall A (Songgrenze in der Minute) -> breaks-Queue am Songrand; Fall B -> news-Queue exakt um x:00:00 (Fade ~2 s), danach Resume an gemerkter Position oder Skip bei Rest <= 30 s / Fenster-Zwang (1.5, M0.5.10: an Fensterstart-
+Stunden schneidet der Push die M3U auf das Zielfenster und die
+Wahrheit wird am Sprungziel verankert). Die Uhr-Insertion deckt den
+ganzen Block ab (Resume: inkl. Song-Rest; Sprung: hinter dem Anker,
+die projektive Startzeit im Truth-Anker ersetzt sie).
 - **Dedup-Regel:** dieselbe Story aus mehreren Quellen = eine Meldung, die relevantere/zeitnaehere Quelle gewinnt. Der Ledger merkt sich die Schlagzeilen der letzten Stunden (mit Host-Attribution), damit die :00-News nicht die :00-News von vor drei Stunden nacherzaehlen. Generator-seitiges Story-Dedupe (M0.5.7, On-Air-Fund 18.12.): Die News-Zeilen (`kind=news`) der letzten 6 h aus dem Ledger wandern als `already_reported`-Liste in den News-User-Prompt („OLD NEWS - do NOT retell"), NUR die News-Zeilen, keine Host-Lines; die 5-Gramm-Validierung gegen `recent_lines` aller Arten bleibt als Backstop scharf. M0.5.9 (zweiter On-Air-Fund 18.12.): Beide Seiten der 5-Gramm-Pruefung werden vor dem Vergleich um die bewusst GLEICHBLEIBENDEN Floskeln bereinigt (voice.strip_fixed_phrases: News-Sign-off „More music right here on …", Zeitcheck-Opener „It's N o'clock, the news:", alle Running-Gag-Phrasen aller Hosts) - der Sign-off steht wortidentisch am Ende JEDES Bulletins und killte sonst nach der ersten erfolgreichen News des Tages jedes Folge-Bulletin am letzten Block; Gag-Einsaetze kollidierten analog mit dem Vorfenster. Story-Inhalt bleibt voll scharf.
 
 ### 4.5 Podcast-Pipeline
@@ -446,7 +486,7 @@ Begründung (Beschluss 15.12.): drei Container statt einem, damit Director-Updat
 1. Podcast-Abos: welche 2-3 englischen Podcasts?
 2. Imaging: Stimm-Rohmaterial für die Promo-Voices (Jakob produziert) — Zeitbedarf abschätzen, bis dahin Imaging-Slots leer lassen (News-Intro/Programm-Intro-Clips laufen dann ohne, kein Fehler).
 3. Feinjustierung Ansagedichte nach ersten echten Sendertagen.
-4. On-Air-Verifikation v2.1 (M0.5.4-Checks gelten weiter): Liquidsoap-Freeze beim Resume (Song setzt exakt fort), music.skip waehrend der News, News x:00-x:01, Intro-Reihenfolge Host-Zeile -> Clip -> Song. NEU: Outro direkt vor den News im selben Block, Rolling-Abstaende >= 10 min zwischen Hostlines, 7-Min-Unterdrueckung vor dem Block, `directorctl slots` zeigt die Kette.
+4. On-Air-Verifikation v2.1 (M0.5.4-Checks gelten weiter): Liquidsoap-Freeze beim Resume (Song setzt exakt fort), music.skip waehrend der News, News x:00-x:01, Intro-Reihenfolge Host-Zeile -> Clip -> Song. NEU: Outro direkt vor den News im selben Block, Rolling-Abstaende >= 10 min zwischen Hostlines, 7-Min-Unterdrueckung vor dem Block, `directorctl slots` zeigt die Kette. M0.5.10 zusaetzlich pruefen: Fensterwechsel zur vollen Stunde startet WIRKLICH das neue Programm (Fensternamen gegen Wanduhr in `directorctl slots`, Sprung-Notiz in der News-Zeile), geskippte Songs am Fensterrand sind Toleranz, Benni moderiert 13-17 (aggressive Persona, Billy-Idol-Pflicht) und liest als News-Host 2 nur mit seiner Stimme, 02:00-Swap schneidet den Vortag scharf ab.
 
 ## 7. Build-Reihenfolge
 

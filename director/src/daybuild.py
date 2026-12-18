@@ -61,6 +61,7 @@ BLOCKS = (("A", 0, 28), ("B", 28, 57))
 # 02:00-Swap ab (besser als Stille vor ihm).
 SEND_DAY_S = 24 * 3600
 FILL_MARGIN_MIN = 15   # station.yaml day.fill_margin_min (Default hier)
+WINDOW_MARGIN_MIN = 2  # station.yaml day.window_margin_min (Default hier)
 
 
 def _coverage_s(songs: list, crossfade_s: float) -> float:
@@ -76,6 +77,52 @@ def _coverage_s(songs: list, crossfade_s: float) -> float:
     if songs:
         total -= float(crossfade_s) * (len(songs) - 1)
     return max(total, 0.0)
+
+
+def _fill_to_target(songs: list, fmt: dict, target_cov: float,
+                    base: list, played: list, start_ts: float, rng,
+                    rules: dict, crossfade_s: float, sim: dict,
+                    empty_note: str) -> tuple:
+    """Songs picken, bis die Deckung von base + Rueckgabe das Ziel
+    erreicht (max. 12 Picker-Runden, Fallback-Leiter wie jeder Block;
+    die letzte Runde darf ueberziehen - Restluecken < Songlaenge sind
+    besser als eine unnoetige Zusatzrunde). Gemeinsamer Kern von
+    Block F (Fenster-Fuellung) und Block C (Tages-Schwanz).
+
+    BUGT `played` live: spaete Runden sehen die fruehen Fuell-Songs
+    (Artist-Sperren/Coollisten gelten auch innerhalb der Fuellung).
+
+    Rueckgabe: (songs, log, mode)."""
+    out, log, mode = [], [], "underfilled"
+    for _attempt in range(12):
+        gap = target_cov - _coverage_s(base + out, crossfade_s)
+        if gap <= 0:
+            break
+        pick = picker.pick_block(songs, fmt, gap, played, start_ts,
+                                 rng, rules, sim=sim)
+        for relaxed, note in (
+            ({**rules, "artist_separation_min": 0},
+             "FALLBACK Stufe 1: Artist-Sperre fuer den Auffuell-Block "
+             "gelockert"),
+            ({**rules, "artist_separation_min": 0, "song_cooldown_h": 0},
+             "FALLBACK Stufe 2: zusaetzlich Song-Coollist gelockert"),
+        ):
+            if pick.songs:
+                break
+            pick = picker.pick_block(songs, fmt, gap, played, start_ts,
+                                     rng, relaxed, sim=sim)
+            pick.log.insert(0, note)
+        if not pick.songs:
+            pick.log.insert(0, empty_note)
+            log.extend(pick.log)
+            break
+        log.extend(pick.log)
+        mode = pick.mode
+        for i, s in enumerate(pick.songs):
+            played.append({"artist": s["artist"], "title": s["title"],
+                           "ts": start_ts + i * 60})
+        out.extend(pick.songs)
+    return out, log, mode
 
 
 def _airtime(day: date, hour_absolute: int, minute: int) -> datetime:
@@ -178,6 +225,72 @@ def build_day(day: date, formats_cfg: dict, station_cfg: dict, songs: list,
                               "blocks": blocks_out})
         win["hours"] = hours_out
 
+    # -------- M0.5.10: Fenster-Fuellung (Block F) --------------------
+    # Fenster-Zwang (Jakob 18.12.2026: "die Programmfenster sind
+    # heilig"): Die Runtime erzwingt den Fensterstart am laufenden
+    # Betrieb (news.py _news_slot_for/Sprung), aber reparieren kann sie
+    # nur "zu spaet". "Zu frueh" (Kette laeuft dem Fenster davon) ist
+    # runtime-UNFIXIERBAR - deshalb deckt die Build-Seite jedes Fenster
+    # einzeln ab: Effektive Fensterdeckung (Musiksumme minus Crossfade)
+    # gegen Wandlaenge des Fensters + window_margin_min. Insertions
+    # werden bewusst NICHT gutgeschrieben (nicht garantiert - ohne
+    # Feeds keine News, ohne News keine Insertionszeit). Fehlt Musik,
+    # haengt der Builder der letzten Stunde DES FENSTERS einen Block F
+    # an. Kosten: Der Laufzeit-Sprung schneidet am Fensterstart 1-3
+    # Songs des Ueberhangs ab - "lieber zu viel" ist die sichere
+    # Richtung (Jakobs Kalibrations-Doktrin, M0.5.9g).
+    day_cfg = station_cfg.get("day") or {}
+    win_margin_min = float(day_cfg.get("window_margin_min",
+                                       WINDOW_MARGIN_MIN))
+    xf = float(rules.get("crossfade_s", 8))
+    for win in sorted(plan["windows"], key=lambda w: w["start_hour"]):
+        win_len_s = (int(win["end_hour"]) - int(win["start_hour"])) * 3600
+        w_songs = [s for h in win.get("hours", [])
+                   for b in h.get("blocks", []) for s in b.get("songs", [])]
+        target_cov = win_len_s + win_margin_min * 60
+        if _coverage_s(w_songs, xf) >= target_cov:
+            continue
+        last_h, last_hod = None, -1
+        for h in win.get("hours", []):
+            hod = 24 * int(h.get("day_offset", 0)) + int(h["hour"])
+            if hod >= last_hod:
+                last_h, last_hod = h, hod
+        if last_h is None:
+            continue
+        fmt = fmts.get(win["format"], {})
+        start = _airtime(day, last_hod, 57)
+        rng = random.Random(
+            f"{prefix}-{day.isoformat()}-{win['key']}-"
+            f"{last_h['hour']:02d}-F")
+        f_songs, f_log, mode = _fill_to_target(
+            songs, fmt, target_cov, w_songs, played, start.timestamp(),
+            rng, rules, xf, sim,
+            "LEER: keine Kandidaten fuer die Fenster-Fuellung")
+        if f_songs:
+            filled = sum(max(float(s.get("duration_s") or 0), 1.0)
+                         for s in f_songs)
+            f_log.insert(
+                0, f"FENSTER-FUELLUNG (F): {len(f_songs)} Songs, "
+                   f"{picker._fmt_mmss(filled)} Musik -> Fensterdeckung "
+                   f"{picker._fmt_mmss(_coverage_s(w_songs + f_songs, xf))} "
+                   f"von {picker._fmt_mmss(target_cov)}")
+            for i, s in enumerate(f_songs):
+                ts = start.timestamp() + i * 60
+                plays.append({"artist": s["artist"], "title": s["title"],
+                              "ts": ts, "fmt": win["format"]})
+            last_h["blocks"].append({
+                "key": "F",
+                "start": f"{last_h['hour']:02d}:57",
+                "end": f"{(last_h['hour'] + 1) % 24:02d}:00",
+                "target_s": round(target_cov - _coverage_s(w_songs, xf)),
+                "filled_s": round(filled, 1),
+                "mode": mode,
+                "songs": [{k: s.get(k) for k in
+                           ("artist", "title", "album", "path", "duration_s")}
+                          for s in f_songs],
+                "log": f_log,
+            })
+
     # -------- M0.5.9g: Auffuell-Schwanz (Block C) --------------------
     # Bloecke + Picker-Ueberschuss decken den Sende-Tag nur ungefaehr.
     # Fehlt Musik, haengt der Builder der LETZTEN Stunde (flat-Reihen-
@@ -185,10 +298,8 @@ def build_day(day: date, formats_cfg: dict, station_cfg: dict, songs: list,
     # Schwanz gehoert zum letzten Fenster (Nachtschwanz = Vortag),
     # 02:00-Swap schneidet einen Ueberhang ab - Stille waere der einzige
     # echte Fehler. Ohne Kandidaten bleibt der Schwanz aus (LEER-Log).
-    day_cfg = station_cfg.get("day") or {}
     margin_min = float(day_cfg.get("fill_margin_min", FILL_MARGIN_MIN))
     target_cov = SEND_DAY_S + margin_min * 60
-    xf = float(rules.get("crossfade_s", 8))
     base_songs = [s for win in plan["windows"] for h in win.get("hours", [])
                   for b in h.get("blocks", []) for s in b.get("songs", [])]
     base_cov = _coverage_s(base_songs, xf)
@@ -206,41 +317,10 @@ def build_day(day: date, formats_cfg: dict, station_cfg: dict, songs: list,
             rng = random.Random(
                 f"{prefix}-{day.isoformat()}-{last_win['key']}-"
                 f"{last_hour['hour']:02d}-C")
-            c_songs, c_log = [], []
-            mode = "underfilled"
-            for _attempt in range(12):
-                gap = target_cov - _coverage_s(base_songs + c_songs, xf)
-                if gap <= 0:
-                    break
-                pick = picker.pick_block(
-                    songs, fmt, gap, played, start.timestamp(), rng,
-                    rules, sim=sim)
-                for relaxed, note in (
-                    ({**rules, "artist_separation_min": 0},
-                     "FALLBACK Stufe 1: Artist-Sperre fuer den Schwanz gelockert"),
-                    ({**rules, "artist_separation_min": 0, "song_cooldown_h": 0},
-                     "FALLBACK Stufe 2: zusaetzlich Song-Coollist gelockert"),
-                ):
-                    if pick.songs:
-                        break
-                    pick = picker.pick_block(
-                        songs, fmt, gap, played, start.timestamp(), rng,
-                        relaxed, sim=sim)
-                    pick.log.insert(0, note)
-                if not pick.songs:
-                    pick.log.insert(
-                        0, "LEER: keine Kandidaten fuer den Auffuell-Schwanz")
-                    c_log.extend(pick.log)
-                    break
-                c_log.extend(pick.log)
-                mode = pick.mode
-                for i, s in enumerate(pick.songs):
-                    ts = start.timestamp() + i * 60
-                    plays.append({"artist": s["artist"], "title": s["title"],
-                                  "ts": ts, "fmt": last_win["format"]})
-                    played.append({"artist": s["artist"],
-                                   "title": s["title"], "ts": ts})
-                c_songs.extend(pick.songs)
+            c_songs, c_log, mode = _fill_to_target(
+                songs, fmt, target_cov, base_songs, played,
+                start.timestamp(), rng, rules, xf, sim,
+                "LEER: keine Kandidaten fuer den Auffuell-Schwanz")
             if c_songs:
                 filled = sum(max(float(s.get("duration_s") or 0), 1.0)
                              for s in c_songs)
@@ -249,6 +329,10 @@ def build_day(day: date, formats_cfg: dict, station_cfg: dict, songs: list,
                        f"{picker._fmt_mmss(filled)} Musik -> Tagesdeckung "
                        f"{picker._fmt_mmss(_coverage_s(base_songs + c_songs, xf))} "
                        f"von {picker._fmt_mmss(target_cov)}")
+                for i, s in enumerate(c_songs):
+                    ts = start.timestamp() + i * 60
+                    plays.append({"artist": s["artist"], "title": s["title"],
+                                  "ts": ts, "fmt": last_win["format"]})
                 last_hour["blocks"].append({
                     "key": "C",
                     "start": f"{last_hour['hour']:02d}:57",

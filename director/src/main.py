@@ -101,23 +101,46 @@ def night_job():
 
 
 def swap_job():
-    """02:00: Playlist auf den neuen Sende-Tag schalten (ggf. nachbauen)."""
-    ensure_on_air()
+    """02:00: Playlist auf den neuen Sende-Tag schalten (ggf. nachbauen).
+
+    M0.5.10 Fenster-Zwang: Nach dem Umschalten den alten Tag SCHARF
+    abschneiden (music.skip nach dem watch-Reload) - sonst laeuft der
+    letzte Song des Vortags bis zu seinem Ende weiter und der neue
+    Sende-Tag (und damit sein Programmfenster) startet verspaetet. Nur
+    bei echtem Umschalten; bei "aktiv" (z. B. Director-Neustart kurz
+    nach 02:00) wuerde der Skip mitten in den NEUEN Tag schneiden."""
+    import time
+    result = ensure_on_air()
+    if not result or result[1] not in ("umschaltet", "gebaut+aktiviert"):
+        return
+    from src import queue
+    time.sleep(2.0)              # watch-Reload die neue Liste ziehen lassen
+    try:
+        queue.skip_source("music")
+        log.info("02:00-Swap: alter Sende-Tag scharf abgeschnitten, "
+                 "neuer Tag startet jetzt")
+    except OSError as exc:
+        log.warning("02:00-Swap: music.skip fehlgeschlagen (%s) - alter "
+                    "Tag laeuft aus, Fenster-Zwang greift ab 06:00",
+                    exc)
 
 
 def ensure_on_air():
-    """Sende-Tag aktiv? Startup- und Umschalt-Logik (idempotent)."""
+    """Sende-Tag aktiv? Startup- und Umschalt-Logik (idempotent).
+
+    Rueckgabe: (tag, status) oder None (Bibliothek leer)."""
     now = datetime.now(TZ)
     conf = _conf()
     lib = _lib()
     if not lib:
         log.error("Sende-Tag-Sicherung: Bibliothek leer, nichts zu tun")
-        return
+        return None
     # Cache reicht: der naechtliche Job haelt die Similarity frisch.
     sim = similarity.cached_sim(S.STATE_DIR)
     day, status = orchestrate.ensure_active_day(
         now, conf, lib, S.STATE_DIR, _ledger(), S.ONAIR_DIR, sim=sim)
     log.info("Sende-Tag %s: %s", day, status)
+    return day, status
 
 
 def _write_now_playing(now: datetime) -> None:

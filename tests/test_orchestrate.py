@@ -83,7 +83,11 @@ class TestBuildMusicDay(unittest.TestCase):
         self.assertTrue(os.path.exists(p))
         self.assertEqual(m3u, p)
         self.assertGreater(n, 0)
-        self.assertLessEqual(n, len(LIB) * 14)  # max: 14 Bloecke x Bibliothek
+        # max: so viele Songs wie Bloecke existieren (A/B + F/C-Fuell-
+        # Bloecke, M0.5.10) x komplette Bibliothek je Block
+        n_blocks = sum(len(h["blocks"]) for w in plan["windows"]
+                       for h in w["hours"])
+        self.assertLessEqual(n, len(LIB) * n_blocks)
         # Ledger: alle Plays tragen den Plantag (Rebuild-Idempotenz)
         self.assertTrue(plays)
         for entry in plays:

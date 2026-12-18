@@ -274,7 +274,8 @@ def context_for_break(flat: list, target: datetime, idx: int, btype: str,
                       program_start: bool = False,
                       first_past_idx: int | None = None,
                       news_block: dict | None = None,
-                      gag_phrases: list[str] | None = None) -> dict:
+                      gag_phrases: list[str] | None = None,
+                      next_idx: int | None = None) -> dict:
     """Prompt-Kontext fuer einen Slot an der Grenze nach Song idx.
 
     past/upcoming sind die Songs, die REAL davor/danach laufen (aus der
@@ -286,13 +287,18 @@ def context_for_break(flat: list, target: datetime, idx: int, btype: str,
       news_block      Outro: {'mode', 'resume', 'interrupted'} - die KI
                       weiss, ob der Song nach den News FORTGESETZT wird
                       (Interrupt + Resume) oder hier endet (Rand).
+      next_idx        M0.5.10 Fenster-Zwang (Outro): Override fuer die
+                      Grenze, hinter der die NEUE Show startet - beim
+                      Sprung ueber getilgte Altfenster-Songs zeigt
+                      idx+1 naemlich noch ins Altfenster. win/upcoming/
+                      next_show richten sich nach diesem Override.
 
     next_show nur am echten Fensterwechsel (M0.5.2c6-Lektion).
     program_start trifft nur auf intro zu: True = Willkommensgruß,
     False = kurze Fortsetzungszeile (KEINE neue Vorstellung).
     """
     target = orchestrate._vienna(target)
-    win = show_after(flat, idx)
+    win = show_after(flat, next_idx if next_idx is not None else idx)
     cur_win = (flat[idx][3] or {}) if 0 <= idx < len(flat) else win
 
     def songs(rng):
@@ -308,7 +314,8 @@ def context_for_break(flat: list, target: datetime, idx: int, btype: str,
         upcoming = songs(range(idx + 1, idx + 3))
     elif btype == "outro":
         past = songs([idx])
-        upcoming = songs(range(idx + 1, idx + 3))
+        up_from = next_idx if next_idx is not None else idx
+        upcoming = songs(range(up_from + 1, up_from + 3))
     else:                                   # intro: ohne past
         past = []
         upcoming = songs(range(idx + 1, idx + 3))
@@ -359,6 +366,45 @@ def detect_gags(ledger, station_cfg: dict | None, host_id: str,
             ledger.record_gag_use(gag, show_key, day_iso)
 
 
+# ------------------------------------------------- Pflicht-Regeln (M0.5.10)
+
+def song_rules_for(station_cfg: dict | None, host_id: str) -> list[dict]:
+    """Pflicht-Regeln eines Hosts (station.yaml
+    hosts.definitions.<id>.song_rules) als [{artist, rule}].
+
+    ANDERS ALS RUNNING GAGS: Eine song_rule ist PFLICHT, nicht Option.
+    Sie gilt ohne Limit (jedes Vorkommen des Artists, auch mehrmals pro
+    Sendung) und wird NICHT im Ledger gebucht - deshalb hat sie kein
+    Wiederholungs-Budget und keinen detect-Schritt (Jakob 18.12.2026:
+    Benni muss JEDES Mal bekennen, wie sehr er Billy Idol liebt)."""
+    out = []
+    for r in (host_def(station_cfg, host_id).get("song_rules") or []):
+        if isinstance(r, dict):
+            artist = str(r.get("artist") or "").strip()
+            rule = str(r.get("rule") or "").strip()
+            if artist and rule:
+                out.append({"artist": artist, "rule": rule})
+    return out
+
+
+def apply_song_rules(station_cfg: dict | None, host_id: str,
+                     ctx: dict) -> None:
+    """Pflicht-Regeln des Hosts in den Kontext legen, wenn ein
+    betroffener Artist in past/upcoming vorkommt: ctx['mandatory'] =
+    [regeltext]. Der Prompt (persona.break_user_prompt) rendert daraus
+    einen MANDATORY-Block - Pflicht ohne Limit, keine Ledger-Buchung,
+    keine Wiederholungspruefung dieser Floskeln (strip_fixed_phrases)."""
+    rules = song_rules_for(station_cfg, host_id)
+    if not rules:
+        return
+    hay = " ".join(list(ctx.get("past") or [])
+                   + list(ctx.get("upcoming") or [])).casefold()
+    out = [r["rule"] for r in rules
+           if r["artist"].casefold() in hay]
+    if out:
+        ctx["mandatory"] = out
+
+
 # ---------------------------------------------------------------- Validate
 
 # M0.5.9, On-Air-Fund 18.12.2026: Bewusst GLEICHBLEIBENDE Floskeln der
@@ -380,6 +426,13 @@ FIXED_PHRASE_PATTERNS = [
     # Zeitcheck-Opener des ersten News-Blocks ("It's 20 o'clock, ...")
     re.compile(r"it'?s\s+\d{1,2}\s+o'?clock\s*,\s*the\s+news\s*:",
                re.IGNORECASE),
+    # M0.5.10 Pflicht-Regel-Floskeln (Benni/Billy Idol, unbegrenzt
+    # einsetzbar): Die Liebesbekundung ist Persona-PFLICHT, keine Story-
+    # Wiederholung - sie darf die 5-Gramm-Pruefung nicht toeten.
+    re.compile(r"how\s+fucking\s+much\s+i\s+love\s+[^.!?]*",
+               re.IGNORECASE),
+    re.compile(r"(?:he'?s|he\s+is)\s+the\s+fucking\s+"
+               r"(?:greatest|best)[^.!?]*", re.IGNORECASE),
 ]
 
 
@@ -730,6 +783,15 @@ def _intro_target(news_marker: dict, clock) -> dict:
         + float(news_marker.get("outro_dur") or 0.0)
     block_end = news_at + timedelta(seconds=total)
     idx = int(news_marker.get("idx") or 0)
+    if news_marker.get("program_change") \
+            and news_marker.get("jump_to") is not None:
+        # M0.5.10 Fenster-Zwang: Das Intro gehoert zur NEUEN Show am
+        # Sprungziel - nicht zum (ggf. weit entfernten) alten idx,
+        # sonst wuerde show_after(flat, idx) ein SKIPPTES Lied des
+        # Altfensters liefern und das Intro der falschen Show gelten.
+        # Resume gibt es am Fensterstart nie -> immer after_news.
+        return {"case": "after_news", "at": block_end,
+                "idx": int(news_marker["jump_to"]) - 1}
     if news_marker.get("mode") == "boundary":
         # Fall A: Block am Songrand in der breaks-Queue, das Intro
         # folgt in derselben Queue direkt dahinter (FIFO).
@@ -1161,6 +1223,7 @@ def _plan_rolling(clock, flat, conf, station_cfg, formats_cfg, state_dir,
                             ledger_digest=ledger.digest(host=host_id),
                             gags=gags, first_past_idx=first_past,
                             gag_phrases=all_gag_phrases(station_cfg))
+    apply_song_rules(station_cfg, host_id, ctx)
     ctx["station_name"] = persona.speakable_station_name(station_cfg)
 
     marker = {"status": "rendering", "type": "backannounce",
@@ -1244,11 +1307,20 @@ def _plan_outro(news_hour_dt: datetime, news_marker: dict, clock, flat,
                   "interrupted_song": (_song_line(flat[idx][2])
                                       if interrupted
                                       and 0 <= idx < len(flat) else "")}
+    # M0.5.10 Fenster-Zwang: Outro bei Programmunterwechsel - next_show
+    # und upcoming muessen die NEUE Show am Sprungziel zeigen, nicht
+    # die getilgten Reste des Altfensters.
+    jump_next = None
+    if (news_marker.get("program_change")
+            and news_marker.get("jump_to") is not None):
+        jump_next = int(news_marker["jump_to"]) - 1
     ctx = context_for_break(flat, target, idx, btype,
                             host_id=host_id,
                             ledger_digest=ledger.digest(host=host_id),
                             gags=gags, news_block=news_block,
-                            gag_phrases=all_gag_phrases(station_cfg))
+                            gag_phrases=all_gag_phrases(station_cfg),
+                            next_idx=jump_next)
+    apply_song_rules(station_cfg, host_id, ctx)
     ctx["station_name"] = persona.speakable_station_name(station_cfg)
     if not marker:
         marker = {"status": "planned", "type": btype,
@@ -1365,6 +1437,7 @@ def _plan_intro(hour_dt: datetime, news_marker: dict, clock, flat: list,
                             ledger_digest=ledger.digest(host=host_id),
                             gags=gags, program_start=program_start,
                             gag_phrases=all_gag_phrases(station_cfg))
+    apply_song_rules(station_cfg, host_id, ctx)
     ctx["station_name"] = persona.speakable_station_name(station_cfg)
     marker["status"] = "rendering"
     marker["dispatched_at"] = now.isoformat()
@@ -1477,6 +1550,7 @@ def _day_start_tick(now: datetime, station_cfg: dict,
                                 ledger_digest=ledger.digest(host=host_id),
                                 program_start=True,
                                 gag_phrases=all_gag_phrases(station_cfg))
+        apply_song_rules(station_cfg, host_id, ctx)
         ctx["station_name"] = persona.speakable_station_name(station_cfg)
         ctx["time"] = spoken_time(round_minute(day_start))
         marker["status"] = "rendering"
