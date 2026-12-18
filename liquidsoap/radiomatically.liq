@@ -105,8 +105,23 @@ breaks = request.queue(id="breaks")
 # weiter (src/libs/switches.liq, operators/switch.ml). Der fade.in-
 # Wrapper wirkt dadurch NUR auf den ersten Track des Uebergangs.
 def to_breaks(_, new) =
-  # kein Fade-IN: Clip/Zeile startet trocken (Jakobs SPEC-Entscheidung)
-  new
+  # kein Fade-IN: Clip/Zeile startet trocken (Jakobs SPEC-Entscheidung).
+  # M0.5.9d: fade.in mit duration=0. = Pegelrampe der Laenge null =
+  # akustisch trocken, aber KEIN reiner Identitaets-Return: Eine reine
+  # Identitaets-Transition in derselben transitions-Liste wie to_music
+  # (fade.in-Return mit fade_duration-Feldern) vereint die Typ-Interferenz
+  # so, dass der PARAMETER der Listenelemente zum Record-Typ wird;
+  # switch erwartet aber (source, source) -> source -> "Error 5" beim
+  # Compile. Beide Transitionen mit fade.in-Wrapper kompilieren bewiesen
+  # (M0.5.2b-Muster lief 17./18.12. on air). Wurzel des Vorfalls: Diese
+  # .liq-Aenderung stammt aus M0.5.4 (fc7f340), wurde aber erst 18.12.
+  # abends beim M0.5.9-Restart ERSTMALS kompiliert - der Liquidsoap-
+  # Container lief seit dem M0.5.3i-Deploy (~11:30) mit dem alten
+  # kompilierten Skript weiter; up -d hat ihn bei den M0.5.4-8-Deploys
+  # nicht neu erstellt. Lehre: .liq-Aenderungen brauchen IMMER einen
+  # expliziten "docker compose restart liquidsoap" + Container-Status-
+  # Check im Deploy.
+  fade.in(type="lin", duration=0., new)
 end
 
 def to_music(_, new) =
