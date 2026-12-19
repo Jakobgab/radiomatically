@@ -42,18 +42,31 @@ Planminuten gibt es ab v2.1 KEINE mehr: Der TATSACHLICHE Zeitpunkt ist
 immer eine Songgrenze auf der Playout-Uhr (Slot-Logik v2.1, Abschnitt
 1.5).
 
-- **Musikdichte (M0.5.9g, On-Air-Fund 18.12.2026):** Die M3U spielt
+- **Musikdichte (M0.5.9g Fund, M0.5.13 Fenster-Bau):** Die M3U spielt
   lueckenlos durch - Stundenuhr-Luecken existieren im Playout nie, News/
   Intros sind Insertions OBENDRAUF. 50 min Musik je Stunde liessen die
   verkettete Uhr deshalb real ~7 min/h gegen die Wanduhr gewinnen
   (Late-Night-Fenster startete 21:44 statt 23:00, die M3U war ~23:35
-  erschöpft = Stille bis 02:00). daybuild baut seither 57 min Musik je
-  Stunde (Bloecke :00-:28 / :28-:57, gegen den Picker-Ueberschuss
-  ~ +5-7 % und die Crossfade-Ersparnis ~ -2 % kalibriert) und haengt
-  der letzten Stunde einen Auffuell-Schwanz (Block C, letztes Fenster)
-  an, bis die effektive Tagesdeckung (Musiksumme minus Crossfade)
-  24 h + `day.fill_margin_min` erreicht - Ueberschuss schneidet der
-  02:00-Swap ab, Stille vor dem Swap gibt es nicht mehr.
+  erschöpft = Stille bis 02:00). M0.5.13 (Jakob 19.12.2026: "es darf nie
+  ein underfilled geben") ist die Planungseinheit das GANZE
+  Programmfenster statt der Stundenuhr mit zwei Bloecken: daybuild pickt
+  je Fenster EINEN Lauf auf Wandlaenge + `day.window_margin_min`
+  (Wandzeit-Beitrag je Song = Laenge minus Crossfade), die Artist-
+  Trennung innerhalb des Fensters ist zeitbasiert auf der Content-Uhr,
+  und eine Restluecke am Fensterende laesst die FENSTER-Fallback-Leiter
+  los (picker.pick_window): Stufe 0 normaler Gummi, Stufe 1 Artist-
+  Trennung gelockert (Boden `artist_separation_floor_min`), Stufe 2
+  zusaetzlich Song-Coollist auf Boden `song_cooldown_floor_min` gelockert
+  + breiteres Suchfenster (`gummi_max_extra_s_relaxed`), danach Re-Rolls
+  (-R1 normale Regeln mit anderem Seed, -R2 gelockert), der beste
+  Versuch gewinnt. underfilled kann danach praktisch nicht mehr
+  auftreten - einzig ein Pool, in dem selbst voll gelockert kein Song
+  irgendeiner passenden Laenge existiert, bleibt unterfilled (diag-Fall,
+  in day_summary mit `*` markiert). Der Auffuell-Schwanz (Block C) am
+  Tagesende bleibt und deckt 24 h + `day.fill_margin_min`; die Stunden/
+  Bloecke im Plan-JSON sind seit M0.5.13 reine Container (ein Block M
+  je Stunde, Songs nach Content-Zeit zugeteilt) - Ueberschuss
+  schneidet der 02:00-Swap ab, Stille vor dem Swap gibt es nicht mehr.
 - **Fenster-Zwang (M0.5.10, Jakob 18.12.2026: "die Programmfenster
   sind heilig"):** Programme laufen NUR in ihrem Fenster. Runtime:
   news.py erzwingt an jeder Fensterstart-Stunde (6/9/13/17/20/23) den
@@ -66,8 +79,8 @@ immer eine Songgrenze auf der Playout-Uhr (Slot-Logik v2.1, Abschnitt
   den Vortag scharf ab (music.skip). Ein "zu spaet" laesst sich damit
   immer reparieren; "zu frueh" (Kette voraus) ist runtime-UNFIXIERBAR,
   wird nur gemessen (`early_s`) - die Antwort ist die Build-Seite:
-  daybuild fuellt JE Fenster einzeln auf Wandlaenge + `day.window_margin_min`
-  (Block F am fenster-letzten Stundene, dieselbe Picker-Pipeline wie C;
+  daybuild plant JE Fenster als einen Lauf auf Wandlaenge +
+  `day.window_margin_min` (M0.5.13 Fenster-Bau, s. Musikdichte-Absatz;
   Kosten: 1-3 Songs je Fensterrand werden am Fensterstart geskippt -
   "lieber zu viel Musik" ist die sichere Richtung). Mid-Window-Wechsel
   der Kette loesen KEINEN Programmstart mehr aus.
@@ -352,13 +365,13 @@ Der Picker pro Musikblock läuft in vier festen Schritten, jede Entscheidung wir
 **Schritt 2 — Harte Regeln (Screening):** Aus der Kandidatenmenge fliegen raus:
 - Song-Coollist: in den letzten 8 h gespielt
 - Artist-Sperrfrist: Artist lief in den letzten 60 min
-- Max. 1 Song pro Artist und Block, kein Album zweimal im selben Block
+- Max. 1 Song pro Artist und Trennfenster (zeitbasiert, `artist_separation_min` auf der Content-Uhr; M0.5.13: das Fenster statt des Blocks ist die Planungseinheit), kein Album zweimal im selben Trennfenster
 - Energie-Filter nach Slot-Position: jeder Block hat eine Energiekurve (Einstieg energiegeladen, Mitte trägt, Ende Richtung Überleitung abflachend); zulässig ist nur, was in das Energieband der Position passt (AudioMuse-Energy-Wert)
 - Format-Ausnahmen dürfen Regeln bewusst brechen: Double-Shot-Formate ignorieren die Artist-Sperre, die Album Hour spielt ausnahmsweise ganze Alben
 
-**Schritt 3 — Sequenz-Bau (Duration-Matching):** Aus dem Screen-Rest (typisch 30-100 Songs) baut ein Backtracking-Algorithmus die Songfolge: Er wählt entlang der Energiekurve, kumuliert echte Datei-Laufzeiten und landet innerhalb ±30 s im Blockfenster (Subset-Sum-Logik; bei dieser Kandidatengröße in Millisekunden lösbar). Passt keine Kombination (z. B. 3 min Rest, aber kein passender Song): Schritt 4, ansonsten fertig.
+**Schritt 3 — Sequenz-Bau (Duration-Matching):** Aus dem Screen-Rest (typisch 30-400 Songs) baut der Picker die Songfolge: M0.5.13 plant er das GANZE Programmfenster in EINEM Lauf (`picker.pick_window`), kumuliert echte Datei-Laufzeiten als Wandzeit (Laenge minus Crossfade je Songgrenze) und landet innerhalb ±30 s am Fensterziel (Wandlaenge + `day.window_margin_min`). Die Artist-Trennung innerhalb des Fensters ist zeitbasiert auf der Content-Uhr (ein Artist fruehestens nach `artist_separation_min` wieder, Double-Shot 2x; Alben analog, ungelockert). Passt keine Kombination (z. B. 3 min Rest, aber kein passender Song): Schritt 4, ansonsten fertig.
 
-**Schritt 4 — Gummi:** Restzeit über Talk-over im Song-Intro, sanften früheren Fadeout oder einen kurzen Bed auffüllen. M0.5.8: Der Filler muss PASSEN (Suchfenster `gap - tolerance` bis `gap + gummi_max_extra_s`, Default 120 s, Auswahl nach minimaler Abweichung von der Lücke), nicht mehr der längste Kandidat sein - passt nichts, bleibt der Block unterfüllt (tote Zeit ist tolerierbar, der Anker-Drift der verketteten Uhr steckt sie weg). M0.5.9g: Reicht die Tagesmusik trotz 57-min-Stunden nicht bis 02:00, füllt daybuild einen Auffüll-Schwanz (Block C, letztes Fenster, dieselbe Picker-Pipeline) auf, bis die effektive Deckung 24 h + Puffer (`station.yaml day.fill_margin_min`) erreicht. M0.5.10: Dasselbe Pro Fenster (Block F, fenster-letzte Stunde) gegen Wandlaenge + `day.window_margin_min` - der build-seitige Früh-Schutz des Fenster-Zwangs (1.1).
+**Schritt 4 — Gummi + FENSTER-Fallback-Leiter:** Restluecke am Fensterende auffuellen. M0.5.8: Der Filler muss PASSEN (Suchfenster `gap - tolerance` bis `gap + gummi_max_extra_s`, Default 120 s, Auswahl nach minimaler Abweichung von der Luecke), nicht mehr der laengste Kandidat sein. M0.5.13 (Jakob: "es darf nie ein underfilled geben"): Bleibt danach eine Luecke, laeuft die Leiter am Fensterende: Stufe 1 Artist-Trennung gelockert (in-Fenster auf Boden `artist_separation_floor_min`, Default 20 min, plus Ledger-Trennung; die Double-Shot-Obergrenze und die Album-Regel bleiben aktiv), Stufe 2 zusaetzlich Song-Coollist auf Boden `song_cooldown_floor_min` (Default 60 min) gelockert + breiteres Suchfenster bis Luecke + `gummi_max_extra_s_relaxed` (Default 300 s). Danach Re-Rolls (-R1 normale Regeln mit anderem Seed, -R2 voll gelockert mit denselben Boeden), der beste Versuch gewinnt (Score: gefuellte Wandzeit, gedeckelt). underfilled bleibt NUR, wenn der Pool selbst voll gelockert keinen Song irgendeiner passenden Laenge hat - dann ist der Pool das Problem (diag), nicht der Picker; day_summary markiert solche Fenster. Der Auffuell-Schwanz (Block C, letztes Fenster) deckt den Tag auf 24 h + `day.fill_margin_min` und nutzt dieselbe Leiter; ein Block F existiert seit M0.5.13 nicht mehr (das Fenster pickt sein Ziel selbst).
 
 **Rotation über Tage:** Jedes Spielen aktualisiert die Coollists; dadurch arbeitet der Sender die Bibliothek über Tage gleichmäßig durch, statt Favoriten zu loopen. Optionaler Config-Knob (M1+): Rotationsgewichte (z. B. Lieblingsstärken aus der Jellyfin-Bibliothek erhöhen die Ziehungswahrscheinlichkeit leicht). Die Woche-Statistik dieser Historie füttert den Sonntag-Countdown.
 

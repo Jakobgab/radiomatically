@@ -261,3 +261,117 @@ class TestSeedParsing(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestWindowPick(unittest.TestCase):
+    """M0.5.13 pick_window: EIN Lauf pro Programmfenster, Fallback-Leiter
+    am Fensterende (Jakob: "es darf nie ein underfilled geben" - ausser
+    der Pool selbst liefert voll gelockert nichts Passendes)."""
+
+    SEED = "w-test"
+
+    @staticmethod
+    def _lib(*specs):
+        # specs: (artist, title, dur)
+        return [song(a, t, dur=d, album=f"Al{a}") for a, t, d in specs]
+
+    def _pick(self, lib, window_s, played=(), fmt=None, seed=SEED,
+              start_ts=1_000_000.0):
+        key = picker._norm(f"{lib[0]['artist']} - {lib[0]['title']}")
+        sim = {key: [{"author": s["artist"], "title": s["title"],
+                     "album": s["album"], "distance": 0.1} for s in lib]}
+        f = dict(fmt or {"name": "W", "seeds": [
+            f"{lib[0]['artist']} - {lib[0]['title']}"], "exceptions": []})
+        return picker.pick_window(lib, f, window_s, list(played), start_ts,
+                                  seed, sim=sim)
+
+    def test_fenster_fuellt_ziel_exakt(self):
+        # 10 Songs a 200 s (Wandzeit 192 s): 5 Songs = 16 min exakt
+        lib = self._lib(*[(f"A{i}", f"T{i}", 200.0) for i in range(10)])
+        pick = self._pick(lib, 960.0)
+        self.assertEqual(len(pick.songs), 5)
+        self.assertEqual(pick.filled_s, 960.0)
+        self.assertEqual(pick.mode, "exact")
+        self.assertTrue(any(l.startswith("ERGEBNIS") for l in pick.log))
+
+    def test_artist_max_einmal_pro_trennfenster(self):
+        # Artist A hat 4 Songs, dazu 4 weitere Artisten: A darf im
+        # 16-min-Fenster hoechstens einmal (Trennung 60 min Content)
+        lib = self._lib(*([("A", f"A{i}", 200.0) for i in range(4)]
+                          + [(f"B{i}", f"T{i}", 200.0) for i in range(4)]))
+        pick = self._pick(lib, 960.0)
+        self.assertEqual(len(pick.songs), 5)
+        n_a = sum(1 for s in pick.songs if s["artist"] == "A")
+        self.assertLessEqual(n_a, 1)
+
+    def test_leiter_stufe1_lockert_ledger_artist_trennung(self):
+        # A lief vor 30 min (Ledger, anderer Titel): Stufe 0 sperrt den
+        # Artist, Stufe 1 lockert die Ledger-Trennung und fuellt die
+        # Restluecke (162-312 s) mit A1 - einziger passender Filler.
+        lib = self._lib(("A", "A1", 200.0), ("X", "X1", 776.0),
+                        ("Y", "Y1", 200.0))
+        played = [{"artist": "A", "title": "Anderes Lied",
+                   "ts": 1_000_000.0 - 1800}]
+        pick = self._pick(lib, 1100.0, played)
+        titles = [s["title"] for s in pick.songs]
+        self.assertIn("A1", titles)
+        self.assertEqual(pick.mode, "fade_early")
+        self.assertTrue(any("FENSTER-FALLBACK Stufe 1" in l for l in pick.log))
+        self.assertFalse(any("Stufe 2" in l for l in pick.log))
+
+    def test_leiter_stufe2_lockert_coollist_bis_boden(self):
+        # Derselbe SONG A1 lief vor 2 h: Song-Coollist (8 h) sperrt ihn
+        # in Stufe 0+1, Stufe 2 lockert bis auf den 1-h-Boden -> A1 faellt
+        # in die Restluecke (162-312 s) und fuellt das Fenster.
+        lib = self._lib(("A", "A1", 200.0), ("X", "X1", 776.0),
+                        ("Y", "Y1", 200.0))
+        played = [{"artist": "A", "title": "A1",
+                   "ts": 1_000_000.0 - 7200}]
+        pick = self._pick(lib, 1100.0, played)
+        titles = [s["title"] for s in pick.songs]
+        self.assertIn("A1", titles)
+        self.assertEqual(pick.mode, "fade_early")
+        self.assertTrue(any("FENSTER-FALLBACK Stufe 2" in l for l in pick.log))
+
+    def test_cooldown_boden_haelt_auch_gelockert(self):
+        # A1 lief vor 100 s: selbst Stufe 2 (Boden 1 h) und Re-Roll 2
+        # lassen ihn NICHT zu -> underfilled ist hier der diag-Fall
+        # "Pool hat auch voll gelockert keinen Filler" (kein Behelf).
+        lib = self._lib(("A", "A1", 200.0),
+                        *[(f"B{i}", f"T{i}", 200.0) for i in range(4)])
+        played = [{"artist": "A", "title": "A1",
+                   "ts": 1_000_000.0 - 100}]
+        pick = self._pick(lib, 960.0, played)
+        titles = [s["title"] for s in pick.songs]
+        self.assertNotIn("A1", titles)
+        self.assertEqual(pick.mode, "underfilled")
+        self.assertEqual(pick.filled_s, 768.0)
+        self.assertTrue(any("FENSTER-RE-ROLL 2" in l for l in pick.log))
+
+    def test_double_shot_grenze_gilt_auch_gelockert(self):
+        # double_shot: A darf 2x, nie 3x - auch die Leiter-Stufen lockern
+        # nur die Trennung, nicht die Obergrenze. Ein-Personen-Pool ist
+        # ein diag-Fall, kein Grund den Artist zu schleifen.
+        lib = self._lib(*[("A", f"A{i}", 200.0) for i in range(3)])
+        # Pool ohne Fremd-Songs: Greedy nimmt A2x, dann bleibt nur Stille
+        fmt = {"name": "DS", "seeds": ["A - A0"], "exceptions": ["double_shot"]}
+        pick = self._pick(lib, 960.0, fmt=fmt)
+        n_a = sum(1 for s in pick.songs if s["artist"] == "A")
+        self.assertEqual(n_a, 2)
+        self.assertEqual(pick.mode, "underfilled")
+
+    def test_reroll_log_und_bestenauswahl(self):
+        # Pool voll gelockert ohne Filler -> RE-ROLL 1 und 2 laufen,
+        # der beste Versuch gewinnt (hier: alle gleich schlecht, Modus
+        # bleibt underfilled und der Log zeigt jeden Versuch)
+        lib = self._lib(*[("A", f"A{i}", 200.0) for i in range(3)])
+        pick = self._pick(lib, 960.0)
+        self.assertEqual(pick.mode, "underfilled")
+        self.assertTrue(any("FENSTER-RE-ROLL 1" in l for l in pick.log))
+        self.assertTrue(any("FENSTER-RE-ROLL 2" in l for l in pick.log))
+
+    def test_played_wird_nicht_mutiert(self):
+        lib = self._lib(*[(f"A{i}", f"T{i}", 200.0) for i in range(10)])
+        played = [{"artist": "A1", "title": "T1", "ts": 1_000_000.0 - 30}]
+        before = [dict(p) for p in played]
+        self._pick(lib, 960.0, played)
+        self.assertEqual(played, before)

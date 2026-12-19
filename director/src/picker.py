@@ -40,6 +40,21 @@ DEFAULTS = {
     # um diesen Betrag ueberragen (vorher: laengster Filler ohne Obergrenze,
     # siehe Schritt 4).
     "gummi_max_extra_s": 120,
+    # M0.5.13: breitere Obergrenze der FENSTER-Fallback-Leiter (Stufe 2).
+    # Ueberhang ist die sichere Richtung ("lieber zu viel", der
+    # Fenster-Zwang schneidet am Fensterrand).
+    "gummi_max_extra_s_relaxed": 300,
+    # M0.5.13: Boden der gelockerten Song-Coollist (Leiter-Stufe 2 und
+    # Re-Roll 2). Vollstaendigkeit schlaegt Rotation, aber ein Song,
+    # der vor weniger als einer Stunde lief, kommt NICHT zurueck -
+    # sonst koennte die Leiter den gerade gespielten Titel erneut
+    # ansetzen (test_cooldown_blocks_recent_seed).
+    "song_cooldown_floor_min": 60,
+    # M0.5.13: Boden der gelockerten IN-FENSTER-Artist-Trennung. In den
+    # Leiter-Stufen darf ein Artist frueher zurueckkehren als die volle
+    # Trennung, aber nie innerhalb dieses Bodens: kein direktes
+    # Stacking, die double_shot-Obergrenze bleibt in jeder Stufe aktiv.
+    "artist_separation_floor_min": 20,
 }
 
 SIM_WEIGHT_PER_LIST = 1.0   # je Seed-Liste, in der der Song auftaucht
@@ -321,3 +336,271 @@ def pick_block(library: list, fmt_cfg: dict, window_s: float, played: list,
         f"{_fmt_mmss(window_s)} (Modus {out.mode})"
     )
     return out
+
+
+# ------------------------------------------------- M0.5.13: Fenster-Pick
+
+def _screen_pool(cands: list, played: list, now_s: float,
+                 cooldown_s: float, sep_s: float, log: list) -> list:
+    """Ledger-Screening fuer den Fenster-Pool (Song-Coollist +
+    Artist-Sperre gegen den Rest des Tages/die anderen Fenster).
+    Aggregiertes Logging: Fenster-Pools sind gross, pro Kandidat
+    gescratchte Zeilen waeren Log-Spam (die Block-Details stehen
+    weiterhin in screen()-Ausgaben der Schwanz-Runden)."""
+    song_ages, artist_ages = _played_map(played, now_s)
+    ok = []
+    for c in cands:
+        s = c["song"]
+        k = s["_key"] if "_key" in s else song_key(
+            s.get("artist", ""), s.get("title", ""))
+        if cooldown_s > 0 and k in song_ages and song_ages[k] < cooldown_s:
+            continue
+        a = _norm(s.get("artist", ""))
+        if sep_s > 0 and a in artist_ages and artist_ages[a] < sep_s:
+            continue
+        ok.append(c)
+    log.append(f"SCREEN: {len(ok)}/{len(cands)} zugelassen (Ledger)")
+    return ok
+
+
+def _window_pass(cands: list, fmt_cfg: dict, window_s: float, played: list,
+                 start_ts: float, rng: random.Random, cfg: dict,
+                 sep_min=None, cooldown_h=None, gummi_extra=None,
+                 log_prefix: str = "") -> BlockPick:
+    """EIN Greedy-Lauf ueber ein ganzes Programmfenster.
+
+    Artist-Trennung INNERHALB des Fensters ist zeitbasiert auf der
+    Content-Uhr (kumulierte Songlaengen + Crossfade), nicht mehr eine
+    Block-Zaehlung: ein Artist darf fruehestens nach artist_separation_min
+    Minuten Content wiederkehren (double_shot: zweimal im Abstandsfenster).
+    Alben analog (max. 1 Albumtrack je Trennfenster, ungelockert).
+
+    Endet der Lauf mit einer Restluecke ueber der Toleranz, laeuft am
+    FENSTERENDE die Fallback-Leiter:
+      Stufe 0: normaler Gummi (Suchfenster gap-tol .. gap+gummi_max_extra_s)
+      Stufe 1: Artist-Trennung (in-Fenster auf artist_separation_floor_min
+               Boden, Ledger komplett) gelockert
+      Stufe 2: zusaetzlich Song-Coollist auf song_cooldown_floor_min
+               gelockert + breiteres Suchfenster bis gap+gummi_max_extra_s_relaxed
+    Album-Regel und double_shot-Obergrenze bleiben in jeder Stufe aktiv;
+    gelockerte Regeln heissen NIEMALS Behelfsmusik herbei (Kandidatenset
+    ist immer Seeds + Similarity des Formats).
+    """
+    tol = float(cfg["duration_tolerance_s"])
+    xf = float(cfg["crossfade_s"])
+    sep_s = (float(cfg["artist_separation_min"] if sep_min is None
+                   else sep_min)) * 60.0
+    cd_s = (float(cfg["song_cooldown_h"] if cooldown_h is None
+                  else cooldown_h)) * 3600.0
+    max_extra_default = float(cfg["gummi_max_extra_s"])
+    max_extra_relaxed = float(cfg.get("gummi_max_extra_s_relaxed", 300))
+    max_extra = (max_extra_default if gummi_extra is None
+                 else float(gummi_extra))
+    max_artist = 2 if "double_shot" in set(fmt_cfg.get("exceptions", [])) else 1
+    sep_floor_s = float(cfg.get("artist_separation_floor_min", 20)) * 60.0
+
+    out = BlockPick(target_s=window_s)
+    if log_prefix:
+        out.log.append(log_prefix)
+    pool = _screen_pool(cands, played, start_ts, cd_s, sep_s, out.log)
+    if not pool:
+        out.log.append("LEER: Screening liess nichts zu -> Fenster stumm "
+                       "(Formate justieren, diag laufen lassen)")
+        return out
+
+    taken = set()
+    artist_uses, album_uses = {}, {}
+    used_s = 0.0
+
+    def dur_of(c):
+        return max(float(c["song"]["duration_s"]), 30.0)
+
+    def contr(c):
+        # Wandzeit-Beitrag: jeder Song belegt seine Laenge minus die
+        # 8 s Crossfade-Ueberlappung zur folgenden Songgrenze. Das
+        # entspricht _coverage_s (daybuild) und macht das Fensterziel
+        # zur echten Wandzeit-Vergleichsgroesse.
+        return dur_of(c) - xf
+
+    def in_window_ok(c, ct, artist_sep):
+        s = c["song"]
+        a = _norm(s.get("artist", ""))
+        # Trennfenster: normal die volle Trennung (lockerbar), in den
+        # Leiter-Stufen dieser feste Boden - nie 0: kein direktes
+        # Stacking desselben Artists, die double_shot-Obergrenze
+        # (max_artist) bleibt in jeder Stufe aktiv.
+        win_s = artist_sep if artist_sep > 0 else sep_floor_s
+        if win_s > 0 and sum(1 for t in artist_uses.get(a, [])
+                             if ct - t < win_s) >= max_artist:
+            return False
+        # Album-Regel: IMMER mit der vollen Trennung (auch in Stufe 1/2)
+        al = _norm(s.get("album") or "")
+        if al and sep_s > 0 and any(ct - t < sep_s
+                                    for t in album_uses.get(al, [])):
+            return False
+        return True
+
+    def take(c, ct):
+        nonlocal used_s
+        s = c["song"]
+        out.songs.append(s)
+        artist_uses.setdefault(_norm(s.get("artist", "")), []).append(ct)
+        al = _norm(s.get("album") or "")
+        if al:
+            album_uses.setdefault(al, []).append(ct)
+        used_s += contr(c)
+        out.log.append(
+            f"PICK: {s['artist']} - {s['title']} "
+            f"({_fmt_mmss(s['duration_s'])}, Summe {_fmt_mmss(used_s)}/"
+            f"{_fmt_mmss(window_s)}, Gewicht {c['weight']:.1f}"
+            f"{' Kern' if c['core'] else ''})"
+        )
+
+    # Greedy entlang der Fensterlaenge
+    guard = 0
+    while guard < 4000:
+        guard += 1
+        ct = used_s
+        eligible = [c for c in pool
+                    if id(c) not in taken
+                    and in_window_ok(c, ct, sep_s)
+                    and used_s + contr(c) <= window_s + tol]
+        if not eligible:
+            break
+        remaining = window_s - used_s
+        weights = []
+        for c in eligible:
+            d = contr(c)
+            w = max(c["weight"], 0.1)
+            if remaining < 20 * 60:
+                w *= 1.0 / (1.0 + abs(d - remaining) / 60.0)
+            weights.append(w)
+        c = rng.choices(eligible, weights=weights, k=1)[0]
+        take(c, ct)
+        taken.add(id(c))
+
+    # Gummi + Fallback-Leiter am FENSTERENDE (M0.5.13, Jakob 19.12.2026:
+    # "es darf nie ein underfilled geben" - Vollstaendigkeit schlaegt
+    # Separation, aber nur als letzte Instanz und immer im Log sichtbar)
+    cd_floor_s = float(cfg.get("song_cooldown_floor_min", 60)) * 60.0
+    gap = window_s - used_s
+    if gap > tol:
+        ladder = [
+            (sep_s, cd_s, max_extra_default, None),
+            (0.0, cd_s, max_extra_default,
+             "FENSTER-FALLBACK Stufe 1: Artist-Trennung gelockert"),
+            (0.0, cd_floor_s, max_extra_relaxed,
+             f"FENSTER-FALLBACK Stufe 2: zusaetzlich Song-Coollist auf "
+             f"{int(cd_floor_s // 60)} min Boden gelockert, Gummi bis "
+             f"Luecke+{int(max_extra_relaxed)} s"),
+        ]
+        for a_sep, a_cd, a_extra, note in ladder:
+            gap = window_s - used_s
+            if gap <= tol:
+                break
+            if note:
+                pool = _screen_pool(cands, played, start_ts, a_cd, a_sep,
+                                    out.log)
+                out.log.append(note)
+            ct = used_s
+            filler = [c for c in pool
+                      if id(c) not in taken
+                      and in_window_ok(c, ct, a_sep)
+                      and gap - tol <= contr(c) <= gap + a_extra]
+            if not filler:
+                continue
+            c = min(filler, key=lambda c: abs(contr(c) - gap))
+            take(c, ct)
+            taken.add(id(c))
+            over = used_s - window_s
+            out.log.append(
+                f"GUMMI: Restluecke {int(gap)} s -> "
+                + ("Leiter: " if note else "")
+                + (f"Block endet {int(over)} s nach Zielfenster"
+                   if over > tol else "(geschlossen)")
+            )
+            break
+        gap = window_s - used_s
+        out.mode = ("underfilled" if gap > tol
+                    else ("fade_early" if used_s - window_s > tol else "exact"))
+        if out.mode == "underfilled":
+            out.log.append(
+                f"GUMMI: Restluecke {int(gap)} s auch nach der Leiter ohne "
+                f"passenden Filler -> unterfilled (Pool diagnostizieren)")
+    else:
+        out.mode = "exact"
+
+    out.filled_s = used_s
+    out.log.append(
+        f"ERGEBNIS: {len(out.songs)} Songs, {_fmt_mmss(used_s)} von "
+        f"{_fmt_mmss(window_s)} (Modus {out.mode})"
+    )
+    return out
+
+
+def _window_score(pick: BlockPick, window_s: float, cfg: dict) -> float:
+    """Je voller (bis leichter Ueberhang), desto besser - fuer den
+    Vergleich der Re-Roll-Versuche."""
+    cap = window_s + float(cfg.get("gummi_max_extra_s_relaxed", 300))
+    return min(pick.filled_s, cap)
+
+
+def pick_window(library: list, fmt_cfg: dict, window_s: float,
+                played: list, start_ts: float, seed: str,
+                cfg: dict = None, sim: dict = None) -> BlockPick:
+    """Songs fuer ein GANZES Programmfenster (M0.5.13, Jakobs Modell:
+    Planungseinheit ist der Programmslot, nicht die Stundenblock-Uhr).
+
+    Deterministisch: Seed = seed-String (daybuild haengt Praefix + Datum
+    + Fenster an), Re-Rolls bekommen abgeleitete Seeds (-R1/-R2).
+    Reine Funktion: `played` wird nicht veraendert (der Aufrufer bucht
+    die Picks mit echten kumulierten Airtimes, damit die Trennung
+    taguebergreifend gegen echte Abstaende rechnet).
+
+    Unterfuellung die Leiter: Bleibt nach Stufe 0-2 eine Luecke, gibt
+    es zunaechst EINEN Re-Roll mit normalen Regeln (anderer Seed -
+    derselbe Pool kann mit anderer Ziehungsreihenfolge exakt landen),
+    dann einen mit gelockerten. Der beste Versuch gewinnt; underfilled
+    bleibt nur, wenn selbst voll gelockert kein Kandidat IRGENDEINER
+    passender Laenge existiert - dann ist der Pool das Problem
+    (diag), nicht der Picker.
+    """
+    cfg = {**DEFAULTS, **(cfg or {})}
+    tol = float(cfg["duration_tolerance_s"])
+
+    cands, clog = candidate_set(library, fmt_cfg, sim)
+    if not cands:
+        out = BlockPick(target_s=window_s)
+        out.log.extend(clog)
+        out.log.append("LEER: keine Kandidaten (Seeds/Similarity matchen "
+                       "nicht) -> Fenster bleibt stumm (Formate justieren)")
+        return out
+
+    best = _window_pass(cands, fmt_cfg, window_s, played, start_ts,
+                        random.Random(seed), cfg)
+    if best.mode == "underfilled":
+        attempts = [
+            ("-R1", {}, "FENSTER-RE-ROLL 1: normaler Re-Versuch (anderer Seed)"),
+            ("-R2", {"sep_min": 0,
+                     "cooldown_h": float(cfg.get("song_cooldown_floor_min", 60)) / 60.0,
+                     "gummi_extra": cfg.get("gummi_max_extra_s_relaxed", 300)},
+             "FENSTER-RE-ROLL 2: gelockerte Regeln (Vollstaendigkeit vor "
+             "Rotation, Song-Coollist nur bis Boden)"),
+        ]
+        for suffix, relaxed, note in attempts:
+            alt = _window_pass(cands, fmt_cfg, window_s, played, start_ts,
+                               random.Random(seed + suffix), cfg,
+                               log_prefix=note, **relaxed)
+            if _window_score(alt, window_s, cfg) > _window_score(
+                    best, window_s, cfg):
+                best = alt
+            else:
+                # Verlorener Versuch bleibt im Log sichtbar (Audit:
+                # jeder Re-Roll ist nachvollziehbar, nicht nur der Sieg)
+                best.log.append(
+                    f"{note}: kein besserer Versuch "
+                    f"({_fmt_mmss(alt.filled_s)} gegen "
+                    f"{_fmt_mmss(best.filled_s)})")
+            if best.mode != "underfilled" and best.filled_s >= window_s - tol:
+                break
+    return best
