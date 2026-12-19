@@ -35,7 +35,7 @@ eigenem Prompt-Auftrag:
 | Position | Typ | Auftrag |
 |---|---|---|
 | Stunden-Anfang | `intro` | Immer NACH den News: Show begruessen/fortsetzen, Vibe setzen, EINEN kommenden Song anreissen; danach der statische Programm-Intro-Clip |
-| rollend | `backannounce` | "That was X by Y" ueber die Songs seit der letzten Zeile + hoechstens ein kurzer persoenlicher Kommentar + Bruecke zum naechsten Block |
+| rollend | `backannounce` | "That was X by Y" ueber die Songs seit der letzten Zeile + hoechstens ein kurzer persoenlicher Kommentar + Bruecke zum naechsten Block; danach der statische Programm-Intro-Clip (M0.5.11, FIFO in derselben breaks-Queue: Zeile -> Clip -> Song) |
 | direkt vor den News | `outro` | Kurzer Time-Check, Ueberleitung ins Bulletin; die KI weiss, ob der Song danach fortgesetzt wird oder die Show endet/wechselt |
 
 Planminuten gibt es ab v2.1 KEINE mehr: Der TATSACHLICHE Zeitpunkt ist
@@ -261,8 +261,11 @@ Outro wird geplant, sobald der News-Marker gerendert ist (~:50), und
 vom News-Push MIT gepusht (FIFO: Outro zuerst).
 
 **Programm-Intro-Clips (statisch, Jakob produziert):** Ertoenen am
-Programmanfang bzw. bei Programmfortsetzung nach den News, NICHT nach
-normalem Host-Break; im Resume-Fall nach dem fortgesetzten Song.
+Programmanfang bzw. bei Programmfortsetzung nach den News, im Resume-Fall
+nach dem fortgesetzten Song, und seit
+M0.5.11 (Jakob 19.12.2026) ZUSAETZLICH nach jeder Backannounce-Zeile
+(voice.program_clip_after_backannounce, Default true; Best effort: faellt
+der Clip-Push aus, bleibt er weg, KEIN Retry, die Zeile doppelt nicht).
 v3 (Jakob 18.12.2026): KEIN intro_clip-Key je Format mehr - die Datei
 wird per Namenskonvention erkannt: <onair>/imaging/intro_<fmt_key>.mp3
 (Format "album_marathon" -> intro_album_marathon.mp3). Fehlt sie,

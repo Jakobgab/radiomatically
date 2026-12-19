@@ -57,6 +57,9 @@ voice:                    # Host-Breaks (Slot-Logik v2.1 "Rolling", SPEC 1.5)
   program_intro_clip: "programm-intro.mp3"   # Stations-FALLBACK, wenn
                            # intro_<fmt_key>.mp3 fehlt (v3: Shows erkennen
                            # ihr Intro per Namenskonvention, s. formats.yaml)
+  program_clip_after_backannounce: true  # M0.5.11: Programm-Intro-Clip
+                           # ertoent nach JEDER Backannounce-Zeile in
+                           # derselben breaks-Queue (Zeile -> Clip -> Song)
 
 hosts:                     # Host-Verwaltung (v3, SPEC 1.5)
   default_host: "matto"    # Task/Show ohne Angabe laeuft auf diesem Host

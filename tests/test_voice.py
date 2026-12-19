@@ -839,9 +839,11 @@ class TestVoiceTickRolling(unittest.TestCase):
 
     @mock.patch("src.voice.program_clip_for",
                 return_value=("/onair/imaging/clip.mp3", 6.0))
+    @mock.patch("src.queue.push_clip")
     @mock.patch("src.voice.push_break")
     @mock.patch("src.voice.render_break", side_effect=fake_render)
-    def test_kette_plan_adopt_render_push(self, mrend, mpush, mclip):
+    def test_kette_plan_adopt_render_push(self, mrend, mpush, mqpush,
+                                          mclip):
         # 1) Erste Zeile: keine Sprech-Einheit im Tag -> t_min = now;
         #    erste Grenze 14:02:52 (idx 0). Lead 6 min reicht -> sofort
         #    rendering (inline dispatch) -> rendered.
@@ -851,25 +853,35 @@ class TestVoiceTickRolling(unittest.TestCase):
         self.assertEqual(m["target"], dt(14, 2, 52).isoformat())
         self.assertEqual(m["idx"], 0)
         self.assertEqual(m["host"], "marlow")
+        self.assertEqual(m["fmt"], "drive")   # M0.5.11: Show am Rand
         self.assertFalse(mpush.called)
         # 2) Push-Fenster ab Ziel - 60 s
         self.env.tick(dt(14, 2))
         m = self.env.marker("backannounce", dt(14, 2, 52))
         self.assertEqual(m["status"], "pushed")
         mpush.assert_called_once()
+        mqpush.assert_called_once()           # M0.5.11: Clip dahinter
+        args, kw = mqpush.call_args
+        self.assertEqual(args[0], "/onair/imaging/clip.mp3")
+        self.assertEqual(kw["queue_id"], "breaks")   # FIFO: dieselbe Queue
         ins = clock.load_insertions(self.env.state, DAY.isoformat())
-        self.assertEqual(len(ins), 1)
+        self.assertEqual(len(ins), 2)
         self.assertEqual(ins[0]["key"], "2027-01-15T14:02_backannounce")
         self.assertEqual(ins[0]["after_idx"], 0)
         self.assertEqual(ins[0]["duration_s"], 12.0)
+        self.assertEqual(ins[1]["key"], "2027-01-15T14:02_intro_clip")
+        self.assertEqual(ins[1]["after_idx"], 0)
+        self.assertEqual(ins[1]["duration_s"], 6.0)
         # 3) Kette: echte Ausspielzeit 14:03:00-14:03:12 (M0.5.9: Clip
         #    am TROCKENEN Songrand, volle 12 s) + 10 min = 14:13:12;
-        #    Insertion verschiebt spaetere Grenzen um ihre vollen 12 s
-        #    -> erste Luecke danach 14:14:40 (idx 4). Der Push-Tick baut
+        #    Insertionen verschieben spaetere Grenzen um ihre volle
+        #    Dauer (M0.5.11: 12 s Zeile + 6 s Programm-Clip = 18 s)
+        #    -> erste Luecke danach 14:14:46 (idx 4). Der Push-Tick baut
         #    die Uhr NEU (sonst plaene die Kette an derselben Grenze
         #    sofort eine zweite Zeile) und plant sie direkt mit.
         m = self.env.marker("backannounce", dt(14, 14, 40))
         self.assertEqual(m["status"], "planned")
+        self.assertEqual(m["target"], dt(14, 14, 46).isoformat())
         self.assertEqual(m["idx"], 4)
         self.assertEqual(mrend.call_count, 1)
         self.env.tick(dt(14, 3, 30))
@@ -881,22 +893,28 @@ class TestVoiceTickRolling(unittest.TestCase):
         m = self.env.marker("backannounce", dt(14, 14, 40))
         self.assertEqual(m["status"], "rendered")
         self.assertEqual(mrend.call_count, 2)
-        # 5) Push der zweiten Zeile (Fenster ab 14:14:40 - 60 s)
-        self.env.tick(dt(14, 13, 45))
+        # 5) Push der zweiten Zeile (Fenster ab 14:14:46 - 60 s)
+        self.env.tick(dt(14, 13, 50))
         m = self.env.marker("backannounce", dt(14, 14, 40))
         self.assertEqual(m["status"], "pushed")
         self.assertEqual(mpush.call_count, 2)
+        self.assertEqual(mqpush.call_count, 2)
         ins = clock.load_insertions(self.env.state, DAY.isoformat())
         self.assertEqual([i["key"] for i in ins],
                          ["2027-01-15T14:02_backannounce",
-                          "2027-01-15T14:14_backannounce"])
+                          "2027-01-15T14:02_intro_clip",
+                          "2027-01-15T14:14_backannounce",
+                          "2027-01-15T14:14_intro_clip"])
         # 6) Idempotenz: kein dritter Render/Push; die Kette plant die
-        #    naechste Zeile erst nach 10 min ab 14:15:00 vor.
-        self.env.tick(dt(14, 13, 50))
+        #    naechste Zeile erst nach 10 min ab 14:15:04 vor (ZWEI
+        #    Clip-Insertionen +12 s gegenueber M0.5.10).
+        self.env.tick(dt(14, 13, 55))
         self.assertEqual(mrend.call_count, 2)
         self.assertEqual(mpush.call_count, 2)
+        self.assertEqual(mqpush.call_count, 2)
         m3 = self.env.marker("backannounce", dt(14, 26, 28))
         self.assertEqual(m3["status"], "planned")
+        self.assertEqual(m3["target"], dt(14, 26, 40).isoformat())
 
     @mock.patch("src.voice.program_clip_for",
                 return_value=("/onair/imaging/clip.mp3", 6.0))
@@ -983,6 +1001,111 @@ class TestVoiceTickRolling(unittest.TestCase):
         self.assertFalse(os.path.isdir(d) and any(
             n.endswith("_backannounce.json") for n in os.listdir(d)))
         self.assertFalse(mrend.called)
+
+
+class TestBackannounceProgramClip(unittest.TestCase):
+    """M0.5.11 (Jakob 19.12.2026): der statische Programm-Intro-Clip
+    ertoent nach JEDER Backannounce-Zeile (FIFO: Zeile -> Clip -> Song).
+    Gate: voice.program_clip_after_backannounce; Best effort: faellt der
+    Clip-Push aus, bleibt er weg (KEIN Retry, die Zeile doppelt nicht)."""
+
+    def setUp(self):
+        self.env = TickEnv(plan=fake_plan(songs=songs_roll()))
+        self.addCleanup(self.env.close)
+
+    @mock.patch("src.voice.program_clip_for",
+                return_value=("/onair/imaging/clip.mp3", 6.0))
+    @mock.patch("src.queue.push_clip")
+    @mock.patch("src.voice.push_break")
+    @mock.patch("src.voice.render_break", side_effect=fake_render)
+    def test_reihenfolge_zeile_clip(self, mrend, mpush, mqpush, mclip):
+        # FIFO in derselben breaks-Queue: erst die Host-Zeile, DANN der
+        # Clip (Reihenfolge der Aufrufe), Uhr-Insertion gebucht.
+        order = []
+        mpush.side_effect = lambda m: order.append("host")
+        mqpush.side_effect = lambda *a, **k: order.append("clip")
+        self.env.tick(dt(14, 1))
+        self.env.tick(dt(14, 2))
+        m = self.env.marker("backannounce", dt(14, 2, 52))
+        self.assertEqual(m["status"], "pushed")
+        self.assertEqual(order, ["host", "clip"])
+        ins = clock.load_insertions(self.env.state, DAY.isoformat())
+        self.assertEqual([i["key"] for i in ins],
+                         ["2027-01-15T14:02_backannounce",
+                          "2027-01-15T14:02_intro_clip"])
+        self.assertEqual(ins[1]["after_idx"], 0)
+        self.assertEqual(ins[1]["duration_s"], 6.0)
+
+    @mock.patch("src.voice.program_clip_for",
+                return_value=("/onair/imaging/clip.mp3", 6.0))
+    @mock.patch("src.queue.push_clip")
+    @mock.patch("src.voice.push_break")
+    @mock.patch("src.voice.render_break", side_effect=fake_render)
+    def test_gate_aus(self, mrend, mpush, mqpush, mclip):
+        # voice.program_clip_after_backannounce: false -> Zeile ohne Clip
+        env = TickEnv(plan=fake_plan(songs=songs_roll()),
+                      station=dict(STATION, **{"voice": {
+                          "program_clip_after_backannounce": False}}))
+        self.addCleanup(env.close)
+        env.tick(dt(14, 1))
+        env.tick(dt(14, 2))
+        m = env.marker("backannounce", dt(14, 2, 52))
+        self.assertEqual(m["status"], "pushed")
+        self.assertFalse(mqpush.called)
+        ins = clock.load_insertions(env.state, DAY.isoformat())
+        self.assertEqual([i["key"] for i in ins],
+                         ["2027-01-15T14:02_backannounce"])
+
+    @mock.patch("src.voice.program_clip_for",
+                return_value=("/onair/imaging/clip.mp3", 6.0))
+    @mock.patch("src.queue.push_clip")
+    @mock.patch("src.voice.push_break")
+    def test_marker_ohne_fmt_ohne_clip(self, mpush, mqpush, mclip):
+        # Alter Marker (vor M0.5.11 geplant) ohne fmt: Zeile pusht,
+        # der Clip bleibt weg (kein Aufruf von program_clip_for).
+        # Direkter Unit-Test auf _push_marker (ohne Tick: der Planner
+        # wuerde in derselben Minute eine neue Zeile ueber den Marker
+        # schreiben).
+        m = {"status": "rendered", "type": "backannounce",
+             "slot": dt(14, 20).isoformat(),
+             "target": dt(14, 20).isoformat(),
+             "idx": 2, "duration_s": 12.0, "pushed": False}
+        ok = voice._push_marker("backannounce", dt(14, 20), m,
+                                self.env.state, DAY.isoformat(),
+                                self.env.onair, self.env.station,
+                                self.env.formats)
+        self.assertTrue(ok)
+        self.assertEqual(m["status"], "pushed")
+        mpush.assert_called_once()
+        self.assertFalse(mqpush.called)
+        self.assertFalse(mclip.called)
+        ins = clock.load_insertions(self.env.state, DAY.isoformat())
+        self.assertEqual([i["key"] for i in ins],
+                         ["2027-01-15T14:20_backannounce"])
+
+    @mock.patch("src.voice.program_clip_for",
+                return_value=("/onair/imaging/clip.mp3", 6.0))
+    @mock.patch("src.queue.push_clip", side_effect=OSError("telnet weg"))
+    @mock.patch("src.voice.push_break")
+    def test_clip_push_fehlschlag_best_effort(self, mpush, mqpush, mclip):
+        # Faellt der Clip-Push aus, bleibt der Clip weg: KEIN Retry
+        # (wuerde die schon gepushte Zeile doppeln), _push_marker
+        # meldet trotzdem Erfolg, nur die Zeilen-Insertion in der Uhr.
+        m = {"status": "rendered", "type": "backannounce",
+             "slot": dt(14, 20).isoformat(),
+             "target": dt(14, 20).isoformat(),
+             "idx": 2, "fmt": "drive", "duration_s": 12.0,
+             "pushed": False}
+        ok = voice._push_marker("backannounce", dt(14, 20), m,
+                                self.env.state, DAY.isoformat(),
+                                self.env.onair, self.env.station,
+                                self.env.formats)
+        self.assertTrue(ok)
+        self.assertEqual(m["status"], "pushed")
+        self.assertEqual(mqpush.call_count, 1)
+        ins = clock.load_insertions(self.env.state, DAY.isoformat())
+        self.assertEqual([i["key"] for i in ins],
+                         ["2027-01-15T14:20_backannounce"])
 
 
 class TestVoiceTickOutro(unittest.TestCase):

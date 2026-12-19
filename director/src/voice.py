@@ -106,6 +106,11 @@ def voice_conf(station_cfg: dict | None) -> dict:
                                       DEFAULT_OUTRO_GAP_S)),
         "pre_push_s": float(cfg.get("pre_push_s", DEFAULT_PRE_PUSH_S)),
         "program_intro_clip": str(cfg.get("program_intro_clip") or ""),
+        # M0.5.11 (Jakob 19.12.2026): der statische Programm-Intro-Clip
+        # ertoent nicht nur am Stunden-Anfang, sondern nach JEDER
+        # Backannounce-Zeile (FIFO: Zeile -> Clip -> Song).
+        "program_clip_after_backannounce": bool(
+            cfg.get("program_clip_after_backannounce", True)),
     }
 
 
@@ -589,7 +594,8 @@ def wav_duration_s(path: str) -> float | None:
 
 def program_clip_for(station_cfg: dict | None, formats_cfg: dict | None,
                      fmt_key: str, onair_dir: str,
-                     duration_fn=None) -> tuple[str | None, float]:
+                     duration_fn=None, log_missing: bool = True
+                     ) -> tuple[str | None, float]:
     """Statischer Programm-Intro-Clip der Show (v3, Jakob 18.12.2026):
     Shows haben KEINEN intro_clip-Key mehr - die Datei wird per Namens-
     konvention erkannt: <onair>/imaging/intro_<fmt_key>.mp3 (Format
@@ -613,8 +619,11 @@ def program_clip_for(station_cfg: dict | None, formats_cfg: dict | None,
         if not dur or dur <= 0:
             continue
         return os.path.join("/onair", rel), dur
-    log.warning("Programm-Intro-Clip fehlt: intro_%s.mp3 "
-                "(Slot laeuft ohne)", fmt_key)
+    if log_missing:
+        log.warning("Programm-Intro-Clip fehlt: intro_%s.mp3 "
+                    "(Slot laeuft ohne)", fmt_key)
+    else:
+        log.debug("Programm-Intro-Clip fehlt: intro_%s.mp3", fmt_key)
     return None, 0.0
 
 
@@ -724,6 +733,37 @@ def _push_intro_clips(marker: dict, state_dir: str, day_iso: str,
     return True
 
 
+def _push_backannounce_clip(marker: dict, state_dir: str, day_iso: str,
+                            station_cfg: dict, formats_cfg: dict | None,
+                            onair_dir: str) -> None:
+    """M0.5.11 (Jakob 19.12.2026): der statische Programm-Intro-Clip
+    ertoent nach JEDER Backannounce-Zeile in derselben breaks-Queue
+    (FIFO: Zeile -> Clip -> Song). Best effort: Die Host-Zeile ist
+    schon gepusht - ein fehlgeschlagener Clip-Push darf KEIN Retry
+    ausloesen (das wuerde die Zeile doppeln); der Clip bleibt weg."""
+    from src import queue
+    fmt = str(marker.get("fmt") or "")
+    if not fmt:
+        # Alter Marker ohne fmt (vor M0.5.11 geplant): ohne Clip.
+        return
+    clip, clip_dur = program_clip_for(station_cfg, formats_cfg, fmt,
+                                      onair_dir, log_missing=False)
+    if not clip:
+        return
+    try:
+        queue.push_clip(clip, queue_id="breaks")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Programm-Clip nach Backannounce %s fehlgeschlagen "
+                    "(bleibt weg, kein Retry): %s", marker.get("slot"), exc)
+        return
+    _insert_clock(state_dir, day_iso,
+                  f"{marker.get('slot', '')[:16]}_intro_clip",
+                  int(marker.get("idx", 0)), clip_dur, "intro_clip",
+                  os.path.basename(clip))
+    log.info("Programm-Intro-Clip nach Backannounce -> Queue (%.1f s)",
+             clip_dur)
+
+
 def _push_marker(btype: str, planned: datetime, marker: dict,
                  state_dir: str, day_iso: str, onair_dir: str,
                  station_cfg: dict, formats_cfg: dict | None) -> bool:
@@ -745,6 +785,10 @@ def _push_marker(btype: str, planned: datetime, marker: dict,
                                                   day_iso, station_cfg,
                                                   formats_cfg, onair_dir):
         return False
+    if btype == "backannounce" and voice_conf(station_cfg)[
+            "program_clip_after_backannounce"]:
+        _push_backannounce_clip(marker, state_dir, day_iso, station_cfg,
+                                formats_cfg, onair_dir)
     marker["status"] = "pushed"
     marker["pushed"] = True
     marker["pushed_at"] = orchestrate._vienna(datetime.now()).isoformat()
@@ -1200,9 +1244,12 @@ def _plan_rolling(clock, flat, conf, station_cfg, formats_cfg, state_dir,
                                       target.hour)
         if "backannounce" not in allowed:
             return
+        # M0.5.11: fmt im Marker fuehren - der Push haengt den
+        # Programm-Intro-Clip DERSELBEN Show dahinter.
+        fmt_key = show_after(flat, idx).get("format", "")
         marker = {"status": "planned", "type": "backannounce",
                   "slot": target.isoformat(), "target": target.isoformat(),
-                  "idx": idx, "pushed": False}
+                  "idx": idx, "fmt": fmt_key, "pushed": False}
         write_marker(state_dir, "backannounce", target, marker)
         if now < target - timedelta(seconds=conf["lead"]):
             return                      # Render noch nicht faellig
@@ -1228,7 +1275,7 @@ def _plan_rolling(clock, flat, conf, station_cfg, formats_cfg, state_dir,
 
     marker = {"status": "rendering", "type": "backannounce",
               "slot": target.isoformat(), "target": target.isoformat(),
-              "idx": idx, "pushed": False,
+              "idx": idx, "fmt": win.get("format", ""), "pushed": False,
               "dispatched_at": now.isoformat()}
     write_marker(state_dir, "backannounce", target, marker)
 
@@ -1256,6 +1303,7 @@ def _plan_rolling(clock, flat, conf, station_cfg, formats_cfg, state_dir,
                           "pushed": False})
             return
         m["idx"] = idx
+        m["fmt"] = win.get("format", "")
         detect_gags(ledger, station_cfg, host_id, m["text"], show_key,
                     day_iso)
         write_marker(state_dir, "backannounce", target, m)
