@@ -380,6 +380,7 @@ Algorithmus statt Zufall (nächtlicher Lauf, Seed = Datum):
 ### 4.1 Render-Philosophie: gestaffelte Frische
 
 - **Tier A (nacht, ~03:00):** Tagesplan-Algorithmus (Format-Clock) + Featured Album + Show-Intros + Teaser + Evergreen-Rubriken: Skripte und Renders für den ganzen Tag.
+- **Same-Day-Rebuild (M0.5.12, On-Air-Fund 19.12.2026):** Wird der laufende Sende-Tag neu gebaut (z. B. `directorctl build --date <heute>` + `truth-jump`), blockieren Ledger-Einträge mit Zukunfts-ts (der Plantag des Morgigen) die Artist bewusst NICHT: `_played_map` sieht age < 0 als Sperre, der Morgen-Plan deckte sonst jeden Genre-Pool ab (Overnight und Album Marathon LEER, Morning/Deep Cuts ausgehungert). Tier A bleibt unberührt (baut nie den laufenden Tag); moegliche Artist-Wiederholungen gegen morgen sind die kleinere Suende.
 - **Tier B (rollierend, 60-120 min Vorlauf):** normale Musik-Ansagen laufen nach.
 - **Tier C (kurzfristig):** News um :50 (frisch gezogen, übersetzt, gerendert), Wetter um :40.
 

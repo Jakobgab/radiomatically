@@ -107,6 +107,32 @@ class TestBuildMusicDay(unittest.TestCase):
                      if s.get("plan_date") == DAY.isoformat()]
         self.assertEqual(len(in_ledger), len(plays2))
 
+    def test_rebuild_laufender_tag_ignoriert_zukunfts_plantag(self):
+        # M0.5.12 (On-Air-Fund 19.12.2026, 09:45): Der Plantag des
+        # MORGENS (ts in der Zukunft) sperrte via Picker-_played_map
+        # jedes seiner Artists auch fuer den HEUTIGEN Rebuild (age < 0
+        # ist immer < Separation UND < Song-Cooldown): Rebuild von
+        # 19.12. bei vorhandenem 20.12.-Plan -> Overnight und Album
+        # Marathon LEER, Morning/Deep Cuts ausgehungert. Beim Rebuild
+        # DES LAUFENDEN Tags blockieren Zukunftseintraege nicht mehr
+        # (Artist-Wiederholung gegen morgen = kleinere Suende als
+        # stumme Fenster). Tier A (morgens, baut den Folgetag) ist
+        # unberuehrt.
+        today = orchestrate.sende_day(datetime.now(TZ))
+        t_future = (datetime.now(TZ) + timedelta(days=1)).timestamp()
+        tomorrow = (today + timedelta(days=1)).isoformat()
+        self.ledger.add_songs([
+            {"artist": "Fleetwood Mac", "title": "Dreams",
+             "ts": t_future, "plan_date": tomorrow},
+            {"artist": "Eagles", "title": "Take It Easy",
+             "ts": t_future, "plan_date": tomorrow},
+        ])
+        _plan, plays, _m, n = orchestrate.build_music_day(
+            today, CONF, LIB, self.state, self.ledger, sim={})
+        # Ohne Fix: beide Seed-Artists des Mini-Grids gesperrt ->
+        # alle Bloecke LEER (n == 0). Mit Fix: Bloecke fuelhlen.
+        self.assertGreater(n, 0)
+
 
 class TestActivateAndEnsure(unittest.TestCase):
     def setUp(self):

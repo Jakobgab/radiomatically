@@ -145,6 +145,21 @@ def build_music_day(day: date, conf: dict, lib: list, state_dir: str,
     """
     formats_cfg, station_cfg = conf["formats"], conf["station"]
     played = ledger.recent_plays(exclude_plan=day.isoformat())
+    if day == sende_day(datetime.now(TZ)):
+        # M0.5.12 (On-Air-Fund 19.12.2026, 09:45): Same-Day-Rebuild.
+        # Der Plantag des MORGENS (ts in der ZUKUNFT) sperrt via Picker-
+        # _played_map jedes seiner Artists auch fuer HEUTE (age < 0 ist
+        # immer < Separation UND < Song-Cooldown). Rebuild von 19.12.
+        # bei vorhandenem 20.12.-Plan: Overnight und Album Marathon
+        # LEER, Morning/Deep Cuts ausgehungert (der morgige Plan deckt
+        # jede Genre-Pool ab). Beim Rebuild DES LAUFENDEN Tags blockieren
+        # Zukunftseintraege deshalb bewusst NICHT: Zwei Plaene konkur-
+        # rieren unloesbar um dieselbe Bibliothek; die moegliche Artist-
+        # Wiederholung gegen morgen ist die kleinere Suende (weiche
+        # Regel, nur Planung). Der naechtliche Tier A ist unberuehrt,
+        # er baut nie den laufenden Tag.
+        now_s = datetime.now(TZ).timestamp()
+        played = [p for p in played if float(p.get("ts", 0)) <= now_s]
     plan, plays = daybuild.build_day(day, formats_cfg, station_cfg, lib,
                                      played, state_dir, sim=sim)
     for p in plays:
